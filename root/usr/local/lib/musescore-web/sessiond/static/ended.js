@@ -2,7 +2,7 @@
 // at /s/<id>/ itself when nginx finds the instance's Selkies socket gone.
 
 import {
-  button, element, logDetails, openInstance, openNew, request, unexpected,
+  button, element, logDetails, noAnswer, openInstance, openNew, request, unexpected,
 } from './common.js';
 
 const ADDRESS = /^\/(?:msw\/ended\/([0-9a-f]{32})$|s\/([0-9a-f]{32})\/)/;
@@ -15,7 +15,7 @@ async function explain(id) {
   try {
     answer = await request('GET', `/msw/api/instances/${id}`);
   } catch (error) {
-    failed(`The session manager did not answer (${error.message}).`);
+    failed(noAnswer(error));
     return;
   }
   if (answer.status === 404) {
@@ -32,7 +32,7 @@ async function explain(id) {
   if (instance.state !== 'ENDED') {
     status.textContent = 'This MuseScore is still running.';
     const actions = element('p', '', 'msw-actions');
-    actions.append(button('Go back to it', () => openInstance(id), true));
+    actions.append(button('Go back to it', () => openInstance(id), { action: 'reconnect', primary: true }));
     content.replaceChildren(actions);
     return;
   }
@@ -71,7 +71,7 @@ function list(lines, className = '') {
 function failed(text) {
   status.textContent = text;
   const actions = element('p', '', 'msw-actions');
-  actions.append(button('Try again', () => location.reload()));
+  actions.append(button('Try again', () => location.reload(), { action: 'retry' }));
   content.replaceChildren(actions);
 }
 

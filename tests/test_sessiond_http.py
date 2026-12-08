@@ -250,11 +250,22 @@ class AssetFiles(unittest.TestCase):
                         self.assertIn(imported, assets.static)
 
     def test_markers_the_browser_checks_use(self) -> None:
+        """The release's browser checks find the views, rows and buttons by these markers."""
         assets = Assets.load(PACKAGE)
         self.assertIn(b'id="msw-ended"', assets.pages["ended"], "curl sees the ended page by this marker")
-        self.assertIn(b"list.id = 'msw-instance-list'", assets.static["instance-list.js"])
-        self.assertIn(b"item.dataset.instanceId = instance.id", assets.static["instance-list.js"])
-        self.assertIn(b"page.dataset.reason = instance.reason", assets.static["ended.js"])
+        expected = {
+            "instance-list.js": ["list.id = 'msw-instance-list'", "item.dataset.instanceId = instance.id",
+                                 "item.dataset.state = instance.state", "action: 'reconnect'", "action: 'close'"],
+            "landing.js": ["show('msw-starting'", "show('msw-limit'", "show('msw-error'",
+                           "view.dataset.reason = reason"],
+            "common.js": ["node.dataset.action = action", "action: 'retry'"],
+            "ended.js": ["page.dataset.instanceId = id", "page.dataset.reason = 'unknown'",
+                         "page.dataset.reason = instance.reason"],
+        }
+        for name, markers in expected.items():
+            for marker in markers:
+                with self.subTest(script=name, marker=marker):
+                    self.assertIn(marker.encode(), assets.static[name])
 
     def test_guard(self) -> None:
         guard = GUARD.read_text(encoding="utf-8")

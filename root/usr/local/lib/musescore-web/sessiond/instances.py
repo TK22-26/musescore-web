@@ -541,7 +541,8 @@ class Manager:
             self._selkies.check_health(self._layout.selkies_socket(instance.id), instance.id)
         except SelkiesError as error:
             if now >= instance.start_deadline:
-                self._fail_start(instance, f"it was not ready within {self._config.start_timeout} (last check: {error})")
+                self._fail_start(instance,
+                                 f"it was not ready within {self._config.start_timeout} (last check: {error})")
             return
         with self._cond:
             if self._launching is not instance:
@@ -693,7 +694,8 @@ class Manager:
                     log.warning(instance_id, f"its launcher was still running {grace:g}s after SIGTERM")
             launcher.kill_group()
             if not launcher.wait(self._kill_wait):
-                log.error(instance_id, f"its launcher (pid {launcher.pid}) is still there {self._kill_wait:g}s after SIGKILL")
+                log.error(instance_id,
+                          f"its launcher (pid {launcher.pid}) is still there {self._kill_wait:g}s after SIGKILL")
         sweep = self._processes.kill_stragglers(instance_id)
         if sweep.killed:
             log.warning(instance_id, "killed leftover processes: " + ", ".join(map(str, sweep.killed)))

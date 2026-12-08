@@ -1,6 +1,8 @@
 // /msw/instances: the running MuseScores, to reconnect to or close.
 
-import { openNew, request, unexpected } from './common.js';
+import {
+  noAnswer, openNew, request, unexpected,
+} from './common.js';
 import { renderInstanceList } from './instance-list.js';
 
 const status = document.getElementById('msw-status');
@@ -11,7 +13,7 @@ async function load() {
   try {
     answer = await request('GET', '/msw/api/instances');
   } catch (error) {
-    status.textContent = `The session manager did not answer (${error.message}).`;
+    status.textContent = noAnswer(error);
     return;
   }
   if (answer.status !== 200) {

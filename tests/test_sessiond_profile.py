@@ -281,12 +281,31 @@ class EndRoutine(ProfileWorld):
         self.assertTrue(self.log.matching("unknown entries in its MuseScore data"))
 
     @unittest.skipUnless(SYMLINKS, "symbolic links need privileges here")
-    def test_shared_fonts_link_is_known(self) -> None:
+    def test_shared_fonts_link_is_known_and_never_followed(self) -> None:
+        """start-musescore links data/fonts to the shared fonts: the link goes with the state
+        directory, the fonts stay."""
+        self.layout.shared_fonts.mkdir(parents=True)
+        (self.layout.shared_fonts / "Bravura.otf").write_text("font")
         self.profile.seed(ID)
-        os.symlink(self.layout.shared_fonts, self.layout.data_dir(ID) / "fonts")
+        os.symlink(self.layout.shared_fonts, self.layout.data_dir(ID) / "fonts", target_is_directory=True)
         report = self.profile.end(ID)
         self.assertEqual(report.unknown_entries, [])
         self.assertFalse(self.layout.state_dir(ID).exists())
+        self.assertEqual((self.layout.shared_fonts / "Bravura.otf").read_text(), "font")
+
+    @unittest.skipUnless(SYMLINKS, "symbolic links need privileges here")
+    def test_links_in_discarded_entries_are_never_followed(self) -> None:
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        self.profile.seed(ID)
+        session = self.layout.user_app_data(ID) / "session"
+        session.mkdir()
+        os.symlink(outside, session / "link", target_is_directory=True)
+        os.symlink(outside, self.layout.user_app_data(ID) / "cloud_scores", target_is_directory=True)
+        report = self.profile.end(ID)
+        self.assertEqual((report.problems, report.kept_dir), ([], None))
+        self.assertEqual((outside / "keep.txt").read_text(), "keep")
 
     @unittest.skipUnless(SYMLINKS, "symbolic links need privileges here")
     def test_other_fonts_link_is_unknown(self) -> None:

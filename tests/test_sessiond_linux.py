@@ -343,6 +343,22 @@ class Processes(StubWorld):
         with self.assertRaisesRegex(SpawnError, "cannot run"):
             self.processes.spawn(new_instance_id(), self.root)
 
+    def test_launcher_writes_where_the_manager_does(self) -> None:
+        """Never through a pipe to the manager: the launcher inherits its stdout and stderr (s6's log
+        pipe in the container), so a manager crash cannot break the instance's output."""
+        instance_id = new_instance_id()
+        directory = self.layout.runtime_dir(instance_id)
+        directory.mkdir()
+        launcher = self.processes.spawn(instance_id, directory)
+        self.addCleanup(self.processes.kill_stragglers, instance_id)
+        self.addCleanup(launcher.release)
+        self.addCleanup(launcher.kill_group)
+        descriptors = PROC / str(launcher.pid) / "fd"
+        for fd in ("1", "2"):
+            with self.subTest(fd=fd):
+                self.assertEqual(os.readlink(descriptors / fd), os.readlink(PROC / "self" / "fd" / fd))
+        self.assertEqual(os.readlink(descriptors / "0"), os.devnull)
+
     def test_exit_seen_without_reaping(self) -> None:
         self.set("mode", "fail")
         instance_id = new_instance_id()

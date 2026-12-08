@@ -5,10 +5,11 @@ process group is the launcher's pid. Its environment is the manager's plus MSW_I
 MSW_INSTANCE_DIR; every process of the instance inherits MSW_INSTANCE_ID, which is how leftover
 processes outside the group are found after a stop.
 
-The launcher's output goes straight to the manager's own stderr, the container log, which s6 holds
-open across manager restarts; a pipe to the manager would break, and take the instance's logging
-with it, when the manager restarts. The launcher prefixes every line with "[msw <id8>] " and keeps a
-copy in <instance dir>/instance.log, where the manager reads why a start failed.
+The launcher inherits the manager's stdout and stderr: s6's log pipe, which s6-supervise holds
+open across manager restarts. Its output never passes through the manager: a pipe to the manager
+would break when the manager crashes, and the instance with it (Selkies ignores SIGPIPE and can panic
+on EPIPE when it logs). The launcher prefixes every line with "[msw <id8>] " and appends a copy to
+<instance dir>/instance.log, where the manager reads why a start failed.
 
 Signals go to the launcher's group only while the pid is known to still be the launcher's: a spawned
 launcher is not reaped until the manager is done signalling it, and an adopted launcher (one a previous
@@ -35,7 +36,6 @@ from .procfs import ProcFS
 INSTANCE_ID_VARIABLE = "MSW_INSTANCE_ID"
 INSTANCE_DIR_VARIABLE = "MSW_INSTANCE_DIR"
 CLOSE_GRACE_SECONDS = 2.0  # the close command is given its timeout plus this before it counts as hung
-CONTAINER_LOG_FD = 2  # the manager's stderr, which s6 connects to the container log
 
 _WAIT_STEP_SECONDS = 0.05
 _REAP_SECONDS = 5.0
@@ -199,11 +199,10 @@ class ProcessControl:
         self._procfs = procfs
 
     def spawn(self, instance_id: str, instance_dir: Path) -> SpawnedLauncher:
-        """Start the instance's launcher, its output going to the container log."""
+        """Start the instance's launcher, with the manager's own stdout and stderr."""
         environment = {**self._environment, INSTANCE_ID_VARIABLE: instance_id, INSTANCE_DIR_VARIABLE: str(instance_dir)}
         try:
-            process = subprocess.Popen([str(self._launcher), instance_id], stdin=subprocess.DEVNULL,
-                                       stdout=CONTAINER_LOG_FD, stderr=CONTAINER_LOG_FD, env=environment,
+            process = subprocess.Popen([str(self._launcher), instance_id], stdin=subprocess.DEVNULL, env=environment,
                                        start_new_session=True)
         except OSError as error:
             raise SpawnError(f"cannot run {self._launcher}: {error}") from error

@@ -1,6 +1,8 @@
 // The list of running MuseScores, on the landing page at the limit and on /msw/instances.
 
-import { button, element, formatTime, namesOf, openInstance, request, unexpected } from './common.js';
+import {
+  button, element, formatTime, namesOf, noAnswer, openInstance, request, unexpected,
+} from './common.js';
 
 const STATE_WORDS = {
   STARTING: 'Starting',
@@ -13,23 +15,20 @@ const STATE_WORDS = {
 const CLOSE_WARNING = 'Close this MuseScore? Changes made since its last autosave are lost. '
   + 'Saved scores stay in the scores folder.';
 
-// Show `instances` (from GET /msw/api/instances) in `container`. Spares, which no tab has asked for
-// yet, are left out. `reload` is called once a Close has been accepted.
+// Show `instances` (from GET /msw/api/instances) in `container`, as #msw-instance-list. Spares, which
+// no tab has asked for yet, are left out. `reload` is called once a Close has been accepted.
 export function renderInstanceList(container, instances, reload) {
   const shown = instances.filter((instance) => !instance.spare);
-  if (shown.length === 0) {
-    container.replaceChildren(element('p', 'No MuseScore is running.'));
-    return;
-  }
   const list = element('ul', '', 'msw-list');
   list.id = 'msw-instance-list';
   list.append(...shown.map((instance) => row(instance, reload)));
-  container.replaceChildren(list);
+  container.replaceChildren(...(shown.length === 0 ? [element('p', 'No MuseScore is running.')] : []), list);
 }
 
 function row(instance, reload) {
   const item = element('li', '', 'msw-instance');
   item.dataset.instanceId = instance.id;
+  item.dataset.state = instance.state;
   const state = instance.state === 'ATTACHED' && instance.pages > 1
     ? `Open in ${instance.pages} tabs`
     : STATE_WORDS[instance.state] || instance.state;
@@ -51,10 +50,10 @@ function row(instance, reload) {
   message.hidden = true;
   const actions = element('p', '', 'msw-actions');
   if (instance.state === 'DETACHED') {
-    actions.append(button('Reconnect', () => openInstance(instance.id), true));
+    actions.append(button('Reconnect', () => openInstance(instance.id), { action: 'reconnect', primary: true }));
   }
   if (instance.state !== 'STOPPING') {
-    actions.append(button('Close', () => close(instance.id, message, reload)));
+    actions.append(button('Close', () => close(instance.id, message, reload), { action: 'close' }));
   }
   item.append(actions, message);
   return item;
@@ -82,7 +81,7 @@ async function close(id, message, reload) {
   try {
     answer = await request('DELETE', `/msw/api/instances/${id}`);
   } catch (error) {
-    show(message, `Closing failed: the session manager did not answer (${error.message}).`);
+    show(message, `Closing failed. ${noAnswer(error)}`);
     return;
   }
   // 404 and 409: it has ended already, which the list then shows
