@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Stable launcher for MuseScore Studio inside the container.
+#
+# The window manager autostart file is copied into /config only on first run
+# and is never overwritten afterwards, so it points at this fixed path rather
+# than at anything version-specific. Image upgrades replace /opt/musescore and
+# this script; the persisted autostart keeps working.
+set -euo pipefail
+
+readonly APPRUN=/opt/musescore/AppRun
+
+if [[ ! -x "${APPRUN}" ]]; then
+    echo "start-musescore: ${APPRUN} is missing or not executable; the image is damaged" >&2
+    exit 1
+fi
+
+# File dialogs that have no remembered location start in the scores mount.
+# init-musescore-config has already verified that /scores is writable.
+cd /scores
+
+exec "${APPRUN}" "$@"

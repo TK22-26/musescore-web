@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # GitHub Actions are pinned to full commit SHAs; Dependabot proposes reviewed bumps.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /tests/browser
+    schedule:
+      interval: weekly

@@ -1,0 +1,104 @@
+# Pull request checks. Builds and tests the candidate exactly like a release,
+# with read-only permissions, and never publishes anything.
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shell scripts
+        run: |
+          shellcheck --version | head -2
+          shellcheck scripts/*.sh root/usr/local/bin/start-musescore root/defaults/autostart \
+            root/defaults/autostart_wayland deploy/musescore-web-check-update
+          shellcheck --shell=bash root/etc/s6-overlay/s6-rc.d/init-musescore-config/run
+
+      - name: Python scripts
+        run: python3 -m py_compile scripts/*.py tests/*.py
+
+      - name: Executable bits
+        run: |
+          # every tracked file with a shebang must be executable in git, and nothing else
+          status=0
+          while IFS=$'\t' read -r meta path; do
+            mode="${meta%% *}"
+            if [[ "$(head -c 2 "$path")" == '#!' ]]; then
+              [[ "$mode" == 100755 ]] || { echo "::error file=$path::has a shebang but is not executable"; status=1; }
+            else
+              [[ "$mode" != 100755 ]] || { echo "::error file=$path::executable without a shebang"; status=1; }
+            fi
+          done < <(git ls-files -s)
+          exit "$status"
+
+      - name: Compose file security properties
+        run: python3 tests/check_compose.py compose.yaml
+
+      - name: Fixtures are valid MusicXML
+        run: |
+          for f in tests/fixtures/*.musicxml; do
+            python3 tests/validate_exports.py --fixture "$f" --musicxml "$f" > /dev/null
+          done
+
+  discover:
+    name: Resolve inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      record: ${{ steps.discover.outputs.record }}
+      version: ${{ steps.discover.outputs.version }}
+      image: ${{ steps.names.outputs.image }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the current stable inputs
+        id: discover
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/discover-release.py --no-registry-check \
+            --image "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/musescore-web" --output "${RUNNER_TEMP}/record.json"
+
+      - name: Derive names
+        id: names
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/musescore-web" >> "${GITHUB_OUTPUT}"
+
+  source:
+    name: Source
+    needs: discover
+    uses: ./.github/workflows/source.yml
+    with:
+      record: ${{ needs.discover.outputs.record }}
+      upload_bundle: false
+
+  build-test:
+    name: Build and test
+    needs: [lint, discover, source]
+    uses: ./.github/workflows/build-test.yml
+    with:
+      record: ${{ needs.discover.outputs.record }}
+      image: ${{ needs.discover.outputs.image }}
+      image_version: ${{ needs.discover.outputs.version }}-ci.${{ github.run_id }}.${{ github.run_attempt }}
+      source_bundle_url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/source-musescore-${{ needs.discover.outputs.version }}
+      notices_artifact: ${{ needs.source.outputs.notices_artifact }}
+      export_image: false

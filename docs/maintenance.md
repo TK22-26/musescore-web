@@ -1,0 +1,96 @@
+# Maintenance
+
+This page is for whoever maintains the repository. Users only need [updating.md](updating.md).
+
+## Workflows
+
+| Workflow | Trigger | Does |
+| --- | --- | --- |
+| `release.yml` | Every 6 hours (`17 */6 * * *` UTC), manual dispatch, pushes to `main` that touch packaging inputs | Discover inputs, then build, test, publish and promote if anything changed |
+| `ci.yml` | Pull requests, manual dispatch | Static checks, source collection and the full build and test gates. Never publishes; read-only token |
+| `build-test.yml`, `source.yml` | Called by the two above | Shared build/test and source-collection jobs, so releases and pull requests run identical gates |
+
+### Release flow
+
+1. **discover**: `scripts/discover-release.py` resolves the latest *stable* upstream release (tags
+   `vX.Y.Z` only; pre-releases and drafts are ignored), the AppImage SHA-256 (from upstream `checksums.txt`,
+   cross-checked against GitHub's asset digest), the commit behind the tag, the base-image digest for
+   `debiantrixie`, and a hash of this repository's packaging files. It compares the result with
+   `release-state.json` and the registry, and builds only if something changed, the registry no longer
+   matches the recorded state, or a run was forced.
+2. **source**: `scripts/collect-source.py` assembles the corresponding source and the notices
+   ([SOURCE_COMPLIANCE.md](../SOURCE_COMPLIANCE.md)).
+3. **build-test**: builds the candidate from the exact input record and runs `scripts/smoke-test.sh`. Then
+   generates the SBOM, scans it with Grype (report only), and saves the tested image as an artifact.
+4. **publish**: re-checks that every gate passed, loads the exact tested image, and verifies its layers.
+   Publishes the source releases, pushes the immutable `X.Y.Z-build.<run>.<attempt>` tag, and verifies
+   that the registry copy's layers equal the tested ones. Then attests provenance and SBOM, and moves `X.Y.Z`
+   and finally `latest` by digest (`scripts/promote.py`).
+5. **record**: commits `release-state.json` to `main`, only for builds that moved `latest`.
+6. **verify-public**: pulls the image by digest without credentials.
+7. **notify**: opens (or comments on) one `release-failure` issue when any job fails, and closes it after
+   the next fully successful run.
+
+`latest` is never moved by a historical rebuild (`upstream_tag` input) or a pre-release. A failed gate stops
+the run before anything is pushed. A failure after the build tag is pushed leaves `latest` on the previous
+good digest; the next scheduled run sees that the state is unchanged and rebuilds.
+
+### What the release gates prove
+
+| Gate | Evidence |
+| --- | --- |
+| Labels, notices | OCI labels, upstream version, every license file and the checksummed notice index are in the image |
+| Architecture, version | `file` on the MuseScore binary; `--long-version` reports the expected release |
+| Startup | Init completes, HTTPS answers, MuseScore runs and maps a visible window, using the published `compose.yaml` with PUID/PGID 1234 |
+| Exposure, auth | Only `127.0.0.1:3001` is published; 401 without or with a wrong password, 200 with the right one |
+| Non-root, hardening | MuseScore runs as the session user, never root; `sudo` is unusable |
+| Audio routing | MuseScore holds a playback stream on the session's PulseAudio server, which Selkies streams to the browser |
+| Export | Simple and complex fixtures export to PDF, MIDI, MusicXML and MSCZ; the MSCZ reopens and re-exports without losing notation |
+| Browser | Headless Chrome logs in and renders the streamed desktop (non-trivial, colourful frame) |
+| Persistence | Settings and scores survive container recreation, with the configured ownership |
+| App close | Closing MuseScore leaves the session up, with a menu entry to relaunch it |
+| Scores guard | An unwritable `/scores` mount stops the container with an explicit message |
+| Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
+
+**Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
+keyboard shortcuts across browsers, clipboard, file-dialog workflows, latency, and arm64.
+
+## Manual runs
+
+```bash
+gh workflow run release.yml                                  # normal discovery
+gh workflow run release.yml -f force=true                    # rebuild even if nothing changed
+gh workflow run release.yml -f upstream_tag=v4.7.7           # historical stable build (never moves latest)
+gh run list --workflow release.yml --limit 5
+```
+
+## Keeping the schedule alive
+
+GitHub disables scheduled workflows in public repositories after 60 days without repository activity, and
+emails the owner beforehand. The `record` job's commits to `release-state.json` count as activity whenever a
+new build is published, which usually happens weekly because the base image is rebuilt often. If the
+schedule is disabled anyway:
+
+```bash
+gh workflow enable release.yml
+gh workflow run release.yml
+```
+
+## Maintainer responsibilities
+
+- Read the `release-failure` issue when it opens. Typical causes: upstream changed the build (the source
+  collector fails closed and names the statement to review), an upstream asset changed or was withdrawn
+  (discovery refuses a downgrade), or a GUI regression in a new MuseScore or Selkies release.
+- Review Dependabot pull requests for actions and the browser-test dependencies. CI runs the full gates on
+  each one.
+- Triage the Grype summary following [SECURITY.md](../SECURITY.md).
+- Work through the open compliance items in [SOURCE_COMPLIANCE.md](../SOURCE_COMPLIANCE.md).
+- Before enabling arm64, add `linux/arm64` to `PLATFORMS` in `discover-release.py`, run the same gates on an
+  arm64 runner, and publish a multi-platform index. Promotion currently accepts single-platform manifests
+  only, by design.
+
+## Package visibility
+
+GHCR packages created by a workflow can start out private. After the first publish, make the package
+public once under **Package settings → Danger Zone → Change visibility**. The `verify-public` job fails
+until this is done.

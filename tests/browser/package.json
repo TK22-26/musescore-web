@@ -1,0 +1,14 @@
+{
+  "name": "musescore-web-browser-check",
+  "private": true,
+  "description": "Browser-level stream check for MuseScore Web containers",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "check": "node stream-check.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.2",
+    "pngjs": "7.0.0"
+  }
+}

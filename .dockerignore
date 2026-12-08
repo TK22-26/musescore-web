@@ -1,0 +1,8 @@
+# Allowlist: the build only needs these files.
+*
+!Dockerfile
+!scripts/verify-asset.sh
+!root
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!SOURCE_COMPLIANCE.md

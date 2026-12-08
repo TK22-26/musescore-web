@@ -1,0 +1,95 @@
+# Reusable: collect the corresponding source for one input record and extract
+# the license/notice files the image must ship. Never publishes anything.
+# Used by ci.yml (validation) and release.yml (before publishing).
+name: source
+
+on:
+  workflow_call:
+    inputs:
+      record:
+        description: Compact JSON input record from scripts/discover-release.py
+        type: string
+        required: true
+      upload_bundle:
+        description: Upload the source bundle and packaging archive for the publish job
+        type: boolean
+        default: false
+    outputs:
+      notices_artifact:
+        description: Name of the artifact holding the upstream notices build context
+        value: ${{ jobs.collect.outputs.notices_artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    name: Collect corresponding source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      notices_artifact: ${{ steps.names.outputs.notices }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Artifact names
+        id: names
+        run: echo "notices=notices-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+
+      - name: Collect upstream source, every fetched dependency and their notices
+        env:
+          RECORD: ${{ inputs.record }}
+        run: |
+          command -v 7z
+          printf '%s\n' "${RECORD}" > "${RUNNER_TEMP}/record.json"
+          python3 scripts/collect-source.py --record "${RUNNER_TEMP}/record.json" \
+            --out "${RUNNER_TEMP}/source" --notices-out "${RUNNER_TEMP}/notices"
+          du -sh "${RUNNER_TEMP}/source" "${RUNNER_TEMP}/notices"
+          cat "${RUNNER_TEMP}/source/SHA256SUMS"
+          {
+            echo "## Corresponding source"
+            echo
+            python3 - "${RUNNER_TEMP}/source/source-manifest.json" "${RUNNER_TEMP}/notices/NOTICES-INDEX.json" <<'EOF'
+          import json, sys
+          m = json.load(open(sys.argv[1])); n = json.load(open(sys.argv[2]))
+          print(f"MuseScore {m['upstream']['tag']} @ `{m['upstream']['commit']}`\n")
+          print("| File | Kind | Size |\n| --- | --- | --- |")
+          for f in m["files"]:
+              print(f"| `{f['file']}` | {f['kind']} | {f['size'] / 1048576:.1f} MiB |")
+          for s in m["shared"]:
+              print(f"| `{s['file']}` (release `{s['release_tag']}`) | shared {s['name']} {s['version']} | referenced |")
+          print(f"\n{len(m['excluded'])} reviewed exclusions; {len(n['files'])} notice files "
+                f"from {len({x['project'] for x in n['files']})} projects shipped in the image.")
+          EOF
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Archive this packaging revision
+        if: inputs.upload_bundle
+        run: |
+          mkdir -p "${RUNNER_TEMP}/packaging"
+          short="${GITHUB_SHA::12}"
+          git archive --format=tar.gz --prefix="musescore-web-${short}/" \
+            -o "${RUNNER_TEMP}/packaging/musescore-web-packaging-${short}.tar.gz" HEAD
+
+      - name: Upload notices build context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.names.outputs.notices }}
+          path: ${{ runner.temp }}/notices
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload source bundle
+        if: inputs.upload_bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/source
+            ${{ runner.temp }}/packaging
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error

@@ -1,0 +1,25 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# the scores directory: the image's own directory is fixed up, a mounted one is
+# checked but never chowned, so host data keeps the ownership the admin chose
+if mountpoint -q /scores; then
+    if ! s6-setuidgid abc test -w /scores; then
+        echo "**** /scores is mounted but not writable by the application user (PUID=${PUID:-911} PGID=${PGID:-911}) ****"
+        echo "**** fix it on the host, for example: sudo chown ${PUID:-911}:${PGID:-911} ./scores ****"
+        echo "**** refusing to start MuseScore with an unusable scores directory ****"
+        exit 1
+    fi
+else
+    lsiown abc:abc /scores
+fi
+
+# default scores folder, seeded on first run only and never overwritten
+settings_dir="${HOME}/.config/MuseScore"
+settings_file="${settings_dir}/MuseScore4.ini"
+if [[ ! -e "${settings_file}" ]]; then
+    echo "[musescore-init] Seeding ${settings_file} with the /scores default folder"
+    mkdir -p "${settings_dir}"
+    cp /defaults/MuseScore4.ini "${settings_file}"
+    lsiown abc:abc "${HOME}/.config" "${settings_dir}" "${settings_file}"
+fi

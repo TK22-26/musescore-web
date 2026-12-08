@@ -1,0 +1,203 @@
+# Reusable: build one candidate image from an exact input record and run every
+# release gate against it. Never publishes anything. Used by ci.yml (pull
+# requests) and release.yml (before publishing).
+name: build-test
+
+on:
+  workflow_call:
+    inputs:
+      record:
+        description: Compact JSON input record from scripts/discover-release.py
+        type: string
+        required: true
+      image:
+        description: Image name without tag (lowercase)
+        type: string
+        required: true
+      image_version:
+        description: Version label for this build, e.g. 4.7.8-build.<run>.<attempt>
+        type: string
+        required: true
+      source_bundle_url:
+        description: URL of the source release the image will reference
+        type: string
+        required: true
+      notices_artifact:
+        description: Artifact from source.yml with the upstream license/notice files
+        type: string
+        required: true
+      export_image:
+        description: Save the tested image as an artifact for the publish job
+        type: boolean
+        default: false
+    outputs:
+      diff_ids:
+        description: JSON list of the tested image's layer diff IDs
+        value: ${{ jobs.build-test.outputs.diff_ids }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build and test linux/amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      diff_ids: ${{ steps.fingerprint.outputs.diff_ids }}
+    env:
+      CANDIDATE: ${{ inputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write input record
+        env:
+          RECORD: ${{ inputs.record }}
+        run: |
+          printf '%s\n' "${RECORD}" > "${RUNNER_TEMP}/record.json"
+          python3 -m json.tool "${RUNNER_TEMP}/record.json"
+
+      - name: Download upstream notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.notices_artifact }}
+          path: ${{ runner.temp }}/upstream-notices
+
+      - name: Build candidate image
+        env:
+          IMAGE_VERSION: ${{ inputs.image_version }}
+          SOURCE_BUNDLE_URL: ${{ inputs.source_bundle_url }}
+        run: |
+          python3 scripts/build-args.py \
+            --record "${RUNNER_TEMP}/record.json" \
+            --platform linux/amd64 \
+            --image-version "${IMAGE_VERSION}" \
+            --source-bundle-url "${SOURCE_BUNDLE_URL}" \
+            --repository-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --revision "${GITHUB_SHA}" > "${RUNNER_TEMP}/build-args.bin"
+          mapfile -d '' build_args < "${RUNNER_TEMP}/build-args.bin"
+          # provenance and SBOM are attested by the publish job against the pushed digest;
+          # keeping them out of the build leaves a plain single-platform image to test and push
+          docker build --pull --platform linux/amd64 --provenance=false --sbom=false \
+            --build-context "upstream-notices=${RUNNER_TEMP}/upstream-notices" \
+            "${build_args[@]}" --tag "${CANDIDATE}" .
+
+      - name: Record layer fingerprint
+        id: fingerprint
+        run: |
+          diff_ids="$(docker image inspect --format '{{json .RootFS.Layers}}' "${CANDIDATE}")"
+          echo "diff_ids=${diff_ids}" >> "${GITHUB_OUTPUT}"
+          mkdir -p "${RUNNER_TEMP}/evidence"
+          printf '%s\n' "${diff_ids}" > "${RUNNER_TEMP}/evidence/diff-ids.json"
+          docker image inspect "${CANDIDATE}" --format '{{.Size}}' | awk '{printf "Image size: %.0f MiB\n", $1/1048576}'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install browser check dependencies
+        working-directory: tests/browser
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          google-chrome --version
+
+      - name: Smoke, GUI, browser and export gates
+        run: bash scripts/smoke-test.sh "${CANDIDATE}" "${RUNNER_TEMP}/record.json" "${RUNNER_TEMP}/smoke"
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.CANDIDATE }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/evidence/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Scan for known vulnerabilities (report only)
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: ${{ runner.temp }}/evidence/sbom.spdx.json
+          fail-build: false
+          output-format: json
+          output-file: ${{ runner.temp }}/evidence/vulnerabilities.json
+
+      - name: Collect release evidence
+        if: always()
+        run: |
+          mkdir -p "${RUNNER_TEMP}/evidence"
+          cp "${RUNNER_TEMP}/record.json" "${RUNNER_TEMP}/evidence/record.json"
+          if [[ -d "${RUNNER_TEMP}/smoke" ]]; then
+            cp "${RUNNER_TEMP}/smoke/results.json" "${RUNNER_TEMP}/evidence/" 2>/dev/null || true
+            cp -r "${RUNNER_TEMP}/smoke/compliance" "${RUNNER_TEMP}/evidence/" 2>/dev/null || true
+          fi
+
+      - name: Write job summary
+        if: always()
+        run: |
+          python3 - "${RUNNER_TEMP}/evidence" >> "${GITHUB_STEP_SUMMARY}" <<'EOF'
+          import json, sys
+          from collections import Counter
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          print("## Candidate gates (linux/amd64)\n")
+          results = evidence / "results.json"
+          if results.exists():
+              data = json.loads(results.read_text())
+              print("| Gate | Result | Detail |\n| --- | --- | --- |")
+              for c in data["checks"]:
+                  mark = "✅" if c["status"] == "pass" else "❌"
+                  print(f"| {c['check']} | {mark} | {c['detail'].replace('|', '/')} |")
+              print(f"\n**Overall: {'passed' if data['passed'] else 'FAILED'}**\n")
+          else:
+              print("No gate results (the build or test setup failed before the gates ran).\n")
+          vulns = evidence / "vulnerabilities.json"
+          if vulns.exists():
+              matches = json.loads(vulns.read_text()).get("matches", [])
+              counts = Counter(m["vulnerability"]["severity"] for m in matches)
+              fixable = Counter(m["vulnerability"]["severity"] for m in matches
+                                if m["vulnerability"].get("fix", {}).get("state") == "fixed")
+              print("### Known vulnerabilities (Grype, report only)\n")
+              print("| Severity | Total | Fix available |\n| --- | --- | --- |")
+              for sev in ("Critical", "High", "Medium", "Low", "Negligible", "Unknown"):
+                  print(f"| {sev} | {counts.get(sev, 0)} | {fixable.get(sev, 0)} |")
+              print("\nTriage policy: see SECURITY.md. Findings are reported, never suppressed.\n")
+          EOF
+
+      - name: Upload test diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload release evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Export tested image
+        if: inputs.export_image
+        run: |
+          docker save "${CANDIDATE}" | zstd -T0 -6 -q -o "${RUNNER_TEMP}/image.tar.zst"
+          ls -lh "${RUNNER_TEMP}/image.tar.zst"
+
+      - name: Upload tested image
+        if: inputs.export_image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

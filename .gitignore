@@ -1,0 +1,11 @@
+# Deployment state and secrets never belong in git
+.env
+config/
+scores/
+
+# Local tooling
+node_modules/
+__pycache__/
+*.pyc
+*.AppImage
+*.tar.zst

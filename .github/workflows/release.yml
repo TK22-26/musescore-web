@@ -1,0 +1,362 @@
+# Discover new stable MuseScore releases and base-image updates, build and
+# test a candidate, publish its source bundle and image, then promote it.
+# A candidate that fails any gate is never pushed, and `latest` only ever
+# moves to a fully tested, current stable release.
+name: release
+
+on:
+  schedule:
+    # every 6 hours at minute 17 (UTC)
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if no input changed
+        type: boolean
+        default: false
+      upstream_tag:
+        description: Optional stable upstream tag to build, e.g. v4.7.7 (a historical release never moves latest)
+        type: string
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - compose.yaml
+      - LICENSE
+      - THIRD_PARTY_NOTICES.md
+      - SOURCE_COMPLIANCE.md
+      - 'root/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - .github/workflows/release.yml
+      - .github/workflows/build-test.yml
+      - .github/workflows/source.yml
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Discover inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      build: ${{ steps.discover.outputs.build }}
+      reason: ${{ steps.discover.outputs.reason }}
+      version: ${{ steps.discover.outputs.version }}
+      promote_latest: ${{ steps.discover.outputs.promote_latest }}
+      record: ${{ steps.discover.outputs.record }}
+      image: ${{ steps.names.outputs.image }}
+      image_version: ${{ steps.names.outputs.image_version }}
+      source_tag: ${{ steps.names.outputs.source_tag }}
+      source_url: ${{ steps.names.outputs.source_url }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve inputs and compare with the published state
+        id: discover
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          args=(--image "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/musescore-web" --output "${RUNNER_TEMP}/record.json")
+          if [[ "${FORCE}" == "true" ]]; then args+=(--force); fi
+          if [[ -n "${UPSTREAM_TAG}" ]]; then args+=(--upstream-tag "${UPSTREAM_TAG}"); fi
+          python3 scripts/discover-release.py "${args[@]}"
+
+      - name: Derive names
+        id: names
+        env:
+          VERSION: ${{ steps.discover.outputs.version }}
+        run: |
+          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid version '${VERSION}'"; exit 1; }
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/musescore-web"
+            echo "image_version=${VERSION}-build.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+            echo "source_tag=source-musescore-${VERSION}"
+            echo "source_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/source-musescore-${VERSION}"
+          } >> "${GITHUB_OUTPUT}"
+
+  source:
+    name: Source
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/source.yml
+    with:
+      record: ${{ needs.discover.outputs.record }}
+      upload_bundle: true
+
+  build-test:
+    name: Build and test
+    needs: [discover, source]
+    if: needs.discover.outputs.build == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-test.yml
+    with:
+      record: ${{ needs.discover.outputs.record }}
+      image: ${{ needs.discover.outputs.image }}
+      image_version: ${{ needs.discover.outputs.image_version }}
+      source_bundle_url: ${{ needs.discover.outputs.source_url }}
+      notices_artifact: ${{ needs.source.outputs.notices_artifact }}
+      export_image: true
+
+  publish:
+    name: Publish and promote
+    needs: [discover, build-test, source]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write       # source bundle release
+      packages: write       # push to ghcr.io
+      id-token: write       # artifact attestations
+      attestations: write
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
+    env:
+      IMAGE: ${{ needs.discover.outputs.image }}
+      IMAGE_VERSION: ${{ needs.discover.outputs.image_version }}
+      VERSION: ${{ needs.discover.outputs.version }}
+      CANDIDATE: ${{ needs.discover.outputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download tested image, evidence and source bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-${{ github.run_id }}-${{ github.run_attempt }}'
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Confirm every gate passed
+        run: |
+          python3 - "${RUNNER_TEMP}/artifacts/evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/results.json" <<'EOF'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          failed = [c["check"] for c in data["checks"] if c["status"] != "pass"]
+          if not data["passed"] or failed:
+              sys.exit(f"refusing to publish: failed gates {failed}")
+          print(f"{len(data['checks'])} gates passed")
+          EOF
+
+      - name: Load the tested image and verify it is unchanged
+        env:
+          EXPECTED_DIFF_IDS: ${{ needs.build-test.outputs.diff_ids }}
+        run: |
+          zstd -d -q -c "${RUNNER_TEMP}/artifacts/image-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/image.tar.zst" | docker load
+          actual="$(docker image inspect --format '{{json .RootFS.Layers}}' "${CANDIDATE}")"
+          python3 -c 'import json,sys; a,b=json.loads(sys.argv[1]),json.loads(sys.argv[2]); sys.exit(0 if a==b and a else "loaded image differs from the tested candidate")' \
+            "${actual}" "${EXPECTED_DIFF_IDS}"
+          printf '%s\n' "${EXPECTED_DIFF_IDS}" > "${RUNNER_TEMP}/diff-ids.json"
+
+      - name: Publish source bundle
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ needs.discover.outputs.source_tag }}
+        run: |
+          short="${GITHUB_SHA::12}"
+          evidence="${RUNNER_TEMP}/artifacts/evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          inventory="${RUNNER_TEMP}/musescore-web-${IMAGE_VERSION}-inventory.tar.gz"
+          tar -C "${evidence}" -czf "${inventory}" record.json sbom.spdx.json compliance
+          python3 scripts/publish-source-release.py \
+            --tag "${SOURCE_TAG}" \
+            --bundle "${RUNNER_TEMP}/artifacts/source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/source" \
+            --target "${GITHUB_SHA}" \
+            --expect-qt-version "$(cat "${evidence}/compliance/qt-version")" \
+            --extra "${RUNNER_TEMP}/artifacts/source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/packaging/musescore-web-packaging-${short}.tar.gz" \
+            --extra "${inventory}"
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push the immutable build tag
+        run: |
+          docker tag "${CANDIDATE}" "${IMAGE}:${IMAGE_VERSION}"
+          docker push "${IMAGE}:${IMAGE_VERSION}"
+
+      - name: Verify the pushed image is the tested image
+        id: verify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/promote.py --image "${IMAGE}" --source "${IMAGE_VERSION}" \
+            --expect-diff-ids "${RUNNER_TEMP}/diff-ids.json"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.verify.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.verify.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/artifacts/evidence-${{ github.run_id }}-${{ github.run_attempt }}/sbom.spdx.json
+          push-to-registry: true
+
+      - name: Move the version tag
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/promote.py --image "${IMAGE}" --source "${{ steps.verify.outputs.digest }}" \
+            --expect-diff-ids "${RUNNER_TEMP}/diff-ids.json" --tag "${VERSION}"
+
+      - name: Promote latest
+        if: needs.discover.outputs.promote_latest == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/promote.py --image "${IMAGE}" --source "${{ steps.verify.outputs.digest }}" \
+            --expect-diff-ids "${RUNNER_TEMP}/diff-ids.json" --tag latest
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.verify.outputs.digest }}
+          PROMOTE: ${{ needs.discover.outputs.promote_latest }}
+          SOURCE_URL: ${{ steps.source.outputs.url }}
+        run: |
+          {
+            echo "## Published"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Image | \`${IMAGE}@${DIGEST}\` |"
+            echo "| Tags | \`${IMAGE_VERSION}\`, \`${VERSION}\`$([[ "${PROMOTE}" == "true" ]] && echo ', `latest`') |"
+            echo "| Source bundle | ${SOURCE_URL} |"
+            echo "| Deploy | \`docker pull ${IMAGE}@${DIGEST}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  record:
+    name: Record published state
+    needs: [discover, build-test, publish]
+    if: needs.discover.outputs.promote_latest == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Download evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence
+
+      - name: Commit release-state.json
+        env:
+          IMAGE: ${{ needs.discover.outputs.image }}
+          IMAGE_VERSION: ${{ needs.discover.outputs.image_version }}
+          VERSION: ${{ needs.discover.outputs.version }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          SOURCE_URL: ${{ needs.discover.outputs.source_url }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch --quiet origin main
+            git reset --quiet --hard origin/main
+            python3 scripts/publish-manifest.py \
+              --record "${RUNNER_TEMP}/evidence/record.json" \
+              --state release-state.json \
+              --image "${IMAGE}" --digest "${DIGEST}" \
+              --tag "${IMAGE_VERSION}" --tag "${VERSION}" --tag latest \
+              --test-results "${RUNNER_TEMP}/evidence/results.json" \
+              --source-release "${SOURCE_URL}" \
+              --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            git add release-state.json
+            if git diff --cached --quiet; then
+              echo "state already recorded"
+              exit 0
+            fi
+            git commit --quiet -m "Record published build ${IMAGE_VERSION}"
+            if git push --quiet origin HEAD:main; then
+              exit 0
+            fi
+            echo "push rejected, retrying (${attempt}/5)"
+            sleep $((attempt * 5))
+          done
+          echo "::error::could not record the published state; the next discovery run will repair it"
+          exit 1
+
+  verify-public:
+    name: Verify anonymous pull
+    needs: [discover, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - name: Pull by digest without credentials
+        env:
+          IMAGE: ${{ needs.discover.outputs.image }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          export DOCKER_CONFIG="$(mktemp -d)"
+          if docker pull --quiet "${IMAGE}@${DIGEST}"; then
+            echo "Anonymous pull of \`${IMAGE}@${DIGEST}\` succeeded." >> "${GITHUB_STEP_SUMMARY}"
+          else
+            owner="${GITHUB_REPOSITORY_OWNER}"
+            msg="The package is not publicly pullable. Make it public once: https://github.com/users/${owner}/packages/container/package/musescore-web/settings (Danger Zone > Change visibility)."
+            echo "::error title=Package not public::${msg}"
+            echo "${msg}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+  notify:
+    name: Report pipeline health
+    needs: [discover, build-test, source, publish, record, verify-public]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REASON: ${{ needs.discover.outputs.reason }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          title="Release pipeline failing"
+          existing="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --label release-failure --json number --jq '.[0].number // empty')"
+          if [[ "${FAILED}" == "true" ]]; then
+            gh label create release-failure --repo "${GITHUB_REPOSITORY}" --color B60205 \
+              --description "Automated release workflow failures" --force > /dev/null
+            body="Run ${RUN_URL} failed (${GITHUB_EVENT_NAME}). Discovery: ${REASON:-n/a}. Job results: ${RESULTS}. The previously published image was not replaced."
+            if [[ -n "${existing}" ]]; then
+              gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
+            else
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --label release-failure --body "${body}"
+            fi
+          elif [[ -n "${existing}" ]]; then
+            gh issue close "${existing}" --repo "${GITHUB_REPOSITORY}" --comment "Recovered in ${RUN_URL}."
+          fi

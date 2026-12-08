@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MuseScore Studio
+GenericName=Music notation
+Comment=Create, play and print sheet music (unofficial container packaging)
+Exec=/usr/local/bin/start-musescore %U
+Icon=/opt/musescore/share/icons/hicolor/128x128/apps/mscore4portable.png
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupWMClass=MuseScore4
