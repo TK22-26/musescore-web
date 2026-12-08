@@ -41,15 +41,15 @@ def main() -> int:
     if sorted(platform_digests) != sorted(platforms) or \
             not all(OCI_DIGEST.match(d) for d in platform_digests.values()):
         raise SystemExit(f"platform digests {platform_digests} do not cover exactly {platforms}")
-    tests = {}
+    gates = {}
     for value in args.test_results:
         platform, _, path = value.partition("=")
         results = json.loads(Path(path).read_text(encoding="utf-8"))
         if not results.get("passed"):
             raise SystemExit(f"refusing to record a build whose {platform} tests did not pass")
-        tests[platform] = [{"check": c["check"], "status": c["status"]} for c in results["checks"]]
-    if sorted(tests) != sorted(platforms):
-        raise SystemExit(f"test results for {sorted(tests)} do not cover exactly {platforms}")
+        gates[platform] = [{"check": c["check"], "status": c["status"]} for c in results["checks"]]
+    if sorted(gates) != sorted(platforms):
+        raise SystemExit(f"test results for {sorted(gates)} do not cover exactly {platforms}")
 
     state = {
         "schema": 1,
@@ -62,7 +62,7 @@ def main() -> int:
                 "platforms": platform_digests,
                 "tags": sorted(args.tag),
             },
-            "tests": tests,
+            "gates": gates,  # per platform; replaces the single-platform "tests" list
             "source_release": args.source_release,
             "workflow_run": args.run_url,
             "published_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
