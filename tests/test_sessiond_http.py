@@ -63,7 +63,7 @@ class ApiWorld(unittest.TestCase):
     def setUp(self) -> None:
         self.manager = StubManager()
         self.assets = Assets.load(PACKAGE)
-        self.api = Api(self.manager, self.assets, extra_origin=None)
+        self.api = Api(self.manager, self.assets, allowed_origins=())
 
     def handle(self, method: str, target: str, **options: object) -> Response:
         return self.api.handle(request(method, target, **options))  # type: ignore[arg-type]
@@ -184,11 +184,20 @@ class SameOrigin(ApiWorld):
                     self.assert_refused(method, target, **options)
         self.assertEqual(self.manager.calls, [])
 
-    def test_extra_origin(self) -> None:
-        api = Api(self.manager, self.assets, extra_origin="https://music.example.org")
-        self.assertEqual(api.handle(request("POST", "/msw/api/instances", origin="https://music.example.org")).status,
-                         201)
-        self.assertEqual(api.handle(request("POST", "/msw/api/instances")).status, 201)
+    def test_allowed_origins(self) -> None:
+        """SELKIES_ALLOWED_ORIGINS, for a reverse proxy that rewrites Host: each listed origin, and the
+        page's own still."""
+        listed = ("https://music.example.org", "http://192.168.1.20:8443")
+        api = Api(self.manager, self.assets, allowed_origins=listed)
+        for origin in (*listed, ORIGIN):
+            with self.subTest(origin=origin):
+                self.assertEqual(api.handle(request("POST", "/msw/api/instances", origin=origin)).status, 201)
+        for options in ({"origin": "https://other.example.org"}, {"origin": listed[0], "site": "cross-site"},
+                        {"origin": None}):
+            with self.subTest(options=options):
+                self.assertEqual(api.handle(request("POST", "/msw/api/instances", **options)).status, 403)
+        self.assertEqual(api.handle(request("POST", "/msw/api/instances", origin=listed[0], host=None)).status, 201,
+                         "a listed origin needs no Host")
 
     def test_reads_need_no_origin(self) -> None:
         self.assertEqual(self.handle("GET", "/msw/api/instances", origin=None, site="cross-site").status, 200)
@@ -249,12 +258,14 @@ class AssetFiles(unittest.TestCase):
 
     def test_guard(self) -> None:
         guard = GUARD.read_text(encoding="utf-8")
-        for marker in ("navigator.locks.request(`msw-instance-${id}`", "/msw/api/instances/${id}", "msw-shared-banner", "msw-taken-over", "selkiesCoreInitialize",
-                       "selkiesTransport", "__SELKIES_DEFER_INITIALIZATION", "allow-native-input",
-                       "/?reason=duplicate", "selkies_tab_id", "msw_instance"):
+        for marker in ("navigator.locks.request(`msw-instance-${id}`", "/msw/api/instances/${id}",
+                       "'msw-shared-banner'", "'msw-taken-over'", "'selkiesCoreInitialize'", "'selkiesTransport'",
+                       "allow-native-input", "/?reason=duplicate", "'selkies_tab_id'", "'msw_instance'"):
             with self.subTest(marker=marker):
                 self.assertIn(marker, guard)
         self.assertNotIn("innerHTML", guard)
+        self.assertNotRegex(guard, r"__SELKIES_DEFER_INITIALIZATION\s*=",
+                            "the guard works whether or not the page defers the client's start")
         self.assertTrue(guard.rstrip().endswith("})();"), "the guard is one closure and defines no global")
 
 

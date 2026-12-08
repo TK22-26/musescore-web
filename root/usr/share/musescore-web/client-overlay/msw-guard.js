@@ -1,5 +1,10 @@
-// MuseScore Web tab guard, loaded by the Selkies client page /s/<id>/ before any of its own
-// scripts (the image build inserts it right after <meta charset="utf-8"> in index.html).
+// MuseScore Web tab guard for the Selkies client page /s/<id>/.
+//
+// Where it runs: the image build inserts <script src="msw-guard.js"></script> into the built Selkies
+// 2.3.0 client's index.html immediately after <meta charset="utf-8">. A classic synchronous script
+// there runs before every other script of the page (the page's own scripts after it are module
+// scripts, which are deferred), so the accessors below are in place before selkies-core.js and the
+// dashboard look for the properties they define.
 //
 // One browser tab, one instance: the tab that holds the Web Lock "msw-instance-<id>" owns the
 // instance, and only that tab lets the Selkies client connect. Web Locks are per origin and shared by
@@ -12,11 +17,14 @@
 //     this page says so (#msw-taken-over).
 //
 // How the client is held back, with the hooks Selkies 2.3.0 documents for host pages:
-//   - window.__SELKIES_DEFER_INITIALIZATION keeps selkies-core.js from starting on load. The
-//     dashboard's main script then polls for window.selkiesCoreInitialize for up to 10 s (after an
-//     /api/status probe of up to 2 s) and calls it. The guard defines that property with an accessor
-//     that stores the function the core assigns and shows it only once this tab holds the lock, so
-//     the client starts then, and never in a tab that lost.
+//   - selkies-core.js assigns window.selkiesCoreInitialize, and whoever starts the client calls it:
+//     the dashboard, which polls for the function every 10 ms and gives up after 10 s, or the core
+//     itself on load when window.__SELKIES_DEFER_INITIALIZATION is not set (the stock page sets it;
+//     the guard leaves it alone and works either way). The guard defines that property with an
+//     accessor: the setter keeps the function the core assigns, and the getter hands out, as soon as
+//     there is one, a stand-in that starts the client only once this tab holds the lock (at once if
+//     it does already, else when it gets it, and never in a tab that loses). The dashboard finds a
+//     function straight away, so the time the lock takes never runs into its 10 s limit.
 //   - window.selkiesTransport is the client's page-side handle on its session socket, assigned on
 //     every (re)connection. The guard defines it with an accessor that adds a message listener to
 //     each socket: Selkies sends "KILL a new primary client connected ..." to the page whose display
@@ -40,13 +48,20 @@
   // The Selkies input core leaves events alone under an element with this class.
   const NATIVE_INPUT = 'allow-native-input';
 
-  let mayStart = false;
+  let owner = false;
   let core;
-  window.__SELKIES_DEFER_INITIALIZATION = true;
+  const held = []; // calls made before this tab held the lock: [this, arguments]
+  function initialize(...args) {
+    if (owner) {
+      return core.apply(this, args);
+    }
+    held.push([this, args]);
+    return undefined;
+  }
   Object.defineProperty(window, 'selkiesCoreInitialize', {
     configurable: true,
     enumerable: true,
-    get() { return mayStart ? core : undefined; },
+    get() { return typeof core === 'function' ? initialize : core; },
     set(value) { core = value; },
   });
 
@@ -109,8 +124,13 @@
 
   function own() {
     sessionStorage.setItem('msw_instance', id);
-    mayStart = true;
+    owner = true;
     poll();
+    // each in a task of its own, not in the lock's callback: an error thrown there would end the
+    // callback, and with it the lock
+    for (const [self, args] of held.splice(0)) {
+      setTimeout(() => core.apply(self, args), 0);
+    }
   }
 
   function duplicate() {

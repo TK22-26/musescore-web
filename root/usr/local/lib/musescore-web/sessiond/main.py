@@ -85,7 +85,7 @@ def main() -> int:
                       term_grace=TERM_GRACE_SECONDS, kill_wait=KILL_WAIT_SECONDS)
     try:
         manager.recover()
-        server = UnixHTTPServer(layout.manager_socket, Api(manager, assets, config.extra_origin))
+        server = UnixHTTPServer(layout.manager_socket, Api(manager, assets, config.allowed_origins))
     except OSError as error:
         log.error(None, f"not started: {error}")
         return EXIT_STARTUP_ERROR

@@ -387,7 +387,7 @@ class Processes(StubWorld):
 class Server(unittest.TestCase):
     def setUp(self) -> None:
         self.socket_path = support.temporary_directory(self) / "manager.sock"
-        self.server = UnixHTTPServer(self.socket_path, Api(StubManager(), Assets.load(LIBRARY / "sessiond"), None))
+        self.server = UnixHTTPServer(self.socket_path, Api(StubManager(), Assets.load(LIBRARY / "sessiond"), ()))
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -438,7 +438,7 @@ class Server(unittest.TestCase):
 @unittest.skipUnless(support.LINUX and support.UNIX_SOCKETS, "Unix sockets: Linux only")
 class SocketFile(unittest.TestCase):
     def server(self, path: Path) -> UnixHTTPServer:
-        return UnixHTTPServer(path, Api(StubManager(), Assets.load(LIBRARY / "sessiond"), None))
+        return UnixHTTPServer(path, Api(StubManager(), Assets.load(LIBRARY / "sessiond"), ()))
 
     def test_stale_socket_replaced(self) -> None:
         path = support.temporary_directory(self) / "manager.sock"

@@ -14,7 +14,9 @@ with Host, Origin and Sec-Fetch-Site unchanged:
 
 Requests that change something must come from the site itself: a cross-site page could otherwise
 use the visitor's Basic credentials to start or stop instances. Browsers send Origin on every POST
-and DELETE, and Sec-Fetch-Site where they support it.
+and DELETE, and Sec-Fetch-Site where they support it. A POST or DELETE is served only when
+Sec-Fetch-Site is absent or same-origin, and Origin is https://<Host> or one of
+SELKIES_ALLOWED_ORIGINS (for a reverse proxy that rewrites Host).
 
 Api.handle is a plain function of a Request, so that the routing, checks and answers are tested
 without sockets; http_server.py carries it over HTTP/1.1.
@@ -112,10 +114,10 @@ def text_response(status: int, text: str) -> Response:
 
 
 class Api:
-    def __init__(self, manager: Manager, assets: Assets, extra_origin: str | None) -> None:
+    def __init__(self, manager: Manager, assets: Assets, allowed_origins: tuple[str, ...]) -> None:
         self._manager = manager
         self._assets = assets
-        self._extra_origin = extra_origin
+        self._allowed_origins = allowed_origins  # besides https://<Host>
         # path pattern, whether it is part of the JSON API, and the handler of each method
         self._routes: tuple[tuple[re.Pattern[str], bool, dict[str, Handler]], ...] = (
             (re.compile(r"/"), False, {"GET": lambda _: self._page("landing")}),
@@ -166,10 +168,9 @@ class Api:
             return False
         origin = single("origin")
         host = single("host")
-        allowed = {self._extra_origin} if self._extra_origin is not None else set()
-        if host:
-            allowed.add(f"https://{host}")
-        return origin is not None and origin in allowed
+        if origin is None:
+            return False
+        return origin in self._allowed_origins or (bool(host) and origin == f"https://{host}")
 
     # pages
 

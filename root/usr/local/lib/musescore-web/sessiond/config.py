@@ -3,6 +3,10 @@
 The image's ENV sets every value and .env.example documents them; this module holds no default. A
 missing or invalid value stops the manager with a message that names the variable, so that the
 service never runs with a value nobody chose.
+
+The origins allowed besides the page's own come from SELKIES_ALLOWED_ORIGINS, the variable the
+Selkies stream reads too, so that one setting (Compose passes it, old compose files included)
+governs both.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ START_TIMEOUT = "MUSESCORE_START_TIMEOUT"
 STOP_TIMEOUT = "MUSESCORE_STOP_TIMEOUT"
 SPARE_INSTANCES = "MUSESCORE_SPARE_INSTANCES"
 RESCUE_DIR = "MUSESCORE_RESCUE_DIR"
-ORIGIN = "MUSESCORE_ORIGIN"
+ALLOWED_ORIGINS = "SELKIES_ALLOWED_ORIGINS"
 
 MIN_INSTANCE_MEMORY_MB = 256
 
@@ -60,7 +64,7 @@ class Config:
     stop_timeout: Duration
     spare_instances: int
     rescue_dir: Path
-    extra_origin: str | None  # an origin allowed besides https://<Host> for state-changing requests
+    allowed_origins: tuple[str, ...]  # origins allowed besides https://<Host> for state-changing requests
 
 
 def parse_duration(text: str) -> Duration | None:
@@ -83,7 +87,7 @@ def load_config(environ: Mapping[str, str]) -> Config:
         "stop_timeout": reader.duration(STOP_TIMEOUT),
         "spare_instances": reader.whole_number(SPARE_INSTANCES, minimum=0),
         "rescue_dir": reader.absolute_path(RESCUE_DIR),
-        "extra_origin": reader.origin(ORIGIN),
+        "allowed_origins": reader.origins(ALLOWED_ORIGINS),
     }
     maximum, spares = values["max_instances"], values["spare_instances"]
     if maximum is not None and spares is not None and spares >= maximum:
@@ -137,19 +141,35 @@ class _Reader:
             return None
         return Path(value)
 
-    def origin(self, name: str) -> str | None:
-        """Optional: empty or unset means no extra origin."""
+    def origins(self, name: str) -> tuple[str, ...] | None:
+        """Optional: a comma-separated list of exact origins, whitespace around each ignored; empty or
+        unset means none."""
         value = self._environ.get(name, "")
-        if value == "":
+        if value.strip() == "":
+            return ()
+        items = [item.strip() for item in value.split(",")]
+        if "*" in items:
+            self.problems.append(f"{name} must not be * (any origin): the session manager starts and stops "
+                                 "MuseScore instances for the requests these origins make, and that cannot be "
+                                 "opened to every site. List the exact origins people open MuseScore Web at, or "
+                                 "leave it empty to allow the page's own origin only")
             return None
-        match = _ORIGIN.fullmatch(value)
-        if match is None or (match[2] is not None and not 1 <= int(match[2]) <= 65535):
-            self.problems.append(f"{name} must be empty or an exact origin: http:// or https://, the host in "
-                                 f"lowercase, a port only if it is not the default, and nothing after it "
-                                 f"(for example https://music.example.org), got {value!r}")
+        problems = [problem for item in items if (problem := _origin_problem(item)) is not None]
+        if problems:
+            self.problems.append(f"{name} must be empty or a comma-separated list of exact origins such as "
+                                 f"https://music.example.org, got {value!r}: " + "; ".join(problems))
             return None
-        if match[2] is not None and int(match[2]) == _DEFAULT_PORTS[match[1]]:
-            self.problems.append(f"{name} must leave out the default port {match[2]}: browsers send the origin "
-                                 f"without it, got {value!r}")
-            return None
-        return value
+        return tuple(items)
+
+
+def _origin_problem(item: str) -> str | None:
+    """What is wrong with one item of an origin list, or None if it is an exact origin."""
+    if item == "":
+        return "an item is empty"
+    match = _ORIGIN.fullmatch(item)
+    if match is None or (match[2] is not None and not 1 <= int(match[2]) <= 65535):
+        return (f"{item!r} is not an origin (http:// or https://, the host in lowercase, a port only if it is "
+                "not the default, and nothing after it)")
+    if match[2] is not None and int(match[2]) == _DEFAULT_PORTS[match[1]]:
+        return f"{item!r} must leave out the default port {match[2]}: browsers send the origin without it"
+    return None

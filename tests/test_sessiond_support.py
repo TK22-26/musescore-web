@@ -212,7 +212,7 @@ def make_config(rescue_dir: Path, **overrides: object) -> Config:
         "stop_timeout": parse_duration("15s"),
         "spare_instances": 0,
         "rescue_dir": rescue_dir,
-        "extra_origin": None,
+        "allowed_origins": (),
     }
     values.update(overrides)
     return Config(**values)

@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 
 import test_sessiond_support  # noqa: F401 (puts the package on sys.path)
-from sessiond.config import (ATTACH_TIMEOUT, DETACHED_GRACE, INSTANCE_MEMORY_MB, MAX_INSTANCES, ORIGIN, RESCUE_DIR,
-                             SPARE_INSTANCES, START_TIMEOUT, STOP_TIMEOUT, ConfigError, Duration, load_config,
-                             parse_duration)
+from sessiond.config import (ALLOWED_ORIGINS, ATTACH_TIMEOUT, DETACHED_GRACE, INSTANCE_MEMORY_MB, MAX_INSTANCES,
+                             RESCUE_DIR, SPARE_INSTANCES, START_TIMEOUT, STOP_TIMEOUT, ConfigError, Duration,
+                             load_config, parse_duration)
 
 VALID = {
     MAX_INSTANCES: "4",
@@ -19,7 +19,7 @@ VALID = {
     STOP_TIMEOUT: "15s",
     SPARE_INSTANCES: "1",
     RESCUE_DIR: "/scores/Recovered",
-    ORIGIN: "",
+    ALLOWED_ORIGINS: "",
 }
 
 
@@ -61,10 +61,10 @@ class LoadConfig(unittest.TestCase):
         self.assertEqual(config.stop_timeout.seconds, 15)
         self.assertEqual(config.spare_instances, 1)
         self.assertEqual(config.rescue_dir, Path("/scores/Recovered"))
-        self.assertIsNone(config.extra_origin)
+        self.assertEqual(config.allowed_origins, ())
 
     def test_every_variable_is_required(self) -> None:
-        required = [name for name in VALID if name != ORIGIN]
+        required = [name for name in VALID if name != ALLOWED_ORIGINS]
         found = problems(**{name: None for name in required})
         self.assertEqual(len(found), len(required))
         for name in required:
@@ -106,27 +106,61 @@ class LoadConfig(unittest.TestCase):
                 [problem] = problems(**{RESCUE_DIR: value})
                 self.assertTrue(problem.startswith(f"{RESCUE_DIR} must be an absolute path"), problem)
 
-    def test_origin_optional_and_exact(self) -> None:
-        self.assertIsNone(load_config({k: v for k, v in VALID.items() if k != ORIGIN}).extra_origin)
-        for value in ("https://music.example.org", "http://192.168.1.20:8443", "https://[fd00::1]:8443",
-                      "https://localhost"):
-            with self.subTest(value=value):
-                self.assertEqual(load_config({**VALID, ORIGIN: value}).extra_origin, value)
-        for value in ("music.example.org", "https://music.example.org/", "https://Music.example.org",
-                      "https://music.example.org/path", "ftp://music.example.org", "https://music.example.org:0",
-                      "https://music.example.org:65536", "https://*.example.org", "https://-bad.example.org"):
-            with self.subTest(value=value):
-                [problem] = problems(**{ORIGIN: value})
-                self.assertTrue(problem.startswith(f"{ORIGIN} must be empty or an exact origin"), problem)
+    def test_allowed_origins_optional(self) -> None:
+        unset = load_config({name: value for name, value in VALID.items() if name != ALLOWED_ORIGINS})
+        self.assertEqual(unset.allowed_origins, ())
+        self.assertEqual(load_config({**VALID, ALLOWED_ORIGINS: " 	 "}).allowed_origins, ())
 
-    def test_origin_default_port_refused(self) -> None:
+    def test_allowed_origins_listed(self) -> None:
+        cases = {
+            "https://music.example.org": ("https://music.example.org",),
+            " https://music.example.org ,http://192.168.1.20:8443,  https://[fd00::1]:8443 ":
+                ("https://music.example.org", "http://192.168.1.20:8443", "https://[fd00::1]:8443"),
+            "https://localhost": ("https://localhost",),
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(load_config({**VALID, ALLOWED_ORIGINS: value}).allowed_origins, expected)
+
+    def test_any_origin_refused(self) -> None:
+        for value in ("*", " * ", "https://music.example.org,*"):
+            with self.subTest(value=value):
+                [problem] = problems(**{ALLOWED_ORIGINS: value})
+                self.assertTrue(problem.startswith(f"{ALLOWED_ORIGINS} must not be * (any origin)"), problem)
+                self.assertIn("cannot be opened to every site", problem)
+
+    def test_every_item_must_be_an_exact_origin(self) -> None:
+        for item in ("music.example.org", "https://music.example.org/", "https://Music.example.org",
+                     "https://music.example.org/path", "ftp://music.example.org", "https://music.example.org:0",
+                     "https://music.example.org:65536", "https://*.example.org", "https://-bad.example.org",
+                     "https://a.example.org https://b.example.org"):
+            value = f"https://music.example.org, {item}"
+            with self.subTest(value=value):
+                [problem] = problems(**{ALLOWED_ORIGINS: value})
+                self.assertTrue(problem.startswith(f"{ALLOWED_ORIGINS} must be empty or a comma-separated list of "
+                                                   "exact origins"), problem)
+                self.assertIn(f"{item!r} is not an origin", problem)
+
+    def test_empty_item_refused(self) -> None:
+        for value in ("https://music.example.org,", ",https://music.example.org", "https://a.example.org,,"
+                                                                                   "https://b.example.org"):
+            with self.subTest(value=value):
+                [problem] = problems(**{ALLOWED_ORIGINS: value})
+                self.assertIn("an item is empty", problem)
+
+    def test_default_port_refused(self) -> None:
         for value in ("https://music.example.org:443", "http://music.example.org:80"):
             with self.subTest(value=value):
-                [problem] = problems(**{ORIGIN: value})
+                [problem] = problems(**{ALLOWED_ORIGINS: value})
                 self.assertIn("must leave out the default port", problem)
 
+    def test_every_bad_item_named(self) -> None:
+        [problem] = problems(**{ALLOWED_ORIGINS: "nope, https://music.example.org:443"})
+        self.assertIn("'nope' is not an origin", problem)
+        self.assertIn("'https://music.example.org:443' must leave out the default port 443", problem)
+
     def test_all_problems_reported_together(self) -> None:
-        found = problems(**{MAX_INSTANCES: "0", STOP_TIMEOUT: "15", RESCUE_DIR: "x", ORIGIN: "nope"})
+        found = problems(**{MAX_INSTANCES: "0", STOP_TIMEOUT: "15", RESCUE_DIR: "x", ALLOWED_ORIGINS: "nope"})
         self.assertEqual(len(found), 4)
         self.assertEqual(str(ConfigError(found)), "; ".join(found))
 
