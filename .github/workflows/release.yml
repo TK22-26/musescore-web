@@ -352,7 +352,12 @@ jobs:
             gh label create release-failure --repo "${GITHUB_REPOSITORY}" --color B60205 \
               --description "Automated release workflow failures" --force > /dev/null
             results="$(jq -r 'to_entries | map("\(.key)=\(.value.result)") | join(", ")' <<< "${NEEDS}")"
-            body="Run ${RUN_URL} failed (${GITHUB_EVENT_NAME}). Discovery: ${REASON:-n/a}. Job results: ${results}. Tags \`latest\` and \`X.Y.Z\` were not moved by this run."
+            if [[ "$(jq -r '.publish.result' <<< "${NEEDS}")" == "skipped" ]]; then
+              effect="The publish job did not run, so nothing was pushed and no tag moved."
+            else
+              effect="The publish job ran; its log shows which tags were moved before the failure."
+            fi
+            body="Run ${RUN_URL} failed (${GITHUB_EVENT_NAME}). Discovery: ${REASON:-n/a}. Job results: ${results}. ${effect}"
             if [[ -n "${existing}" ]]; then
               gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
             else
