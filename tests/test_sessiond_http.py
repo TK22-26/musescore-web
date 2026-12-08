@@ -1,0 +1,262 @@
+"""Unit tests for the manager's HTTP API and pages: routes, answers, the same-origin check, and the
+pages' assets. Api.handle is tested without sockets; test_sessiond_linux.py covers the server."""
+
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+import test_sessiond_support as support
+from sessiond.http_api import PAGE_POLICY, Api, AssetError, Assets, Request, Response
+from sessiond.instances import (Created, LimitReached, MemoryShort, Outcome, Reason, ShuttingDown, StartFailed,
+                                StopAnswer)
+
+ID = "0123456789abcdef0123456789abcdef"
+HOST = "music.example.org:8443"
+ORIGIN = f"https://{HOST}"
+PACKAGE = Path(__file__).resolve().parents[1] / "root/usr/local/lib/musescore-web/sessiond"
+GUARD = Path(__file__).resolve().parents[1] / "root/usr/share/musescore-web/client-overlay/msw-guard.js"
+
+
+class StubManager:
+    limit = 3
+
+    def __init__(self) -> None:
+        self.outcome: Outcome = Created(ID)
+        self.stop_answer = StopAnswer.STOPPING
+        self.views: dict[str, dict[str, object]] = {ID: {"id": ID, "state": "ATTACHED"}}
+        self.calls: list[tuple[str, ...]] = []
+
+    def request_instance(self) -> Outcome:
+        self.calls.append(("request_instance",))
+        return self.outcome
+
+    def request_stop(self, instance_id: str) -> StopAnswer:
+        self.calls.append(("request_stop", instance_id))
+        return self.stop_answer
+
+    def instances(self) -> list[dict[str, object]]:
+        return list(self.views.values())
+
+    def describe(self, instance_id: str) -> dict[str, object] | None:
+        self.calls.append(("describe", instance_id))
+        return self.views.get(instance_id)
+
+
+def request(method: str, target: str, *, origin: str | None = ORIGIN, site: str | None = "same-origin",
+            host: str | None = HOST, has_body: bool = False, extra: dict[str, tuple[str, ...]] | None = None) -> Request:
+    headers: dict[str, tuple[str, ...]] = {}
+    for name, value in (("host", host), ("origin", origin), ("sec-fetch-site", site)):
+        if value is not None:
+            headers[name] = (value,)
+    headers.update(extra or {})
+    return Request(method=method, target=target, headers=headers, has_body=has_body)
+
+
+def body(response: Response) -> object:
+    return json.loads(response.body)
+
+
+class ApiWorld(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manager = StubManager()
+        self.assets = Assets.load(PACKAGE)
+        self.api = Api(self.manager, self.assets, extra_origin=None)
+
+    def handle(self, method: str, target: str, **options: object) -> Response:
+        return self.api.handle(request(method, target, **options))  # type: ignore[arg-type]
+
+
+class Pages(ApiWorld):
+    def test_pages(self) -> None:
+        for target, page in (("/", "landing"), ("/?reason=duplicate", "landing"), ("/msw/instances", "instances"),
+                             (f"/msw/ended/{ID}", "ended")):
+            with self.subTest(target=target):
+                response = self.handle("GET", target)
+                self.assertEqual((response.status, response.content_type), (200, "text/html; charset=utf-8"))
+                self.assertEqual(response.body, self.assets.pages[page])
+                self.assertIn(("Content-Security-Policy", PAGE_POLICY), response.headers)
+
+    def test_ended_page_needs_a_valid_id(self) -> None:
+        for target in ("/msw/ended/", "/msw/ended/xyz", f"/msw/ended/{ID.upper()}", f"/msw/ended/{ID}/"):
+            with self.subTest(target=target):
+                self.assertEqual(self.handle("GET", target).status, 404)
+
+    def test_static(self) -> None:
+        response = self.handle("GET", "/msw/static/landing.js")
+        self.assertEqual((response.status, response.content_type), (200, "text/javascript; charset=utf-8"))
+        self.assertEqual(self.handle("GET", "/msw/static/msw.css").content_type, "text/css; charset=utf-8")
+        for target in ("/msw/static/missing.js", "/msw/static/../main.py", "/msw/static/", "/msw/static/a/b.js"):
+            with self.subTest(target=target):
+                self.assertEqual(self.handle("GET", target).status, 404)
+
+    def test_unknown_paths(self) -> None:
+        for target in ("/index.html", "/msw", "/msw/", "/msw/instances/", "/s/" + ID + "/", "//"):
+            with self.subTest(target=target):
+                response = self.handle("GET", target)
+                self.assertEqual((response.status, response.content_type), (404, "text/plain; charset=utf-8"))
+        response = self.handle("GET", "/msw/api/other")
+        self.assertEqual((response.status, body(response)), (404, {"reason": "not-found"}))
+
+    def test_methods(self) -> None:
+        response = self.handle("POST", "/")
+        self.assertEqual((response.status, response.headers), (405, (("Allow", "GET"),)))
+        response = self.handle("PUT", "/msw/api/instances")
+        self.assertEqual((response.status, body(response), response.headers),
+                         (405, {"reason": "method-not-allowed"}, (("Allow", "GET, POST"),)))
+        self.assertEqual(self.handle("POST", f"/msw/api/instances/{ID}").headers, (("Allow", "DELETE, GET"),))
+
+
+class InstanceApi(ApiWorld):
+    def test_list(self) -> None:
+        response = self.handle("GET", "/msw/api/instances")
+        self.assertEqual((response.status, response.content_type), (200, "application/json"))
+        self.assertEqual(body(response), {"limit": 3, "instances": [{"id": ID, "state": "ATTACHED"}]})
+
+    def test_describe(self) -> None:
+        self.assertEqual(body(self.handle("GET", f"/msw/api/instances/{ID}")), {"id": ID, "state": "ATTACHED"})
+        response = self.handle("GET", f"/msw/api/instances/{'f' * 32}")
+        self.assertEqual((response.status, body(response)), (404, {"reason": "unknown"}))
+
+    def test_invalid_ids_never_reach_the_manager(self) -> None:
+        for target in ("/msw/api/instances/abc", f"/msw/api/instances/{ID}0", "/msw/api/instances/%2e%2e"):
+            for method in ("GET", "DELETE"):
+                with self.subTest(target=target, method=method):
+                    response = self.handle(method, target)
+                    self.assertEqual((response.status, body(response)), (404, {"reason": "unknown"}))
+        self.assertEqual(self.manager.calls, [])
+
+    def test_create_outcomes(self) -> None:
+        instances = [{"id": ID, "state": "DETACHED"}]
+        cases = [
+            (Created(ID), 201, {"id": ID}),
+            (LimitReached(3, instances), 503, {"reason": "limit", "limit": 3, "instances": instances}),
+            (MemoryShort(available_mb=700, required_mb=1536), 503,
+             {"reason": "memory", "available_mb": 700, "required_mb": 1536}),
+            (ShuttingDown(), 503, {"reason": "shutting-down"}),
+            (StartFailed(Reason.CONTAINER_STOPPING, "closed", ""), 503, {"reason": "shutting-down"}),
+            (StartFailed(Reason.START_FAILED, "MuseScore could not start: x.", "line 1\nline 2"), 500,
+             {"reason": "start-failed", "description": "MuseScore could not start: x.", "detail": "line 1\nline 2"}),
+            (StartFailed(Reason.USER_CLOSED, "It was closed.", ""), 409,
+             {"reason": "user-closed", "description": "It was closed.", "detail": ""}),
+        ]
+        for outcome, status, expected in cases:
+            with self.subTest(outcome=outcome):
+                self.manager.outcome = outcome
+                response = self.handle("POST", "/msw/api/instances")
+                self.assertEqual((response.status, body(response)), (status, expected))
+
+    def test_stop_answers(self) -> None:
+        for answer, status, expected in ((StopAnswer.STOPPING, 202, {"state": "STOPPING"}),
+                                         (StopAnswer.ENDED, 409, {"reason": "ended"}),
+                                         (StopAnswer.UNKNOWN, 404, {"reason": "unknown"})):
+            with self.subTest(answer=answer):
+                self.manager.stop_answer = answer
+                response = self.handle("DELETE", f"/msw/api/instances/{ID}")
+                self.assertEqual((response.status, body(response)), (status, expected))
+        self.assertEqual(self.manager.calls[-1], ("request_stop", ID))
+
+    def test_body_refused(self) -> None:
+        response = self.handle("POST", "/msw/api/instances", has_body=True)
+        self.assertEqual((response.status, body(response)["reason"]), (400, "bad-request"))
+        self.assertEqual(self.manager.calls, [])
+
+
+class SameOrigin(ApiWorld):
+    def assert_refused(self, method: str, target: str, **options: object) -> None:
+        response = self.handle(method, target, **options)
+        self.assertEqual((response.status, body(response)), (403, {"reason": "forbidden-origin"}))
+
+    def test_accepted(self) -> None:
+        self.assertEqual(self.handle("POST", "/msw/api/instances").status, 201)
+        self.assertEqual(self.handle("POST", "/msw/api/instances", site=None).status, 201,
+                         "browsers without Sec-Fetch-Site are judged by Origin")
+        self.assertEqual(self.handle("DELETE", f"/msw/api/instances/{ID}").status, 202)
+
+    def test_refused(self) -> None:
+        for options in ({"origin": None}, {"origin": "https://attacker.example"}, {"origin": f"http://{HOST}"},
+                        {"origin": "https://music.example.org"}, {"origin": "null"}, {"site": "cross-site"},
+                        {"site": "same-site"}, {"site": "none"}, {"host": None}, {"origin": ORIGIN + "/"}):
+            for method, target in (("POST", "/msw/api/instances"), ("DELETE", f"/msw/api/instances/{ID}")):
+                with self.subTest(options=options, method=method):
+                    self.assert_refused(method, target, **options)
+        self.assertEqual(self.manager.calls, [])
+
+    def test_extra_origin(self) -> None:
+        api = Api(self.manager, self.assets, extra_origin="https://music.example.org")
+        self.assertEqual(api.handle(request("POST", "/msw/api/instances", origin="https://music.example.org")).status,
+                         201)
+        self.assertEqual(api.handle(request("POST", "/msw/api/instances")).status, 201)
+
+    def test_reads_need_no_origin(self) -> None:
+        self.assertEqual(self.handle("GET", "/msw/api/instances", origin=None, site="cross-site").status, 200)
+
+    def test_repeated_security_headers(self) -> None:
+        for name in ("origin", "host", "sec-fetch-site"):
+            with self.subTest(name=name):
+                response = self.handle("GET", "/msw/api/instances", extra={name: ("a", "b")})
+                self.assertEqual(response.status, 400)
+
+
+class AssetFiles(unittest.TestCase):
+    def test_every_page_and_static_file_loads(self) -> None:
+        assets = Assets.load(PACKAGE)
+        self.assertEqual(set(assets.pages), {"landing", "instances", "ended"})
+        self.assertEqual(set(assets.static), {"msw.css", "common.js", "instance-list.js", "landing.js",
+                                              "instances.js", "ended.js"})
+
+    def test_unexpected_static_entry_refused(self) -> None:
+        root = support.temporary_directory(self)
+        (root / "pages").mkdir()
+        for name in ("landing", "instances", "ended"):
+            (root / "pages" / f"{name}.html").write_text("<!DOCTYPE html>")
+        (root / "static").mkdir()
+        (root / "static" / "Notes.TXT").write_text("")
+        with self.assertRaisesRegex(AssetError, "unexpected entry"):
+            Assets.load(root)
+
+    def test_missing_page_refused(self) -> None:
+        with self.assertRaises(AssetError):
+            Assets.load(support.temporary_directory(self))
+
+    def test_pages_follow_the_content_security_policy(self) -> None:
+        """default-src 'self': no inline script or style, and every asset is one the manager serves."""
+        assets = Assets.load(PACKAGE)
+        for name, page in assets.pages.items():
+            html = page.decode("utf-8")
+            with self.subTest(page=name):
+                self.assertNotRegex(html, r"<script(?![^>]*\bsrc=)[^>]*>", "inline script")
+                self.assertNotRegex(html, r"\sstyle=|<style", "inline style")
+                self.assertNotRegex(html, r"\son[a-z]+=", "inline event handler")
+                for reference in re.findall(r'(?:src|href)="([^"]+)"', html):
+                    self.assertTrue(reference.startswith("/msw/static/"), reference)
+                    self.assertIn(reference.removeprefix("/msw/static/"), assets.static)
+        for name, script in assets.static.items():
+            if name.endswith(".js"):
+                with self.subTest(script=name):
+                    self.assertNotIn("innerHTML", script.decode("utf-8"))
+                    for imported in re.findall(r"from '\./([^']+)'", script.decode("utf-8")):
+                        self.assertIn(imported, assets.static)
+
+    def test_markers_the_browser_checks_use(self) -> None:
+        assets = Assets.load(PACKAGE)
+        self.assertIn(b'id="msw-ended"', assets.pages["ended"], "curl sees the ended page by this marker")
+        self.assertIn(b"list.id = 'msw-instance-list'", assets.static["instance-list.js"])
+        self.assertIn(b"item.dataset.instanceId = instance.id", assets.static["instance-list.js"])
+        self.assertIn(b"page.dataset.reason = instance.reason", assets.static["ended.js"])
+
+    def test_guard(self) -> None:
+        guard = GUARD.read_text(encoding="utf-8")
+        for marker in ("navigator.locks.request(`msw-instance-${id}`", "/msw/api/instances/${id}", "msw-shared-banner", "msw-taken-over", "selkiesCoreInitialize",
+                       "selkiesTransport", "__SELKIES_DEFER_INITIALIZATION", "allow-native-input",
+                       "/?reason=duplicate", "selkies_tab_id", "msw_instance"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, guard)
+        self.assertNotIn("innerHTML", guard)
+        self.assertTrue(guard.rstrip().endswith("})();"), "the guard is one closure and defines no global")
+
+
+if __name__ == "__main__":
+    unittest.main()

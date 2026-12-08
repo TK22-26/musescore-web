@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Start one MuseScore instance: its own Selkies session (X display, sound
+# server, buses, printer) on a Unix socket, behind the front proxy at /s/<id>/.
+#
+# Started by the session manager (musescore-web-sessiond) as the application
+# user, with the container environment plus MSW_INSTANCE_ID and
+# MSW_INSTANCE_DIR. This is the only place the Selkies command line is written.
+# It follows the base image's svc-selkies/run, whose reviewed content the image
+# build pins by hash (reviewed_launch in the Dockerfile), with these differences:
+#   - a Unix socket instead of TCP ports: no port, no HTTPS and no login of its
+#     own, because the front proxy terminates HTTPS and the login;
+#   - the instance's own runtime directory, CUPS socket and print spool
+#     instead of the container-wide ones (the session makes its own
+#     Xauthority, buses and sound server in that runtime directory);
+#   - no DISPLAY, which the session would otherwise try first: Xvfb takes the
+#     first free display;
+#   - the web client with the tab guard (/usr/share/musescore-web/client).
+set -euo pipefail
+
+die() {
+    echo "musescore-web-instance: $*" >&2
+    exit 1
+}
+
+[[ $# -eq 1 ]] || die "usage: musescore-web-instance <instance id>"
+readonly ID="$1"
+[[ "${ID}" =~ ^[0-9a-f]{32}$ ]] || die "invalid instance id '${ID}'"
+readonly DIR="/run/musescore-web/instances/${ID}"
+[[ "${MSW_INSTANCE_ID:-}" == "${ID}" ]] || die "MSW_INSTANCE_ID is '${MSW_INSTANCE_ID:-}', expected ${ID}"
+[[ "${MSW_INSTANCE_DIR:-}" == "${DIR}" ]] || die "MSW_INSTANCE_DIR is '${MSW_INSTANCE_DIR:-}', expected ${DIR}"
+for sub in "" xdg tmp print; do
+    [[ -d "${DIR}/${sub}" ]] || die "${DIR}/${sub} is missing; the session manager creates it before starting an instance"
+done
+
+# Everything the session prints goes to the container log, each line marked
+# with the instance, and to the instance's own log, where the manager reads why
+# a start failed. Not through the manager: the session must outlive a manager
+# restart, and a pipe to a restarted manager would be broken.
+exec > >(exec awk -v prefix="[msw ${ID:0:8}] " '{ print prefix $0; fflush() }' | tee -a "${DIR}/instance.log") 2>&1
+
+# interposers are for session apps, keep them out of the server and drop by
+# value (as svc-selkies/run does)
+if [[ -n "${LD_PRELOAD:-}" ]]; then
+    kept_preload=""
+    IFS=':' read -ra preloads <<< "${LD_PRELOAD}"
+    for preload in "${preloads[@]}"; do
+        case "${preload}" in
+            ""|"${SELKIES_INTERPOSER:-}"|"${SELKIES_WEBCAM_INTERPOSER:-}"|"${FAKE_UDEV_LIB:-}"|/opt/lib/libudev.so.1.0.0-fake) ;;
+            *) kept_preload="${kept_preload:+${kept_preload}:}${preload}" ;;
+        esac
+    done
+    if [[ -n "${kept_preload}" ]]; then
+        export LD_PRELOAD="${kept_preload}"
+    else
+        unset LD_PRELOAD
+    fi
+fi
+
+# nothing container-wide may decide where this instance listens or which
+# display, runtime directory or printer it uses
+unset DISPLAY WAYLAND_DISPLAY SELKIES_ADDR SELKIES_PORT CUSTOM_WS_PORT SELKIES_HTTPS_PORT \
+    SELKIES_UNIX_SOCKET SELKIES_SUBFOLDER SUBFOLDER
+export XDG_RUNTIME_DIR="${DIR}/xdg"
+export CUPS_SERVER="${DIR}/xdg/selkies-cups/cups.sock"
+export SELKIES_PRINT_SPOOL_PATH="${DIR}/print"
+export SELKIES_WEB_ROOT=/usr/share/musescore-web/client
+
+exec selkies session \
+    --runtime-dir="${XDG_RUNTIME_DIR}" \
+    --session="bash /defaults/startwm.sh" \
+    --wayland-session="bash /defaults/startwm_wayland.sh" \
+    --unix-socket="${DIR}/selkies.sock" \
+    --port= \
+    --https-port= \
+    --enable-https=false \
+    --enable-basic-auth=false \
+    --subfolder="/s/${ID}/"

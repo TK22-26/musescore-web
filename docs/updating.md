@@ -5,7 +5,9 @@ is never replaced behind your back.
 
 ## Update
 
-1. Save your work in MuseScore and close it.
+1. Save your work in every tab. Stopping the container closes each MuseScore and copies new scores that
+   were never saved to `scores/Recovered/`, but a score you edited is only as current as its last
+   autosave.
 2. Back up `config/` and `scores/` (see [deployment.md](deployment.md#storage)). Do this especially
    before a new major or minor MuseScore version: older versions may not open files saved by newer ones.
 3. Pull and recreate:
@@ -18,6 +20,10 @@ is never replaced behind your back.
    ```
 
 Do not use `docker compose down -v` or delete `config/` during routine updates.
+
+If you keep a `compose.yaml` from before per-tab MuseScore instances, download the current one, or add
+`stop_grace_period: 45s` to the `musescore` service. Docker otherwise stops the container after 10
+seconds, before every MuseScore has closed; their new scores are still rescued at the next start.
 
 ## Get notified about updates (optional)
 

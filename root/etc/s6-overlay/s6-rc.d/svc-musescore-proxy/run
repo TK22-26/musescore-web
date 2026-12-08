@@ -1,0 +1,7 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# HTTPS, the login and routing on port 3001 (/etc/musescore-web/nginx.conf).
+# -e stderr: nginx opens its compiled-in error log before it reads the
+# configuration; the application user cannot write that path.
+exec s6-setuidgid abc nginx -e stderr -c /etc/musescore-web/nginx.conf

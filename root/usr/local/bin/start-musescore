@@ -1,18 +1,43 @@
 #!/usr/bin/env bash
-# Stable launcher for MuseScore Studio inside the container.
+# Stable launcher for MuseScore Studio inside one instance's session.
 #
 # The window manager autostart file is copied into /config only on first run
 # and is never overwritten afterwards, so it points at this fixed path rather
 # than at anything version-specific. Image upgrades replace /opt/musescore and
 # this script; the persisted autostart keeps working.
+#
+# Every browser tab has its own instance (musescore-web-instance), whose
+# environment names it in MSW_INSTANCE_ID and MSW_INSTANCE_DIR. MuseScore
+# instances that share a temporary directory join one group that quits
+# together and moves scores between windows, and instances that share a data
+# directory overwrite each other's session and unsaved new scores. Each one
+# therefore gets the instance's own TMPDIR and XDG_DATA_HOME, which the session
+# manager has created and seeded from the persistent profile. Settings
+# (MuseScore4.ini under XDG_CONFIG_HOME) stay shared.
 set -euo pipefail
+
+die() {
+    echo "start-musescore: $*" >&2
+    exit 1
+}
 
 readonly APPRUN=/opt/musescore/AppRun
 
-if [[ ! -x "${APPRUN}" ]]; then
-    echo "start-musescore: ${APPRUN} is missing or not executable; the image is damaged" >&2
-    exit 1
-fi
+[[ -x "${APPRUN}" ]] || die "${APPRUN} is missing or not executable; the image is damaged"
+
+id="${MSW_INSTANCE_ID:-}"
+[[ "${id}" =~ ^[0-9a-f]{32}$ ]] \
+    || die "MSW_INSTANCE_ID is '${id}': MuseScore starts only inside an instance's session, never with the shared directories"
+[[ "${MSW_INSTANCE_DIR:-}" == "/run/musescore-web/instances/${id}" ]] \
+    || die "MSW_INSTANCE_DIR is '${MSW_INSTANCE_DIR:-}', expected /run/musescore-web/instances/${id}"
+[[ -d "${MSW_INSTANCE_DIR}/tmp" ]] || die "${MSW_INSTANCE_DIR}/tmp is missing"
+data_home="${HOME}/.local/state/musescore-web/instances/${id}/data"
+[[ -d "${data_home}" ]] || die "${data_home} is missing; the session manager creates it before starting an instance"
+
+export TMPDIR="${MSW_INSTANCE_DIR}/tmp"
+export XDG_DATA_HOME="${data_home}"
+# fonts the user adds stay shared: fontconfig looks in XDG_DATA_HOME/fonts
+ln -sfn "${HOME}/.local/share/fonts" "${XDG_DATA_HOME}/fonts"
 
 # File dialogs that have no remembered location start in the scores mount.
 # init-musescore-config has already verified that /scores is writable.

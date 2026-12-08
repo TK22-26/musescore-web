@@ -110,14 +110,19 @@ LABEL \
 #   file transfer, the files panel and printing are re-enabled explicitly
 #   because they are part of the score import/export workflow.
 # - No Docker-in-Docker, Steam shim, gamepad or webcam devices.
-# - Co-control: another tab or device of the same login joins the session
-#   beside the first instead of taking it over; the first page keeps the
-#   display size while it is in use. No view-only or gamepad links are
-#   offered, and the sharing section is hidden: only the login opens the
-#   session.
-# - The streaming WebSocket accepts only the page's own origin: an empty
-#   value is Selkies' same-origin default, which the base image opens to any
-#   origin ('*'). Compose passes MUSESCORE_ORIGIN here when it is set.
+# - Every browser tab gets a MuseScore of its own (svc-musescore-sessions):
+#   a page opening another tab's MuseScore takes it over, so sharing is off.
+#   No view-only or gamepad links are offered, and the sharing section is
+#   hidden: only the login opens a session.
+# - The MUSESCORE_* values are the defaults of the per-tab instances: at most
+#   4 at once (and only while the container has 1536 MiB free when it has a
+#   memory limit), one of them started ahead for the next tab, a closed tab's
+#   MuseScore kept 30 minutes to reconnect, never-saved new scores rescued to
+#   /scores/Recovered. docs/deployment.md describes each one.
+# - Streaming WebSockets and the instance API accept only the page's own
+#   origin: an empty value is Selkies' same-origin default, which the base
+#   image opens to any origin ('*'). Compose passes MUSESCORE_ORIGIN here
+#   when it is set.
 # - Audio in 5 ms Opus frames instead of the 10 ms default, halving the delay
 #   each frame adds.
 # - Links MuseScore opens go to musescore-web-open-url ($BROWSER), which shows
@@ -132,7 +137,7 @@ ENV \
   SELKIES_FILE_TRANSFERS="upload,download" \
   SELKIES_UI_SIDEBAR_SHOW_FILES=true \
   SELKIES_PRINTING_ENABLED=true \
-  SELKIES_ENABLE_SHARING=true \
+  SELKIES_ENABLE_SHARING=false \
   SELKIES_ENABLE_SHARED=false \
   SELKIES_UI_SIDEBAR_SHOW_SHARING=false \
   SELKIES_ALLOWED_ORIGINS="" \
@@ -143,7 +148,15 @@ ENV \
   NO_STEAM=true \
   NO_GAMEPAD=true \
   NO_WEBCAM=true \
-  S6_BEHAVIOUR_IF_STAGE2_FAILS=2
+  S6_BEHAVIOUR_IF_STAGE2_FAILS=2 \
+  MUSESCORE_MAX_INSTANCES=4 \
+  MUSESCORE_INSTANCE_MEMORY_MB=1536 \
+  MUSESCORE_SPARE_INSTANCES=1 \
+  MUSESCORE_DETACHED_GRACE=30m \
+  MUSESCORE_ATTACH_TIMEOUT=2m \
+  MUSESCORE_START_TIMEOUT=60s \
+  MUSESCORE_STOP_TIMEOUT=10s \
+  MUSESCORE_RESCUE_DIR=/scores/Recovered
 
 COPY --from=extract /opt/musescore /opt/musescore
 
@@ -169,6 +182,8 @@ RUN \
   apt-get update && \
   DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
     libasound2-plugins \
+    nginx \
+    openssl \
     python3-gi \
     gir1.2-gtk-3.0 && \
   echo "**** route ALSA output to the session PulseAudio server ****" && \
@@ -212,11 +227,60 @@ RUN \
 COPY LICENSE THIRD_PARTY_NOTICES.md SOURCE_COMPLIANCE.md /usr/share/doc/musescore-web/
 COPY root/ /
 
-# the link handler must be runnable and importable with the packages above;
-# that nothing comes before it in Qt's lookup (xdg-open, DEFAULT_BROWSER) is a
-# property of the running session, checked by the release tests
+# One Selkies session per browser tab (musescore-web-instance, started by the
+# session manager) replaces the base image's single desktop and the service
+# that stops the container when that desktop's application exits.
+# reviewed_launch is the SHA-256 of the base image's svc-selkies/run as
+# reviewed: the Selkies command line in musescore-web-instance follows it. When
+# a base image update changes it, the build stops here so that the launcher is
+# reviewed against the new one instead of drifting from it.
+# The web client is the base image's, with the tab guard loaded first: the
+# anchor is the first element of the page, before every script of the client.
 RUN \
-  test -x "${BROWSER}" && \
-  python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/musescore-web"); import open_url, gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+  set -eu && \
+  reviewed_launch=3b0b1b7e028cef28271b60747791a7910bb225448f5534567f91e958825af3d3 && \
+  if ! echo "${reviewed_launch}  /etc/s6-overlay/s6-rc.d/svc-selkies/run" | sha256sum --check --status; then \
+    echo "the base image's svc-selkies/run changed (sha256 $(sha256sum /etc/s6-overlay/s6-rc.d/svc-selkies/run | cut -d' ' -f1)):" >&2; \
+    echo "review root/usr/local/bin/musescore-web-instance against it, then update reviewed_launch in the Dockerfile" >&2; \
+    exit 1; \
+  fi && \
+  rm \
+    /etc/s6-overlay/s6-rc.d/user/contents.d/svc-selkies \
+    /etc/s6-overlay/s6-rc.d/user/contents.d/svc-app-exit && \
+  cp -a /usr/share/selkies/web /usr/share/musescore-web/client && \
+  cp /usr/share/musescore-web/client-overlay/msw-guard.js /usr/share/musescore-web/client/ && \
+  anchor='<meta charset="utf-8">' && \
+  index=/usr/share/musescore-web/client/index.html && \
+  count="$(grep -o -F "${anchor}" "${index}" | wc -l)" && \
+  if [ "${count}" -ne 1 ]; then \
+    echo "${index}: expected ${anchor} exactly once, found ${count}; place the tab guard by hand" >&2; \
+    exit 1; \
+  fi && \
+  sed -i "s#${anchor}#&<script src=\"msw-guard.js\"></script>#" "${index}" && \
+  test "$(grep -o -F '<script src="msw-guard.js"></script>' "${index}" | wc -l)" -eq 1
 
-EXPOSE 3000 3001
+# The programs must run with the packages above, and the proxy configuration
+# must load (with a throwaway certificate and login standing in for the ones
+# init-musescore-config provides at start). That nothing comes before the link
+# handler in Qt's lookup (xdg-open, DEFAULT_BROWSER) is a property of the
+# running session, checked by the release tests.
+RUN \
+  set -eu && \
+  for program in "${BROWSER}" musescore-web-sessiond musescore-web-instance musescore-web-instance-close \
+      musescore-web-certwatch start-musescore; do \
+    command -v "${program}" > /dev/null || { echo "${program} is missing or not executable" >&2; exit 1; }; \
+  done && \
+  python3 -I -B -c 'import sys; sys.path.insert(0, "/usr/local/lib/musescore-web"); import open_url, close_instance, sessiond.main, gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' && \
+  install -d /run/musescore-web/nginx /tmp/nginx-check && \
+  openssl req -x509 -nodes -days 1 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -subj /CN=check \
+    -keyout /tmp/nginx-check/cert.key -out /tmp/nginx-check/cert.pem 2> /dev/null && \
+  printf 'check:%s\n' "$(openssl passwd -6 check)" > /tmp/nginx-check/htpasswd && \
+  sed \
+    -e 's#/config/ssl/#/tmp/nginx-check/#' \
+    -e 's#/run/musescore-web/htpasswd#/tmp/nginx-check/htpasswd#' \
+    /etc/musescore-web/nginx.conf > /tmp/nginx-check/nginx.conf && \
+  test "$(grep -c '/tmp/nginx-check/' /tmp/nginx-check/nginx.conf)" -eq 3 && \
+  nginx -e stderr -t -q -c /tmp/nginx-check/nginx.conf && \
+  rm -rf /tmp/nginx-check /run/musescore-web
+
+EXPOSE 3001

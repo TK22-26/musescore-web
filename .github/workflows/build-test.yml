@@ -176,6 +176,7 @@ jobs:
           cp "${RUNNER_TEMP}/record.json" "${RUNNER_TEMP}/evidence/record.json"
           if [[ -d "${RUNNER_TEMP}/smoke" ]]; then
             cp "${RUNNER_TEMP}/smoke/results.json" "${RUNNER_TEMP}/evidence/" 2>/dev/null || true
+            cp "${RUNNER_TEMP}/smoke/av-sync.json" "${RUNNER_TEMP}/evidence/" 2>/dev/null || true
             cp -r "${RUNNER_TEMP}/smoke/compliance" "${RUNNER_TEMP}/evidence/" 2>/dev/null || true
           fi
 

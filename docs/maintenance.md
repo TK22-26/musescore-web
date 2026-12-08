@@ -44,32 +44,58 @@ on the previous good digest; the next scheduled run sees that the state is uncha
 
 ### What the release gates prove
 
-Every gate runs on each platform, natively, against that platform's image.
+Every gate runs on each platform, natively, against that platform's image. The candidate is deployed
+with the published `compose.yaml` and PUID/PGID 1234, first with the default instance settings, then with
+no spare, a limit of 3 and a 20-second grace period for the tab checks.
 
 | Gate | Evidence |
 | --- | --- |
 | Labels, notices | OCI labels, upstream version, every license file and the checksummed notice index are in the image |
 | Architecture, version | `file` on the MuseScore binary; `--long-version` reports the expected release |
-| Startup | Init completes, HTTPS answers, MuseScore runs and maps a visible window, using the published `compose.yaml` with PUID/PGID 1234 |
-| Exposure, auth | Only `127.0.0.1:3001` is published; 401 without or with a wrong password, 200 with the right one |
-| Origin | An authenticated WebSocket upgrade from a foreign origin is refused with 403 |
+| Startup | Init completes, HTTPS answers, the session manager answers, and exactly one spare instance is ready with a visible MuseScore window |
+| Exposure | Only `127.0.0.1:3001` is published; inside the container only port 3001 listens on TCP (every Selkies session is on a Unix socket) |
+| Auth | `/`, the instance API and an instance's page answer 401 without or with a wrong password, 200 with the right one |
+| Origin | An authenticated WebSocket upgrade of an instance from a foreign origin is refused with 403 |
+| CSRF | The instance API refuses to start a MuseScore for a request from another origin, marked cross-site, or without an `Origin` (403), and none is started |
 | Non-root, hardening | MuseScore runs as the session user, never root; `sudo` is unusable |
+| Instance directories | MuseScore's `TMPDIR` (with its IPC socket) and `XDG_DATA_HOME` are the instance's own; there is no IPC socket in the shared `/tmp` |
 | Links | MuseScore's environment names the link handler as `BROWSER`, with no `DEFAULT_BROWSER` and no executable `xdg-open` ahead of it. Driven with xdotool, the handler shows a sign-in link, copies it to the clipboard, refuses an address from another attempt, and delivers the matching one to a stand-in loopback listener |
-| Audio routing, latency | MuseScore holds a playback stream on the session's PulseAudio server, which Selkies streams to the browser. That stream buffers no more than the seeded output buffer, so the setting reached the audio path |
+| Audio routing, latency | MuseScore holds a playback stream on its instance's PulseAudio server, which Selkies streams to the browser. That stream buffers no more than the seeded output buffer, so the setting reached the audio path |
 | Export | Simple and complex fixtures export to PDF, MIDI, MusicXML and MSCZ; the MSCZ reopens and re-exports without losing notation |
-| Browser | Headless Chrome logs in and renders the streamed desktop (non-trivial, colourful frame). A second page with another screen size renders too, and `/api/sessions` lists both as controllers: it joined instead of taking over |
-| Settings | The seeded scores folder, disabled in-app update check and autostart persist in `/config` |
-| Persistence | Settings and scores survive container recreation, with the configured ownership |
-| App close | Closing MuseScore leaves the session up, with a menu entry to relaunch it |
-| Scores guard | A missing or unwritable `/scores` mount stops the container with an explicit message |
-| Instances | A second instance from its own directory and port runs beside the first |
+| Settings | The seeded scores folder, disabled in-app update check, output buffer, 2-minute autosave and autostart persist in `/config` |
+| Hand-over | Headless Chrome opens the address and is given the ready spare, renders it, and a new spare is started |
+| A/V sync | MuseScore plays a fixture with one note per bar and one bar per system. In the page, a probe on the audio output and the presented video frames time, bar by bar, the note against the first frame showing the cursor on its system. The median offset must be within −30 to +20 ms (sound late is positive), with p90 − p10 ≤ 25 ms and drift ≤ 5 ms, over at least 15 bars. The run records it in `av-sync.json`. CI has no sound card, so a real output device adds its own latency (wired: 10–40 ms; Bluetooth: far more), which the window allows for |
+| Shutdown | `docker compose stop` ends every instance through the manager within the 45-second grace period |
+| Persistence | Settings and scores survive container recreation, with the configured ownership; the address of an instance from before the restart shows the ended page |
+| Tabs | Two tabs get instances of their own; a reload keeps its instance; a duplicated tab gets a new one and leaves the original connected; at the limit a tab gets the instance list and the API refuses with 503 |
+| Tab isolation | The three MuseScore processes have different displays, runtime, temporary and data directories |
+| App close | Quitting MuseScore in one tab ends only that MuseScore; the others keep running, the instance and container stay up, and the desktop menu can relaunch it |
+| Shared score | The same score opened in two tabs is reported open in both by the manager, and both tabs show the warning naming it |
+| Manager restart | After SIGKILL, s6 restarts the session manager, which adopts all running instances; no MuseScore restarts, and a tab still renders |
+| Browser | A second browser context reconnects to a tab's instance, and the first page shows that it was taken over; a closed tab's instance ends as idle after the grace period, and its address shows the ended page |
+| Instance end | An ended instance leaves no process and no runtime directory |
+| Profile | Real MuseScore sessions leave only files the manager knows how to handle; a closed instance's unsaved new score is copied to `scores/Recovered/`, owned by PUID, unchanged; `MuseScore4.ini` keeps its seeded keys |
+| Restart rescue | After `docker kill`, the next start rescues the unsaved new score of the killed instance |
 | TLS | Every MuseScore session of the run logs Qt's OpenSSL backend as active (Qt loads OpenSSL at run time; the image's OpenSSL 3 serves both platforms), so MuseScore's online features have HTTPS |
+| Scores guard, settings guard | A missing or unwritable `/scores` mount, or `EXIT_ON_APP_CLOSE=true`, stops the container with an explicit message |
+| Deployments | A second deployment from its own directory and port runs beside the first |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 
 **Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
-end-to-end playback latency, keyboard shortcuts across browsers, the clipboard between the session and a
+the delay from pressing play to hearing it, keyboard shortcuts across browsers, the clipboard between the session and a
 real browser, file-dialog workflows, sign-in with a real MuseScore.com account (only the handler's relay
-is tested), and MuseScore actually invoking the handler (the tests check the environment Qt reads).
+is tested), MuseScore actually invoking the handler (the tests check the environment Qt reads), tab
+behaviour in Firefox and Safari (the gates use Chrome), and MuseScore's own autosave of a new score (the
+rescue gate plants the autosave file).
+
+### The pinned Selkies launch
+
+Each instance's Selkies session is started by `root/usr/local/bin/musescore-web-instance`, which follows
+the base image's `svc-selkies/run` with the differences its header lists. The image build checks that
+file against a reviewed SHA-256 (`reviewed_launch` in the `Dockerfile`) and fails when the base image
+changes it. When that happens, compare the new `svc-selkies/run` with the old one, carry every relevant
+change into `musescore-web-instance`, and update the hash. The build also fails when the Selkies web
+client no longer has the single `<meta charset="utf-8">` that the tab guard is inserted after.
 
 ## Manual runs
 

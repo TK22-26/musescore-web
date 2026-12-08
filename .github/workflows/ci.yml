@@ -27,9 +27,11 @@ jobs:
       - name: Shell scripts
         run: |
           shellcheck --version
-          shellcheck scripts/*.sh tests/*.sh root/usr/local/bin/start-musescore root/defaults/autostart \
-            root/defaults/autostart_wayland deploy/musescore-web-check-update
-          shellcheck --shell=bash root/etc/s6-overlay/s6-rc.d/init-musescore-config/run
+          shellcheck scripts/*.sh tests/*.sh root/usr/local/bin/start-musescore root/usr/local/bin/musescore-web-instance \
+            root/usr/local/bin/musescore-web-certwatch root/defaults/autostart root/defaults/autostart_wayland \
+            deploy/musescore-web-check-update
+          shellcheck --shell=bash root/etc/s6-overlay/s6-rc.d/init-musescore-config/run \
+            root/etc/s6-overlay/s6-rc.d/svc-musescore-*/run
 
       - name: Workflows
         env:
@@ -49,11 +51,21 @@ jobs:
 
       - name: Python scripts
         run: |
-          python3 -m py_compile scripts/*.py tests/*.py root/usr/local/lib/musescore-web/*.py \
-            root/usr/local/bin/musescore-web-open-url
+          python3 -m py_compile scripts/*.py tests/*.py root/usr/local/bin/musescore-web-open-url \
+            root/usr/local/bin/musescore-web-instance-close root/usr/local/bin/musescore-web-sessiond
+          python3 -m compileall -q root/usr/local/lib/musescore-web
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: JavaScript
+        run: |
+          node --version
+          for f in root/usr/share/musescore-web/client-overlay/*.js root/usr/local/lib/musescore-web/sessiond/static/*.js \
+              tests/browser/*.js tests/browser/*.mjs; do
+            node --check "$f"
+          done
+          node --test tests/browser/*.test.mjs
 
       - name: Executable bits
         run: |
@@ -70,7 +82,7 @@ jobs:
           exit "$status"
 
       - name: Compose file security properties
-        run: python3 tests/check_compose.py compose.yaml
+        run: python3 tests/check_compose.py compose.yaml Dockerfile
 
       - name: Fixtures are valid MusicXML
         run: |
