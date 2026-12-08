@@ -116,8 +116,12 @@ try {
   if (!sessionsResponse.ok()) {
     throw new Error(`GET /api/sessions answered HTTP ${sessionsResponse.status()}`);
   }
-  const sessions = await sessionsResponse.json();
-  result.sessions = sessions;
+  const listing = await sessionsResponse.json();
+  result.sessions = listing;
+  if (!listing || !Array.isArray(listing.sessions)) {
+    throw new Error(`GET /api/sessions returned no session list: ${JSON.stringify(listing)}`);
+  }
+  const { sessions } = listing;
   const roles = sessions.map((s) => s.role);
   if (sessions.length !== 2 || !roles.every((role) => role === 'controller')) {
     throw new Error(`expected both pages connected as controllers, the server lists ${JSON.stringify(roles)}`);
