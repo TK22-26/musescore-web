@@ -63,7 +63,7 @@ Every gate runs on each platform, natively, against that platform's image.
 | App close | Closing MuseScore leaves the session up, with a menu entry to relaunch it |
 | Scores guard | A missing or unwritable `/scores` mount stops the container with an explicit message |
 | Instances | A second instance from its own directory and port runs beside the first |
-| TLS | The `libssl` that Qt's OpenSSL backend loads at run time is in the AppImage or the image, so MuseScore's online features have TLS on each platform |
+| TLS | Every MuseScore session of the run logs Qt's OpenSSL backend as active (Qt loads OpenSSL at run time; the image's OpenSSL 3 serves both platforms), so MuseScore's online features have HTTPS |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 
 **Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,

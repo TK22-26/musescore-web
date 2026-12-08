@@ -508,22 +508,20 @@ second_compose down --timeout 30 > /dev/null
 pass instances "a second instance from its own directory runs beside the first on port ${SECOND_PORT}"
 
 # ---- TLS for MuseScore's online features ---------------------------------------------
-# Qt loads OpenSSL at run time: the libssl the TLS backend asks for must be in the
-# AppImage or the image (the x86_64 AppImage bundles its own, the aarch64 one does not)
-tls="$(docker run --rm --entrypoint /bin/bash "${IMAGE}" -c '
-    set -euo pipefail
-    mapfile -t plugins < <(find /opt/musescore -path "*/tls/libqopensslbackend.so")
-    (( ${#plugins[@]} == 1 )) || { echo "expected one Qt OpenSSL TLS backend, found ${#plugins[@]}"; exit 1; }
-    mapfile -t names < <(grep -aoE "libssl\.so\.[0-9]+(\.[0-9]+)?" "${plugins[0]}" | sort -u)
-    (( ${#names[@]} > 0 )) || { echo "the TLS backend names no libssl"; exit 1; }
-    for name in "${names[@]}"; do
-        if [[ -e "/opt/musescore/lib/${name}" ]]; then echo "${name} bundled in the AppImage"; exit 0; fi
-        if ldconfig -p | grep -F " ${name} " > /dev/null; then echo "${name} from the image"; exit 0; fi
-    done
-    echo "the TLS backend asks for ${names[*]}, none of which is in the AppImage or the image"
-    exit 1
-' 2>&1)" || fail tls "${tls}"
-pass tls "Qt's OpenSSL TLS backend finds ${tls}"
+# Qt loads OpenSSL at run time (the aarch64 AppImage bundles none), so only Qt itself can
+# say whether HTTPS works. MuseScore logs Qt's TLS status at every start (src/app/main.cpp),
+# and every session of this run (the first container and its recreation) must report it.
+mapfile -t ssl_info < <(sudo find "${WORK}/config/.local/share" -path '*/logs/*.log' -type f \
+    -exec grep -ho 'SSL Info: .*' {} + 2>/dev/null)
+printf '%s\n' "${ssl_info[@]}" > "${OUT}/musescore-ssl-info.txt"
+(( ${#ssl_info[@]} > 0 )) || fail tls "MuseScore logged no SSL Info line under /config/.local/share/*/logs"
+for line in "${ssl_info[@]}"; do
+    [[ "${line}" == *"supported: 1,"* && "${line}" == *"active backend: openssl,"* ]] \
+        || fail tls "MuseScore reports TLS unavailable: ${line}"
+done
+runtime="$(sed -n 's/.*, runtime: \([^,]*\), active backend.*/\1/p' <<< "${ssl_info[-1]}")"
+[[ -n "${runtime}" ]] || fail tls "could not read the OpenSSL runtime version from: ${ssl_info[-1]}"
+pass tls "Qt's OpenSSL backend is active in all ${#ssl_info[@]} MuseScore sessions (runtime ${runtime})"
 
 # ---- inventory for license compliance -----------------------------------------
 mkdir -p "${OUT}/compliance"
