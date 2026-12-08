@@ -80,7 +80,7 @@ collect_diagnostics() {
     if as_app xwd -root -silent > "${OUT}/x11-root.xwd" 2>/dev/null && command -v convert > /dev/null; then
         convert "xwd:${OUT}/x11-root.xwd" "${OUT}/x11-root.png" 2>/dev/null && rm -f "${OUT}/x11-root.xwd"
     fi
-    sudo find "${WORK}/scores" -maxdepth 3 -printf '%u:%g %m %s %p\n' > "${OUT}/scores-listing.txt" 2>&1
+    sudo find "${WORK}/scores" -maxdepth 3 -printf '%u:%g %m %s %p\n' 2>&1 | tee "${OUT}/scores-listing.txt" > /dev/null
     python3 - "${RESULTS}" "${OUT}/results.json" <<'EOF'
 import json, sys
 checks = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
@@ -204,6 +204,7 @@ reported="$(as_app env QT_QPA_PLATFORM=offscreen /opt/musescore/AppRun --long-ve
 [[ "${reported}" == *"${VERSION}"* ]] || fail version "AppRun --long-version reports '${reported}'"
 pass version "${reported}"
 
+# shellcheck disable=SC2016  # the loop is expanded by bash inside the container
 window_geometry="$(as_app bash -c 'for w in $(xdotool search --onlyvisible --name MuseScore); do xdotool getwindowname "$w"; xdotool getwindowgeometry "$w"; done')"
 printf '%s\n' "${window_geometry}" > "${OUT}/musescore-windows.txt"
 max_width="$(grep -oE 'Geometry: [0-9]+x[0-9]+' <<< "${window_geometry}" | sed -E 's/Geometry: ([0-9]+)x.*/\1/' | sort -n | tail -1)"
@@ -235,14 +236,14 @@ export_score /scores/smoke/out/advanced.mscz /scores/smoke/out/advanced-reopened
 S="${WORK}/scores/smoke"
 sudo python3 "${REPO}/tests/validate_exports.py" --fixture "${S}/simple.musicxml" \
     --pdf "${S}/out/simple.pdf" --midi "${S}/out/simple.mid" --musicxml "${S}/out/simple.musicxml" \
-    --mscz "${S}/out/simple.mscz" > "${OUT}/validate-simple.json" \
+    --mscz "${S}/out/simple.mscz" | tee "${OUT}/validate-simple.json" > /dev/null \
     || fail export-validation "simple fixture exports are invalid"
 sudo python3 "${REPO}/tests/validate_exports.py" --fixture "${S}/advanced.musicxml" \
     --pdf "${S}/out/advanced.pdf" --pdf "${S}/out/advanced-reopened.pdf" --midi "${S}/out/advanced.mid" \
-    --musicxml "${S}/out/advanced.musicxml" --mscz "${S}/out/advanced.mscz" > "${OUT}/validate-advanced.json" \
+    --musicxml "${S}/out/advanced.musicxml" --mscz "${S}/out/advanced.mscz" | tee "${OUT}/validate-advanced.json" > /dev/null \
     || fail export-validation "advanced fixture exports are invalid"
 sudo python3 "${REPO}/tests/validate_exports.py" --fixture "${S}/advanced.musicxml" \
-    --musicxml "${S}/out/advanced-reopened.musicxml" > "${OUT}/validate-advanced-reopened.json" \
+    --musicxml "${S}/out/advanced-reopened.musicxml" | tee "${OUT}/validate-advanced-reopened.json" > /dev/null \
     || fail export-validation "notation lost after saving and reopening the native score"
 sudo cp "${S}/out/advanced.pdf" "${OUT}/advanced.pdf"
 owner="$(sudo stat -c '%u:%g' "${S}/out/advanced.mscz")"
