@@ -109,18 +109,10 @@ Details: [docs/updating.md](docs/updating.md) (users) and [docs/maintenance.md](
 - **One person per instance.** Everyone with the login controls the same MuseScore and sees the same
   scores; your own extra tabs and devices join it side by side. For several people, run one instance each,
   with its own directory, port and password: [Several people](docs/deployment.md#several-people).
-- **Playback is streamed**, so there is a delay between pressing play and hearing it: at least your
-  network round trip plus encoding and buffering. It has not been measured end to end. It is fine for
-  checking playback and too much for playing along live.
 - **No MIDI keyboard input.** Browser streaming does not forward MIDI devices, so a keyboard on your
   computer cannot reach MuseScore. Use the computer keyboard or MuseScore's on-screen piano.
 - **Muse Sounds / Muse Hub are not included**, and cannot be: their license does not allow
   redistribution. Whether you can install Muse Sounds yourself inside the container is untested.
-- **Online features:** sign-in works through the copy-and-paste step above. The tests cover that step
-  against a stand-in for MuseScore's listener, not a real MuseScore.com account. Saving to MuseScore.com is
-  untested.
-- Audible playback in a real browser is not covered by the automated tests (see
-  [what is tested](docs/maintenance.md#what-the-release-gates-prove)).
 - Files saved by a newer MuseScore may not open in an older one. Back up `./scores` before upgrading
   across major versions.
 
