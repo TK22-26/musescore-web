@@ -30,7 +30,9 @@ readonly PORT=3001
 readonly SECOND_PROJECT=musescore-smoke-second
 readonly SECOND_PORT=3002
 readonly APP_BIN=/opt/musescore/bin/mscore4portable
-readonly APP_NAME=mscore4portable
+# the MuseScore process itself: its command line starts with the binary (the kernel's
+# process name is not used, MuseScore may rename its main thread)
+readonly APP_PATTERN="^${APP_BIN}( |\$)"
 readonly LINK_HANDLER=/usr/local/bin/musescore-web-open-url
 readonly LINK_WINDOW='Open in your browser - MuseScore Web'
 # the container compose started for PROJECT; set by start_stack
@@ -63,6 +65,14 @@ fail() {
     echo "::error title=Smoke test failed: $1::${2:-}"
     exit 1
 }
+
+# a command that fails outside an explicit gate check still names itself in the results
+unexpected_error() {
+    local line="$1" command="$2"
+    trap - ERR
+    fail unexpected-error "line ${line}: ${command}"
+}
+trap 'unexpected_error "${LINENO}" "${BASH_COMMAND}"' ERR
 
 compose() {
     docker compose -p "${PROJECT}" --project-directory "${WORK}" -f "${WORK}/compose.yaml" "$@"
@@ -111,6 +121,7 @@ EOF
 
 cleanup() {
     local status=$?
+    trap - ERR
     collect_diagnostics
     compose down --timeout 30 > /dev/null 2>&1 || true
     if [[ -f "${WORK}/second/compose.yaml" ]]; then
@@ -155,7 +166,8 @@ websocket_status() {
 # first match, and under pipefail the producer's SIGPIPE would turn that match into a failure.
 init_done() { docker logs "${CONTAINER}" 2>&1 | grep '\[ls.io-init\] done\.' > /dev/null; }
 https_up() { [[ "$(http_status)" == "401" ]]; }
-app_running() { docker exec "${CONTAINER}" pgrep -u "${TEST_UID}" -f "${APP_BIN}"; }
+app_pid() { docker exec "${CONTAINER}" pgrep -n -u "${TEST_UID}" -f "${APP_PATTERN}"; }
+app_running() { app_pid; }
 app_window() { as_app xdotool search --onlyvisible --name 'MuseScore'; }
 
 start_stack() {
@@ -269,8 +281,10 @@ pass hardening "session user cannot escalate with sudo"
 
 # Qt opens links with an executable xdg-open, else $DEFAULT_BROWSER, else $BROWSER:
 # the session's xdg-open must stay disabled and MuseScore must see the handler
-app_pid="$(docker exec "${CONTAINER}" pgrep -n -u "${TEST_UID}" -x "${APP_NAME}")"
-docker exec "${CONTAINER}" cat "/proc/${app_pid}/environ" | tr '\0' '\n' > "${OUT}/musescore-environment.txt"
+pid="$(app_pid)" || fail links "no MuseScore process to inspect"
+# read as the session user: root in the container has no CAP_SYS_PTRACE for another user's process
+as_app cat "/proc/${pid}/environ" | tr '\0' '\n' > "${OUT}/musescore-environment.txt" \
+    || fail links "cannot read MuseScore's environment"
 grep -Fx "BROWSER=${LINK_HANDLER}" "${OUT}/musescore-environment.txt" > /dev/null \
     || fail links "MuseScore's environment does not name ${LINK_HANDLER} as BROWSER"
 if grep -E '^DEFAULT_BROWSER=' "${OUT}/musescore-environment.txt" > /dev/null; then
