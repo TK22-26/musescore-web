@@ -91,6 +91,7 @@ gh workflow run release.yml
 
 ## Package visibility
 
-GHCR packages created by a workflow can start out private. After the first publish, make the package
-public once under **Package settings → Danger Zone → Change visibility**. The `verify-public` job fails
-until this is done.
+The package is linked to this public repository through the `org.opencontainers.image.source` label, and
+on its first publish it was created public. If it ever becomes private (for example after being re-created
+in another account), the `verify-public` job fails. Restore the visibility under
+**Package settings → Danger Zone → Change visibility**.

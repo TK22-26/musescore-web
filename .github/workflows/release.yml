@@ -344,14 +344,15 @@ jobs:
           FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REASON: ${{ needs.discover.outputs.reason }}
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
           title="Release pipeline failing"
           existing="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --label release-failure --json number --jq '.[0].number // empty')"
           if [[ "${FAILED}" == "true" ]]; then
             gh label create release-failure --repo "${GITHUB_REPOSITORY}" --color B60205 \
               --description "Automated release workflow failures" --force > /dev/null
-            body="Run ${RUN_URL} failed (${GITHUB_EVENT_NAME}). Discovery: ${REASON:-n/a}. Job results: ${RESULTS}. The previously published image was not replaced."
+            results="$(jq -r 'to_entries | map("\(.key)=\(.value.result)") | join(", ")' <<< "${NEEDS}")"
+            body="Run ${RUN_URL} failed (${GITHUB_EVENT_NAME}). Discovery: ${REASON:-n/a}. Job results: ${results}. Tags \`latest\` and \`X.Y.Z\` were not moved by this run."
             if [[ -n "${existing}" ]]; then
               gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body "${body}"
             else

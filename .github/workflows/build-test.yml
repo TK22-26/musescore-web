@@ -111,12 +111,25 @@ jobs:
 
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          # package-level SBOM: per-file entries make it exceed the 16 MiB attestation limit
+          SYFT_FILE_METADATA_SELECTION: none
         with:
           image: ${{ env.CANDIDATE }}
           format: spdx-json
           output-file: ${{ runner.temp }}/evidence/sbom.spdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Check the SBOM can be attested
+        run: |
+          sbom="${RUNNER_TEMP}/evidence/sbom.spdx.json"
+          size="$(stat -c %s "${sbom}")"
+          packages="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["packages"]))' "${sbom}")"
+          echo "SBOM: ${size} bytes, ${packages} packages"
+          # GitHub attestations accept at most 16 MiB; fail here, before anything is published
+          (( size < 16777216 )) || { echo "::error::SBOM is ${size} bytes, above the 16 MiB attestation limit"; exit 1; }
+          (( packages > 100 )) || { echo "::error::SBOM lists only ${packages} packages"; exit 1; }
 
       - name: Scan for known vulnerabilities (report only)
         id: scan
