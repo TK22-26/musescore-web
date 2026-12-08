@@ -53,10 +53,11 @@ class MuseScoreProcess:
     xauthority: str
 
 
-def read_environ(pid: int) -> dict[str, str] | None:
-    """The environment of a process, or None if it has gone or is not ours."""
+def read_environ(entry: Path) -> dict[str, str] | None:
+    """The environment of the process whose /proc entry this is, or None if it has gone or is not
+    ours."""
     try:
-        raw = Path(f"/proc/{pid}/environ").read_bytes()
+        raw = (entry / "environ").read_bytes()
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return None
     env: dict[str, str] = {}
@@ -79,7 +80,7 @@ def musescore_processes(instance_id: str, proc: Path = Path("/proc")) -> list[Mu
             continue  # gone, a zombie, or not ours
         if executable != MUSESCORE_EXECUTABLE:
             continue
-        env = read_environ(int(entry.name))
+        env = read_environ(entry)
         if env is None or env.get("MSW_INSTANCE_ID") != instance_id:
             continue
         display = env.get("DISPLAY", "")
