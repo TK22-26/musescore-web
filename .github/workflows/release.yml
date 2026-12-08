@@ -424,32 +424,32 @@ jobs:
     timeout-minutes: 20
     permissions: {}
     steps:
-      - name: Pull every platform by digest without credentials
+      - name: Resolve and pull every platform without credentials
         env:
           IMAGE: ${{ needs.discover.outputs.image }}
           DIGEST: ${{ needs.publish.outputs.digest }}
-          RECORD: ${{ needs.discover.outputs.record }}
+          PLATFORM_DIGESTS: ${{ needs.publish.outputs.platform_digests }}
         run: |
           DOCKER_CONFIG="$(mktemp -d)"
           export DOCKER_CONFIG
-          pulled=0
-          platforms=0
-          while read -r platform; do
-            platforms=$((platforms + 1))
-            if docker pull --quiet --platform "${platform}" "${IMAGE}@${DIGEST}"; then
-              pulled=$((pulled + 1))
-              echo "Anonymous pull of \`${IMAGE}@${DIGEST}\` for ${platform} succeeded." >> "${GITHUB_STEP_SUMMARY}"
-            fi
-          done < <(jq -r '.inputs.platforms[].platform' <<< "${RECORD}")
-          if (( platforms > 0 && pulled == platforms )); then
-            exit 0
-          else
-            owner="${GITHUB_REPOSITORY_OWNER}"
-            msg="Anonymous pull succeeded for ${pulled} of ${platforms} platforms. If the package is private, make it public once: https://github.com/users/${owner}/packages/container/package/musescore-web/settings (Danger Zone > Change visibility)."
+          owner="${GITHUB_REPOSITORY_OWNER}"
+          # the index, as an anonymous client resolves it, must list exactly the promoted images
+          if ! index="$(docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" 2>&1)"; then
+            msg="Anonymous clients cannot read ${IMAGE}@${DIGEST}: ${index}. If the package is private, make it public once: https://github.com/users/${owner}/packages/container/package/musescore-web/settings (Danger Zone > Change visibility)."
             echo "::error title=Package not public::${msg}"
             echo "${msg}" >> "${GITHUB_STEP_SUMMARY}"
             exit 1
           fi
+          listed="$(jq -c '.manifests | map({key: "\(.platform.os)/\(.platform.architecture)", value: .digest}) | from_entries' <<< "${index}")"
+          if ! jq -e --argjson want "${PLATFORM_DIGESTS}" '. == $want' <<< "${listed}" > /dev/null; then
+            echo "::error title=Index mismatch::anonymous ${IMAGE}@${DIGEST} lists ${listed}, promoted ${PLATFORM_DIGESTS}"
+            exit 1
+          fi
+          # pull each platform by its own digest: one local image per reference, so they cannot collide
+          while read -r platform digest; do
+            docker pull --quiet --platform "${platform}" "${IMAGE}@${digest}"
+            echo "Anonymous pull of \`${IMAGE}@${digest}\` (${platform}, listed by \`${DIGEST}\`) succeeded." >> "${GITHUB_STEP_SUMMARY}"
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value)"' <<< "${PLATFORM_DIGESTS}")
 
   notify:
     name: Report pipeline health
