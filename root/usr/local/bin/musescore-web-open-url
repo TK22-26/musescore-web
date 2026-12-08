@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""$BROWSER for the MuseScore session: see /usr/local/lib/musescore-web/open_url.py."""
+
+import sys
+
+sys.path.insert(0, "/usr/local/lib/musescore-web")
+
+from open_url import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

@@ -6,3 +6,7 @@
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !SOURCE_COMPLIANCE.md
+
+# never bytecode from local test runs
+**/__pycache__
+**/*.pyc

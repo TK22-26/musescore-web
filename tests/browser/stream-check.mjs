@@ -3,8 +3,11 @@
 // Opens the Selkies web client the way a user would (HTTPS, basic auth,
 // self-signed certificate accepted), waits for the remote desktop stream to
 // render, and fails unless the rendered page shows real, varied content
-// rather than a blank or uniform frame. Saves screenshots and the browser
-// console log for review.
+// rather than a blank or uniform frame. Then opens a second page, as a second
+// tab or device of the same user would, and fails unless it renders too and
+// the server lists both pages as controllers: the second joins the session
+// beside the first instead of taking it over. Saves screenshots and the
+// browser console log for review.
 //
 // Configuration comes from the environment so credentials never appear in
 // process listings:
@@ -52,9 +55,48 @@ function frameStats(buffer) {
   return { width: png.width, height: png.height, colours: colours.size, litFraction: lit / sampled };
 }
 
+const rendersApplication = (stats) => stats.colours >= 200 && stats.litFraction >= 0.25;
+
 fs.mkdirSync(outDir, { recursive: true });
 const consoleLog = fs.createWriteStream(path.join(outDir, 'browser-console.log'));
-const result = { url, channel, passed: false };
+const result = { url, channel, passed: false, pages: {} };
+
+// Open the client in a new page and wait until the stream shows the application.
+async function openStream(context, name, viewport) {
+  const page = await context.newPage();
+  await page.setViewportSize(viewport);
+  page.on('console', (msg) => consoleLog.write(`[${name}] [${msg.type()}] ${msg.text()}\n`));
+  page.on('pageerror', (err) => consoleLog.write(`[${name}] [pageerror] ${err.message}\n`));
+  const entry = { viewport };
+  result.pages[name] = entry;
+
+  const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+  entry.status = response ? response.status() : null;
+  if (entry.status !== 200) {
+    throw new Error(`${name}: expected HTTP 200 from ${url}, got ${entry.status}`);
+  }
+  entry.title = await page.title();
+  await page.waitForSelector('canvas, video', { state: 'attached', timeout: 60_000 });
+
+  const started = Date.now();
+  let stats = null;
+  let shot = null;
+  while (Date.now() - started < deadlineMs) {
+    await page.waitForTimeout(5_000);
+    shot = await page.screenshot();
+    stats = frameStats(shot);
+    if (rendersApplication(stats)) {
+      break;
+    }
+  }
+  fs.writeFileSync(path.join(outDir, `browser-${name}.png`), shot);
+  entry.frame = stats;
+  entry.waitedMs = Date.now() - started;
+  if (!rendersApplication(stats)) {
+    throw new Error(`${name}: stream did not render application content: ${JSON.stringify(stats)}`);
+  }
+  return page;
+}
 
 const browser = await chromium.launch({
   channel,
@@ -65,37 +107,20 @@ try {
   const context = await browser.newContext({
     ignoreHTTPSErrors: true,
     httpCredentials: { username, password },
-    viewport: { width: 1600, height: 1000 },
   });
-  const page = await context.newPage();
-  page.on('console', (msg) => consoleLog.write(`[${msg.type()}] ${msg.text()}\n`));
-  page.on('pageerror', (err) => consoleLog.write(`[pageerror] ${err.message}\n`));
+  await openStream(context, 'first', { width: 1600, height: 1000 });
+  // a second device of the same user, with a smaller screen
+  await openStream(context, 'second', { width: 1280, height: 800 });
 
-  const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-  result.status = response ? response.status() : null;
-  if (result.status !== 200) {
-    throw new Error(`expected HTTP 200 from ${url}, got ${result.status}`);
+  const sessionsResponse = await context.request.get(new URL('api/sessions', url).href);
+  if (!sessionsResponse.ok()) {
+    throw new Error(`GET /api/sessions answered HTTP ${sessionsResponse.status()}`);
   }
-  result.title = await page.title();
-
-  await page.waitForSelector('canvas, video', { state: 'attached', timeout: 60_000 });
-
-  const started = Date.now();
-  let stats = null;
-  let shot = null;
-  while (Date.now() - started < deadlineMs) {
-    await page.waitForTimeout(5_000);
-    shot = await page.screenshot();
-    stats = frameStats(shot);
-    if (stats.colours >= 200 && stats.litFraction >= 0.25) {
-      break;
-    }
-  }
-  fs.writeFileSync(path.join(outDir, 'browser-stream.png'), shot);
-  result.frame = stats;
-  result.waitedMs = Date.now() - started;
-  if (!(stats.colours >= 200 && stats.litFraction >= 0.25)) {
-    throw new Error(`stream did not render application content: ${JSON.stringify(stats)}`);
+  const sessions = await sessionsResponse.json();
+  result.sessions = sessions;
+  const roles = sessions.map((s) => s.role);
+  if (sessions.length !== 2 || !roles.every((role) => role === 'controller')) {
+    throw new Error(`expected both pages connected as controllers, the server lists ${JSON.stringify(roles)}`);
   }
   result.passed = true;
 } catch (error) {

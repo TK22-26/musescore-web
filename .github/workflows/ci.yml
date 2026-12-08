@@ -35,7 +35,12 @@ jobs:
         run: bash tests/test-check-update.sh
 
       - name: Python scripts
-        run: python3 -m py_compile scripts/*.py tests/*.py
+        run: |
+          python3 -m py_compile scripts/*.py tests/*.py root/usr/local/lib/musescore-web/*.py \
+            root/usr/local/bin/musescore-web-open-url
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Executable bits
         run: |
