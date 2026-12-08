@@ -1,15 +1,209 @@
 {
   "latest": {
+    "gates": {
+      "linux/amd64": [
+        {
+          "check": "labels",
+          "status": "pass"
+        },
+        {
+          "check": "notices",
+          "status": "pass"
+        },
+        {
+          "check": "architecture",
+          "status": "pass"
+        },
+        {
+          "check": "startup",
+          "status": "pass"
+        },
+        {
+          "check": "exposure",
+          "status": "pass"
+        },
+        {
+          "check": "origin",
+          "status": "pass"
+        },
+        {
+          "check": "auth",
+          "status": "pass"
+        },
+        {
+          "check": "non-root",
+          "status": "pass"
+        },
+        {
+          "check": "hardening",
+          "status": "pass"
+        },
+        {
+          "check": "links",
+          "status": "pass"
+        },
+        {
+          "check": "version",
+          "status": "pass"
+        },
+        {
+          "check": "app-window",
+          "status": "pass"
+        },
+        {
+          "check": "audio",
+          "status": "pass"
+        },
+        {
+          "check": "audio-latency",
+          "status": "pass"
+        },
+        {
+          "check": "export",
+          "status": "pass"
+        },
+        {
+          "check": "browser",
+          "status": "pass"
+        },
+        {
+          "check": "settings",
+          "status": "pass"
+        },
+        {
+          "check": "app-close",
+          "status": "pass"
+        },
+        {
+          "check": "persistence",
+          "status": "pass"
+        },
+        {
+          "check": "scores-guard",
+          "status": "pass"
+        },
+        {
+          "check": "instances",
+          "status": "pass"
+        },
+        {
+          "check": "tls",
+          "status": "pass"
+        },
+        {
+          "check": "inventory",
+          "status": "pass"
+        }
+      ],
+      "linux/arm64": [
+        {
+          "check": "labels",
+          "status": "pass"
+        },
+        {
+          "check": "notices",
+          "status": "pass"
+        },
+        {
+          "check": "architecture",
+          "status": "pass"
+        },
+        {
+          "check": "startup",
+          "status": "pass"
+        },
+        {
+          "check": "exposure",
+          "status": "pass"
+        },
+        {
+          "check": "origin",
+          "status": "pass"
+        },
+        {
+          "check": "auth",
+          "status": "pass"
+        },
+        {
+          "check": "non-root",
+          "status": "pass"
+        },
+        {
+          "check": "hardening",
+          "status": "pass"
+        },
+        {
+          "check": "links",
+          "status": "pass"
+        },
+        {
+          "check": "version",
+          "status": "pass"
+        },
+        {
+          "check": "app-window",
+          "status": "pass"
+        },
+        {
+          "check": "audio",
+          "status": "pass"
+        },
+        {
+          "check": "audio-latency",
+          "status": "pass"
+        },
+        {
+          "check": "export",
+          "status": "pass"
+        },
+        {
+          "check": "browser",
+          "status": "pass"
+        },
+        {
+          "check": "settings",
+          "status": "pass"
+        },
+        {
+          "check": "app-close",
+          "status": "pass"
+        },
+        {
+          "check": "persistence",
+          "status": "pass"
+        },
+        {
+          "check": "scores-guard",
+          "status": "pass"
+        },
+        {
+          "check": "instances",
+          "status": "pass"
+        },
+        {
+          "check": "tls",
+          "status": "pass"
+        },
+        {
+          "check": "inventory",
+          "status": "pass"
+        }
+      ]
+    },
     "image": {
-      "digest": "sha256:1b9a8075c1a69f121c4fe3370b653b550d13b5c5de3a81f9039177e5dca317de",
+      "digest": "sha256:a95609ce8524745d1223cd3997586877815ab04c18279f39a14478d9d055c9b6",
       "name": "ghcr.io/tk22-26/musescore-web",
+      "platforms": {
+        "linux/amd64": "sha256:0cca58a6b9cf6d4390b4d71b1331c25afadb76c2246694b945d661d12af9d852",
+        "linux/arm64": "sha256:75ad58426890f69caa4af5f48406251fbb75055fee0ee1995bb455d466530b83"
+      },
       "tags": [
         "4.7.8",
-        "4.7.8-build.48142564344.1",
+        "4.7.8-build.48145026468.1",
         "latest"
       ]
     },
-    "input_id": "51a4847c96bdb235d5fb4180da99fca0a96fd3d8cdee1f47c93aa4476505831e",
+    "input_id": "e4b93f8e4242f64f904b8e8581d30660b8a18ed95747c8dc04ce21670dbdeff9",
     "inputs": {
       "base_image": {
         "digest": "sha256:a6358fc735908de98a673a832c80b359958cc54594d33b6f8d60adc6da71c8d7",
@@ -18,7 +212,7 @@
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
       },
-      "packaging_inputs_sha256": "217742262ab1226cc93f52fcc555b92b49bc9d5c7fffd99b2748c72f0f3654ce",
+      "packaging_inputs_sha256": "e1e55ee3f4ea86e81e971e9d85d1a02c6d4b67003e7d06150e1caad5162e8078",
       "platforms": [
         {
           "appimage_arch": "x86_64",
@@ -32,6 +226,19 @@
           },
           "oci_arch": "amd64",
           "platform": "linux/amd64"
+        },
+        {
+          "appimage_arch": "aarch64",
+          "asset": {
+            "id": 826800916,
+            "name": "MuseScore-Studio-4.7.8.261202124-aarch64.AppImage",
+            "sha256": "384b02f16147eb1dcdf7f75fd41f6dbee8faaa1cd7aa0d2b9e396e1b6b204eba",
+            "sha256_source": "upstream checksums.sha256.txt (matches GitHub release asset digest)",
+            "size": 188664328,
+            "url": "https://github.com/musescore/MuseScore/releases/download/v4.7.8/MuseScore-Studio-4.7.8.261202124-aarch64.AppImage"
+          },
+          "oci_arch": "arm64",
+          "platform": "linux/arm64"
         }
       ],
       "upstream": {
@@ -44,99 +251,9 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-08T19:38:30+00:00",
+    "published_at": "2026-12-08T19:53:35+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
-    "tests": [
-      {
-        "check": "labels",
-        "status": "pass"
-      },
-      {
-        "check": "notices",
-        "status": "pass"
-      },
-      {
-        "check": "architecture",
-        "status": "pass"
-      },
-      {
-        "check": "startup",
-        "status": "pass"
-      },
-      {
-        "check": "exposure",
-        "status": "pass"
-      },
-      {
-        "check": "origin",
-        "status": "pass"
-      },
-      {
-        "check": "auth",
-        "status": "pass"
-      },
-      {
-        "check": "non-root",
-        "status": "pass"
-      },
-      {
-        "check": "hardening",
-        "status": "pass"
-      },
-      {
-        "check": "links",
-        "status": "pass"
-      },
-      {
-        "check": "version",
-        "status": "pass"
-      },
-      {
-        "check": "app-window",
-        "status": "pass"
-      },
-      {
-        "check": "audio",
-        "status": "pass"
-      },
-      {
-        "check": "audio-latency",
-        "status": "pass"
-      },
-      {
-        "check": "export",
-        "status": "pass"
-      },
-      {
-        "check": "browser",
-        "status": "pass"
-      },
-      {
-        "check": "settings",
-        "status": "pass"
-      },
-      {
-        "check": "app-close",
-        "status": "pass"
-      },
-      {
-        "check": "persistence",
-        "status": "pass"
-      },
-      {
-        "check": "scores-guard",
-        "status": "pass"
-      },
-      {
-        "check": "instances",
-        "status": "pass"
-      },
-      {
-        "check": "inventory",
-        "status": "pass"
-      }
-    ],
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48142564344"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48145026468"
   },
   "schema": 1
 }
