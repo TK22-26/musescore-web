@@ -112,8 +112,10 @@ jobs:
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         env:
-          # package-level SBOM: per-file entries make it exceed the 16 MiB attestation limit
+          # package-level SBOM: per-file entries and package-to-file ownership edges
+          # (33k files in this image) make it exceed the 16 MiB attestation limit
           SYFT_FILE_METADATA_SELECTION: none
+          SYFT_RELATIONSHIPS_PACKAGE_FILE_OWNERSHIP: 'false'
         with:
           image: ${{ env.CANDIDATE }}
           format: spdx-json
