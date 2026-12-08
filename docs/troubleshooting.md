@@ -35,8 +35,16 @@ docker compose logs --tail 200 musescore
 ## No sound
 
 - Turn on audio in the Selkies sidebar. Browsers start audio only after a click on the page.
-- Check MuseScore's **Preferences → I/O**. The audio API should be ALSA, and the image routes it to the
-  session's PulseAudio server.
+- Check that MuseScore holds a playback stream on the session's sound server. MuseScore plays through
+  ALSA, and the image routes ALSA to the PulseAudio server that Selkies streams:
+
+  ```bash
+  docker compose exec -u abc -e HOME=/config -e XDG_RUNTIME_DIR=/config/.XDG musescore \
+    pactl list sink-inputs | grep -E 'application.name|Corked|Mute'
+  ```
+
+  Expect `application.name = "ALSA plug-in [mscore4portable]"` with `Mute: no`. If there is no such
+  stream, check that **Preferences → I/O** in MuseScore still uses ALSA.
 - Check that the browser tab is not muted, and that the right output device is selected in the sidebar.
 
 ## Files
