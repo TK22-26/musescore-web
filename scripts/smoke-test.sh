@@ -74,6 +74,9 @@ as_app() {
 collect_diagnostics() {
     set +e
     docker logs "${CONTAINER}" > "${OUT}/container.log" 2>&1
+    if docker inspect musescore-unwritable > /dev/null 2>&1; then
+        docker logs musescore-unwritable > "${OUT}/unwritable-scores.log" 2>&1
+    fi
     as_app xwininfo -root -tree > "${OUT}/x11-windows.txt" 2>&1
     as_app ps -eo user:12,pid,ppid,etime,args > "${OUT}/processes.txt" 2>&1
     as_app pactl list sink-inputs > "${OUT}/pulse-sink-inputs.txt" 2>&1
@@ -120,7 +123,9 @@ http_status() {
         "https://127.0.0.1:${PORT}/" || true
 }
 
-init_done() { docker logs "${CONTAINER}" 2>&1 | grep -q '\[ls.io-init\] done\.'; }
+# Pipelines below read their whole input (grep > /dev/null, not grep -q): grep -q exits at the
+# first match, and under pipefail the producer's SIGPIPE would turn that match into a failure.
+init_done() { docker logs "${CONTAINER}" 2>&1 | grep '\[ls.io-init\] done\.' > /dev/null; }
 https_up() { [[ "$(http_status)" == "401" ]]; }
 app_running() { docker exec "${CONTAINER}" pgrep -u "${TEST_UID}" -f "${APP_BIN}"; }
 app_window() { as_app xdotool search --onlyvisible --name 'MuseScore'; }
@@ -144,7 +149,33 @@ for name in org.opencontainers.image.source org.opencontainers.image.revision or
             org.opencontainers.image.licenses io.github.musescore-web.source-bundle; do
     [[ -n "$(label "${name}")" ]] || fail labels "label ${name} is empty"
 done
-pass labels "OCI and upstream labels present"
+# no label inherited from the base image may present this as a LinuxServer.io build
+attribution="$(docker image inspect --format '{{json .Config.Labels}}' "${IMAGE}" \
+    | docker run --rm -i --entrypoint python3 "${IMAGE}" -c '
+import json, re, sys
+labels = json.load(sys.stdin)
+info = json.load(open("/usr/share/doc/musescore-web/build-info.json"))
+source, version = labels["org.opencontainers.image.source"], labels["org.opencontainers.image.version"]
+created = info["created"]
+expected = {
+    "org.opencontainers.image.vendor": source,
+    "org.opencontainers.image.authors": source,
+    "maintainer": source,
+    "org.opencontainers.image.ref.name": version,
+    "build_version": f"musescore-web {version}",
+    "org.opencontainers.image.created": created,
+}
+problems = [f"{k}={labels.get(k)!r}, expected {v!r}" for k, v in expected.items() if labels.get(k) != v]
+if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", created):
+    problems.append(f"build-info created {created!r} is not RFC 3339 UTC")
+# only the base reference and the non-affiliation statement may name LinuxServer.io
+allowed = {"org.opencontainers.image.base.name", "org.opencontainers.image.description"}
+problems += [f"{k}={v!r} names LinuxServer.io" for k, v in labels.items()
+             if k not in allowed and "linuxserver" in v.lower()]
+print("; ".join(problems))
+sys.exit(1 if problems else 0)
+' 2>&1)" || fail labels "attribution labels: ${attribution}"
+pass labels "OCI, upstream and attribution labels correct; no inherited LinuxServer.io attribution"
 
 notice_count="$(docker run --rm -i --entrypoint python3 "${IMAGE}" - "${VERSION}" "${COMMIT}" \
     < "${REPO}/tests/check_image_notices.py" 2>&1)" \
@@ -212,7 +243,7 @@ max_width="$(grep -oE 'Geometry: [0-9]+x[0-9]+' <<< "${window_geometry}" | sed -
 pass app-window "$(head -1 <<< "${window_geometry}"), width ${max_width}px"
 
 # ---- audio path --------------------------------------------------------------
-audio_stream() { as_app pactl list sink-inputs | grep -qE 'application\.process\.binary = "mscore4portable"'; }
+audio_stream() { as_app pactl list sink-inputs | grep -E 'application\.process\.binary = "mscore4portable"' > /dev/null; }
 wait_for "MuseScore audio stream registered with PulseAudio" 90 audio_stream \
     || fail audio "MuseScore has no PulseAudio playback stream; browser audio cannot work"
 pass audio "MuseScore output is connected to the session PulseAudio server streamed by Selkies"
@@ -295,9 +326,9 @@ docker run -d --name musescore-unwritable --shm-size 1g -e PUID="${TEST_UID}" -e
 stopped() { [[ "$(docker inspect --format '{{.State.Running}}' musescore-unwritable)" == "false" ]]; }
 wait_for "container with unwritable /scores stopped" 180 stopped \
     || fail scores-guard "container kept running with an unwritable /scores mount"
-docker logs musescore-unwritable 2>&1 | grep -q '/scores is mounted but not writable' \
-    || fail scores-guard "container stopped without the explanatory error message"
 docker logs musescore-unwritable > "${OUT}/unwritable-scores.log" 2>&1
+grep -F '/scores is mounted but not writable' "${OUT}/unwritable-scores.log" > /dev/null \
+    || fail scores-guard "container stopped without the explanatory error message"
 pass scores-guard "unwritable /scores stops the container with an actionable error"
 
 # ---- inventory for license compliance -----------------------------------------
@@ -306,8 +337,8 @@ docker run --rm --entrypoint /bin/bash "${IMAGE}" -c '
     set -euo pipefail
     out=/tmp/compliance && mkdir -p "${out}"
     test ! -e /opt/musescore/appimageupdatetool.AppDir
-    qt="$(grep -aoE "Qt [0-9]+\.[0-9]+\.[0-9]+ \(" /opt/musescore/lib/libQt6Core.so.6 | head -1 | sed -E "s/Qt ([0-9.]+) \(/\1/")"
-    test -n "${qt}"
+    qt="$(grep -aoE "Qt [0-9]+\.[0-9]+\.[0-9]+ \(" /opt/musescore/lib/libQt6Core.so.6 | sed -E "s/Qt ([0-9.]+) \(/\1/" | sort -u)"
+    [[ "${qt}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "expected one Qt version in libQt6Core, found: ${qt:-none}" >&2; exit 1; }
     printf "%s\n" "${qt}" > "${out}/qt-version"
     dpkg-query -W -f "\${Package}\t\${Version}\t\${source:Package}\t\${source:Version}\n" | sort > "${out}/dpkg.tsv"
     cd /opt/musescore

@@ -74,14 +74,24 @@ ARG MUSESCORE_ASSET_SHA256
 ARG PACKAGING_REPOSITORY
 ARG PACKAGING_REVISION
 ARG IMAGE_VERSION
+ARG IMAGE_CREATED
 ARG SOURCE_BUNDLE_URL
 ARG BUILD_INFO_JSON
 
+# The base image's attribution labels (vendor, authors, maintainer, created,
+# ref.name, build_version) describe the LinuxServer.io base build. Every one is
+# overridden so that this image is never presented as a LinuxServer.io build.
 LABEL \
   org.opencontainers.image.title="MuseScore Web (unofficial)" \
   org.opencontainers.image.description="Unofficial, community-maintained packaging of MuseScore Studio for use from a web browser. Not affiliated with or endorsed by MuseScore / Muse Group or LinuxServer.io." \
   org.opencontainers.image.version="${IMAGE_VERSION}" \
+  org.opencontainers.image.ref.name="${IMAGE_VERSION}" \
+  org.opencontainers.image.created="${IMAGE_CREATED}" \
   org.opencontainers.image.revision="${PACKAGING_REVISION}" \
+  org.opencontainers.image.vendor="${PACKAGING_REPOSITORY}" \
+  org.opencontainers.image.authors="${PACKAGING_REPOSITORY}" \
+  maintainer="${PACKAGING_REPOSITORY}" \
+  build_version="musescore-web ${IMAGE_VERSION}" \
   org.opencontainers.image.source="${PACKAGING_REPOSITORY}" \
   org.opencontainers.image.url="${PACKAGING_REPOSITORY}" \
   org.opencontainers.image.documentation="${PACKAGING_REPOSITORY}#readme" \
@@ -133,6 +143,8 @@ RUN \
   : "${PACKAGING_REPOSITORY:?build argument required}" && \
   : "${BUILD_INFO_JSON:?build argument required}" && \
   : "${MUSESCORE_COMMIT:?build argument required}" && \
+  : "${IMAGE_VERSION:?build argument required}" && \
+  : "${IMAGE_CREATED:?build argument required}" && \
   echo "**** verify the upstream notices belong to this MuseScore commit ****" && \
   python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["upstream"]["commit"] != sys.argv[2])' \
     /usr/share/doc/musescore-web/upstream/NOTICES-INDEX.json "${MUSESCORE_COMMIT}" && \

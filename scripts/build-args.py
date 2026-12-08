@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 SAFE_VALUE = re.compile(r"^[A-Za-z0-9._:/@+=-]+$")
+CREATED = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 
 
 def main() -> int:
@@ -25,6 +26,7 @@ def main() -> int:
     parser.add_argument("--source-bundle-url", required=True)
     parser.add_argument("--repository-url", required=True, help="https://github.com/<owner>/<repo>")
     parser.add_argument("--revision", required=True, help="packaging commit")
+    parser.add_argument("--created", required=True, help="build time, RFC 3339 UTC, e.g. 2026-12-08T18:00:00Z")
     args = parser.parse_args()
 
     record = json.loads(args.record.read_text(encoding="utf-8"))
@@ -34,10 +36,13 @@ def main() -> int:
         raise SystemExit(f"record has no single entry for {args.platform}")
     platform = platforms[0]
     upstream = inputs["upstream"]
+    if not CREATED.match(args.created):
+        raise SystemExit(f"--created must be RFC 3339 UTC (YYYY-MM-DDTHH:MM:SSZ), got {args.created!r}")
 
     build_info = {
         "schema": 1,
         "image_version": args.image_version,
+        "created": args.created,
         "input_id": record["input_id"],
         "upstream": upstream,
         "platform": platform,
@@ -62,6 +67,7 @@ def main() -> int:
         "PACKAGING_REPOSITORY": args.repository_url,
         "PACKAGING_REVISION": args.revision,
         "IMAGE_VERSION": args.image_version,
+        "IMAGE_CREATED": args.created,
         "SOURCE_BUNDLE_URL": args.source_bundle_url,
     }
     for key, value in values.items():

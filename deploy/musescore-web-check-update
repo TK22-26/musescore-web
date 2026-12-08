@@ -12,8 +12,9 @@ set -euo pipefail
 
 compose() { docker compose --project-directory "${MUSESCORE_DIR}" -f "${MUSESCORE_DIR}/compose.yaml" "$@"; }
 
-image="$(compose config --images | head -n 1)"
-[[ -n "${image}" ]] || { echo "could not resolve the configured image" >&2; exit 1; }
+image="$(compose config --images)"
+[[ -n "${image}" && "${image}" != *$'\n'* ]] || {
+    echo "expected exactly one image in ${MUSESCORE_DIR}/compose.yaml, found: ${image:-none}" >&2; exit 1; }
 
 if [[ "${image}" == *@sha256:* ]]; then
     echo "MuseScore Web is pinned to ${image}; not checking for updates."
@@ -23,9 +24,19 @@ fi
 container="$(compose ps --quiet musescore)"
 [[ -n "${container}" ]] || { echo "the musescore service is not running" >&2; exit 1; }
 image_id="$(docker inspect --format '{{.Image}}' "${container}")"
-running="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image_id}" \
-    | sed -n 's/.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' | head -n 1)"
-[[ -n "${running}" ]] || { echo "the running image has no registry digest (built locally?)" >&2; exit 1; }
+# the digest under which the running image was pulled from the configured repository
+repository="${image}"
+[[ "${image##*/}" != *:* ]] || repository="${image%:*}"   # drop a tag, never a registry port
+repo_digests="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${image_id}")"
+running=""
+while IFS= read -r ref; do
+    [[ "${ref}" == "${repository}@sha256:"* ]] || continue
+    [[ -z "${running}" || "${running}" == "${ref#*@}" ]] || {
+        echo "the running image has several digests from ${repository}" >&2; exit 1; }
+    running="${ref#*@}"
+done <<< "${repo_digests}"
+[[ "${running}" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo "the running image has no digest from ${repository} (built locally?)" >&2; exit 1; }
 
 published="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${image}" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
@@ -36,8 +47,15 @@ if [[ "${running}" == "${published}" ]]; then
     exit 0
 fi
 
-version="$(docker buildx imagetools inspect --format '{{json .Image}}' "${image}" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"]["Labels"].get("io.github.musescore-web.upstream.version","unknown"))')"
+# read the version from the digest just resolved, not the tag, which may have moved since
+version="$(docker buildx imagetools inspect --format '{{json .Image}}' "${repository}@${published}" \
+    | python3 -c '
+import json, sys
+labels = json.load(sys.stdin).get("config", {}).get("Labels") or {}
+version = labels.get("io.github.musescore-web.upstream.version")
+if not version:
+    sys.exit("the published image has no io.github.musescore-web.upstream.version label")
+print(version)')"
 echo "MuseScore Web update available: ${image} is now ${published} (MuseScore ${version}); running ${running}."
 echo "Save your work, back up config/ and scores/, then run: docker compose pull && docker compose up -d (in ${MUSESCORE_DIR})."
 exit 10

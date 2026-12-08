@@ -77,7 +77,8 @@ jobs:
             --image-version "${IMAGE_VERSION}" \
             --source-bundle-url "${SOURCE_BUNDLE_URL}" \
             --repository-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --revision "${GITHUB_SHA}" > "${RUNNER_TEMP}/build-args.bin"
+            --revision "${GITHUB_SHA}" \
+            --created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${RUNNER_TEMP}/build-args.bin"
           mapfile -d '' build_args < "${RUNNER_TEMP}/build-args.bin"
           # provenance and SBOM are attested by the publish job against the pushed digest;
           # keeping them out of the build leaves a plain single-platform image to test and push
