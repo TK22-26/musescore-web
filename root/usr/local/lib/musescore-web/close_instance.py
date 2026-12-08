@@ -7,8 +7,8 @@ saving its workspaces or session. A window close does both, and for a score with
 unsaved changes MuseScore asks whether to save it instead of closing; its
 autosave then stays in place for recovery.
 
-This program finds the MuseScore processes of the instance (their environment
-carries MSW_INSTANCE_ID), connects to the instance's X display with the
+This program finds the MuseScore processes of the instance (those running
+MuseScore's executable whose environment carries MSW_INSTANCE_ID), connects to the instance's X display with the
 instance's own Xauthority (both from that environment), sends WM_DELETE_WINDOW
 to MuseScore's visible top-level windows, and waits for the processes to exit.
 
@@ -27,7 +27,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-MUSESCORE_COMM = "mscore4portable"
+# What a MuseScore process runs (the image build checks it is there). Its name in /proc/PID/comm is
+# no use: MuseScore names its main thread "main", and that is the process's name.
+MUSESCORE_EXECUTABLE = "/opt/musescore/bin/mscore4portable"
 INSTANCE_ID = re.compile(r"^[0-9a-f]{32}$")
 POLL_SECONDS = 0.2
 
@@ -72,10 +74,10 @@ def musescore_processes(instance_id: str, proc: Path = Path("/proc")) -> list[Mu
         if not entry.name.isdigit():
             continue
         try:
-            comm = (entry / "comm").read_text().strip()
+            executable = os.readlink(entry / "exe")
         except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-        if comm != MUSESCORE_COMM:
+            continue  # gone, a zombie, or not ours
+        if executable != MUSESCORE_EXECUTABLE:
             continue
         env = read_environ(int(entry.name))
         if env is None or env.get("MSW_INSTANCE_ID") != instance_id:

@@ -42,7 +42,8 @@ readonly ORIGIN="https://127.0.0.1:${PORT}"
 readonly SECOND_PROJECT=musescore-smoke-second
 readonly SECOND_PORT=3002
 readonly APP_BIN=/opt/musescore/bin/mscore4portable
-readonly APP_COMM=mscore4portable
+# what PulseAudio reports as a stream's application.process.binary (the executable's name)
+readonly APP_BINARY_NAME=mscore4portable
 readonly LINK_HANDLER=/usr/local/bin/musescore-web-open-url
 readonly LINK_WINDOW='Open in your browser - MuseScore Web'
 readonly TOOL=/tmp/msw-instance-tool.py
@@ -115,7 +116,7 @@ in_instance_detached() {
     docker exec -d -u abc "${CONTAINER}" python3 -I "${TOOL}" exec "${id}" "$@"
 }
 # the MuseScore process of instance ID (fails while there is none)
-musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_COMM}" | tail -1 | grep -E '^[0-9]+$'; }
+musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_BIN}" | tail -1 | grep -E '^[0-9]+$'; }
 musescore_running() { musescore_pid "$1" > /dev/null; }
 musescore_window() { in_instance "$1" xdotool search --onlyvisible --name 'MuseScore'; }
 instance_env() {
@@ -498,7 +499,7 @@ max_width="$(grep -oE 'Geometry: [0-9]+x[0-9]+' <<< "${window_geometry}" | sed -
 pass app-window "$(head -1 <<< "${window_geometry}"), width ${max_width}px"
 
 # ---- audio path --------------------------------------------------------------
-audio_stream() { in_instance "${SPARE}" pactl list sink-inputs | grep -E "application\.process\.binary = \"${APP_COMM}\"" > /dev/null; }
+audio_stream() { in_instance "${SPARE}" pactl list sink-inputs | grep -E "application\.process\.binary = \"${APP_BINARY_NAME}\"" > /dev/null; }
 wait_for "MuseScore audio stream registered with PulseAudio" 90 audio_stream \
     || fail audio "MuseScore has no PulseAudio playback stream; browser audio cannot work"
 pass audio "MuseScore output is connected to its instance's PulseAudio server streamed by Selkies"
@@ -507,11 +508,11 @@ pass audio "MuseScore output is connected to its instance's PulseAudio server st
 buffer_frames="$(sudo sed -n 's/^bufferSize=\([0-9][0-9]*\)$/\1/p' "${WORK}/config/.config/MuseScore/MuseScore4.ini")"
 [[ "${buffer_frames}" =~ ^[0-9]+$ ]] || fail audio-latency "no seeded io bufferSize in MuseScore4.ini"
 in_instance "${SPARE}" pactl list sink-inputs > "${OUT}/pulse-sink-inputs-latency.txt"
-latency="$(python3 - "${OUT}/pulse-sink-inputs-latency.txt" "${buffer_frames}" <<'EOF'
+latency="$(python3 - "${OUT}/pulse-sink-inputs-latency.txt" "${buffer_frames}" "${APP_BINARY_NAME}" <<'EOF'
 import re, sys
-text, frames = open(sys.argv[1]).read(), int(sys.argv[2])
+text, frames, binary = open(sys.argv[1]).read(), int(sys.argv[2]), sys.argv[3]
 for block in text.split("Sink Input #")[1:]:
-    if 'application.process.binary = "mscore4portable"' not in block:
+    if f'application.process.binary = "{binary}"' not in block:
         continue
     rate = int(re.search(r"Sample Specification: \S+ \d+ch (\d+)Hz", block).group(1))
     buffered = int(re.search(r"Buffer Latency: (\d+) usec", block).group(1))

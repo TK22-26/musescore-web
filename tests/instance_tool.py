@@ -8,8 +8,10 @@ sets it, and the Selkies session passes it to everything it starts).
   exec ID CMD [ARG...]  run CMD with the environment of the instance's session:
                         its display, Xauthority, runtime directory, buses and
                         sound server, taken from a process the session started
-  pids ID [COMM]        the instance's process ids, optionally only those whose
-                        name (/proc/PID/comm) is COMM
+  pids ID [EXE]         the instance's process ids, optionally only those
+                        running the executable EXE (/proc/PID/exe), which
+                        tells MuseScore apart where its name cannot: it names
+                        its main thread, and so its process, "main"
   environ PID           a process's environment, one VAR=value per line
   survey                every process: pid, name, owner of its /proc entry, its
                         user and capabilities (from /proc/PID/status, readable
@@ -42,18 +44,19 @@ def environ(pid: int) -> dict[str, str] | None:
 
 
 def instance_processes(instance_id: str) -> Iterator[tuple[int, str, dict[str, str]]]:
+    """pid, executable and environment of each process of the instance."""
     uid = os.getuid()
     for name in sorted((n for n in os.listdir("/proc") if n.isdigit()), key=int):
         pid = int(name)
         try:
             if os.stat(f"/proc/{pid}").st_uid != uid:
                 continue
-            comm = open(f"/proc/{pid}/comm").read().strip()
+            executable = os.readlink(f"/proc/{pid}/exe")
         except OSError:
             continue
         env = environ(pid)
         if env is not None and env.get("MSW_INSTANCE_ID") == instance_id:
-            yield pid, comm, env
+            yield pid, executable, env
 
 
 def status_fields(pid: int, names: tuple[str, ...]) -> dict[str, str]:
@@ -66,7 +69,7 @@ def status_fields(pid: int, names: tuple[str, ...]) -> dict[str, str]:
 
 
 def survey() -> None:
-    print("pid	comm	proc-owner	Uid	CapPrm	CapEff	environ	MSW_INSTANCE_ID	DISPLAY	XDG_RUNTIME_DIR")
+    print("pid	comm	exe	proc-owner	Uid	CapPrm	CapEff	environ	MSW_INSTANCE_ID	DISPLAY	XDG_RUNTIME_DIR")
     for name in sorted((n for n in os.listdir("/proc") if n.isdigit()), key=int):
         pid = int(name)
         try:
@@ -74,13 +77,17 @@ def survey() -> None:
             comm = open(f"/proc/{pid}/comm").read().strip()
         except OSError:
             continue
+        try:
+            executable = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            executable = "unreadable"
         status = status_fields(pid, ("Uid", "CapPrm", "CapEff"))
         env = environ(pid)
         if env is None:
             marks = ["unreadable", "", "", ""]
         else:
             marks = ["read"] + [env.get(var, "-") for var in ("MSW_INSTANCE_ID", "DISPLAY", "XDG_RUNTIME_DIR")]
-        print("	".join([str(pid), comm, str(owner), status.get("Uid", "?"), status.get("CapPrm", "?"),
+        print("	".join([str(pid), comm, executable, str(owner), status.get("Uid", "?"), status.get("CapPrm", "?"),
                          status.get("CapEff", "?")] + marks))
 
 
@@ -96,8 +103,8 @@ def main(argv: list[str]) -> int:
         print(f"instance_tool: no process of instance {argv[1]} has the session's environment", file=sys.stderr)
         return 1
     if len(argv) in (2, 3) and argv[0] == "pids" and INSTANCE_ID.match(argv[1]):
-        for pid, comm, _env in instance_processes(argv[1]):
-            if len(argv) == 2 or comm == argv[2]:
+        for pid, executable, _env in instance_processes(argv[1]):
+            if len(argv) == 2 or executable == argv[2]:
                 print(pid)
         return 0
     if argv == ["survey"]:
