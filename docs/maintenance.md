@@ -64,6 +64,12 @@ gh workflow run release.yml -f upstream_tag=v4.7.7           # historical stable
 gh run list --workflow release.yml --limit 5
 ```
 
+Release runs never overlap: they share one concurrency group, so a run waits for the one in progress.
+GitHub keeps only one *waiting* run per group, so a newer run (a schedule, a push, a dispatch) cancels
+a run that is still waiting. Discovery always compares the current state, so nothing is lost for
+scheduled and push runs. A manual run with `force` or `upstream_tag` can be replaced this way: if
+`gh run list` shows it cancelled before it started, dispatch it again.
+
 ## Keeping the schedule alive
 
 GitHub disables scheduled workflows in public repositories after 60 days without repository activity, and
