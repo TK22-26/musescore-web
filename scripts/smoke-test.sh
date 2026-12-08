@@ -139,7 +139,8 @@ collect_diagnostics() {
     fi
     if [[ -n "${CONTAINER}" ]]; then
         docker logs "${CONTAINER}" > "${OUT}/container.log" 2>&1
-        as_app ps -eo user:12,pid,ppid,etime,args > "${OUT}/processes.txt" 2>&1
+        as_app ps -eo user:12,pid,ppid,pgid,etime,args > "${OUT}/processes.txt" 2>&1
+        as_app python3 -I "${TOOL}" survey > "${OUT}/processes-survey.tsv" 2>&1
         api_get /msw/api/instances > "${OUT}/instances.json" 2>&1
         local id
         for id in $(jq -r '.instances[]?.id' "${OUT}/instances.json" 2>/dev/null); do

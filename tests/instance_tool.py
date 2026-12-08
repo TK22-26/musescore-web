@@ -7,10 +7,14 @@ sets it, and the Selkies session passes it to everything it starts).
 
   exec ID CMD [ARG...]  run CMD with the environment of the instance's session:
                         its display, Xauthority, runtime directory, buses and
-                        sound server, taken from a process of the session
+                        sound server, taken from a process the session started
   pids ID [COMM]        the instance's process ids, optionally only those whose
                         name (/proc/PID/comm) is COMM
   environ PID           a process's environment, one VAR=value per line
+  survey                every process: pid, name, owner of its /proc entry, its
+                        user and capabilities (from /proc/PID/status, readable
+                        for every process), and, where its environment can be
+                        read, MSW_INSTANCE_ID, DISPLAY and XDG_RUNTIME_DIR
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import sys
 from collections.abc import Iterator
 
 INSTANCE_ID = re.compile(r"^[0-9a-f]{32}$")
+INSTANCES_DIR = "/run/musescore-web/instances"
 
 
 def environ(pid: int) -> dict[str, str] | None:
@@ -51,11 +56,42 @@ def instance_processes(instance_id: str) -> Iterator[tuple[int, str, dict[str, s
             yield pid, comm, env
 
 
+def status_fields(pid: int, names: tuple[str, ...]) -> dict[str, str]:
+    try:
+        lines = open(f"/proc/{pid}/status").read().splitlines()
+    except OSError:
+        return {}
+    fields = dict(line.split(":	", 1) for line in lines if ":	" in line)
+    return {name: " ".join(fields.get(name, "?").split()) for name in names}
+
+
+def survey() -> None:
+    print("pid	comm	proc-owner	Uid	CapPrm	CapEff	environ	MSW_INSTANCE_ID	DISPLAY	XDG_RUNTIME_DIR")
+    for name in sorted((n for n in os.listdir("/proc") if n.isdigit()), key=int):
+        pid = int(name)
+        try:
+            owner = os.stat(f"/proc/{pid}").st_uid
+            comm = open(f"/proc/{pid}/comm").read().strip()
+        except OSError:
+            continue
+        status = status_fields(pid, ("Uid", "CapPrm", "CapEff"))
+        env = environ(pid)
+        if env is None:
+            marks = ["unreadable", "", "", ""]
+        else:
+            marks = ["read"] + [env.get(var, "-") for var in ("MSW_INSTANCE_ID", "DISPLAY", "XDG_RUNTIME_DIR")]
+        print("	".join([str(pid), comm, str(owner), status.get("Uid", "?"), status.get("CapPrm", "?"),
+                         status.get("CapEff", "?")] + marks))
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "exec" and INSTANCE_ID.match(argv[1]):
+        runtime_dir = f"{INSTANCES_DIR}/{argv[1]}/xdg"
         for _pid, _comm, env in instance_processes(argv[1]):
-            # a process started after the session's display came up
-            if env.get("DISPLAY") and env.get("XDG_RUNTIME_DIR"):
+            # A process the session started once its display was up. The launcher's own processes
+            # carry the instance id too, but /proc shows the environment they were started with,
+            # the container's, whose DISPLAY and runtime directory are not the session's.
+            if env.get("XDG_RUNTIME_DIR") == runtime_dir and env.get("DISPLAY"):
                 os.execvpe(argv[2], argv[2:], env)
         print(f"instance_tool: no process of instance {argv[1]} has the session's environment", file=sys.stderr)
         return 1
@@ -63,6 +99,9 @@ def main(argv: list[str]) -> int:
         for pid, comm, _env in instance_processes(argv[1]):
             if len(argv) == 2 or comm == argv[2]:
                 print(pid)
+        return 0
+    if argv == ["survey"]:
+        survey()
         return 0
     if len(argv) == 2 and argv[0] == "environ" and argv[1].isdigit():
         env = environ(int(argv[1]))
