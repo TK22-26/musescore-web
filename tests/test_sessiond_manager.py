@@ -424,14 +424,30 @@ class ContainerStop(unittest.TestCase):
         stopper.start()
         closes = lambda: [event for event in world.processes.events if event[0] == "close"]  # noqa: E731
         wait_until(lambda: len(closes()) == 3, "all three closes to run at once")
-        # 40s minus SIGTERM grace (20), SIGKILL wait (5), end reserve (3) and the close's own grace (2)
-        self.assertEqual({event[2] for event in closes()}, {10})
+        # 40s leaves room for the whole stop timeout (15) after the SIGKILL wait (5), the end reserve (3)
+        # and the close's own grace (2): the SIGTERM grace does not take from the close
+        self.assertEqual({event[2] for event in closes()}, {15})
         world.processes.close_gate.set()
         stopper.join(10)
         self.assertEqual(answer, [[]])
         for instance_id in ids:
             self.assertEqual(world.manager.describe(instance_id)["reason"], "container-stopping")
         self.assertIsInstance(world.manager.request_instance(), ShuttingDown)
+
+    def test_close_shortened_to_fit(self) -> None:
+        world = ManagerWorld(self)
+        instance_id = world.start()
+        world.processes.close_gate = threading.Event()
+        stopper = threading.Thread(target=lambda: world.manager.shutdown(20))
+        stopper.start()
+        closes = lambda: [event for event in world.processes.events if event[0] == "close"]  # noqa: E731
+        wait_until(lambda: len(closes()) == 1, "the close")
+        # 20s minus the SIGKILL wait (5), the end reserve (3) and the close's own grace (2)
+        self.assertEqual(closes()[0][2], 10)
+        self.assertTrue(world.log.matching("closing MuseScore with 10s instead of 15s to fit the container stop"))
+        world.processes.close_gate.set()
+        stopper.join(10)
+        self.assertEqual(world.manager.describe(instance_id)["reason"], "container-stopping")
 
     def test_waiting_requests_are_answered(self) -> None:
         world = ManagerWorld(self)

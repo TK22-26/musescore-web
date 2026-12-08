@@ -37,7 +37,10 @@ ASSETS_ROOT = Path(__file__).parent
 
 TICK_SECONDS = 0.5
 SELKIES_TIMEOUT_SECONDS = 2.0
-TERM_GRACE_SECONDS = 20.0  # after SIGTERM to an instance's group, before SIGKILL
+# after SIGTERM to an instance's group, before SIGKILL: covers the Selkies session's own bounded stop
+# (10 s for the Selkies server, then 5 s for the session's processes; crates/selkies/src/commands/
+# session.rs, Session::stop, tag 2.3.0). In a container stop it gets what the close leaves.
+TERM_GRACE_SECONDS = 20.0
 KILL_WAIT_SECONDS = 5.0    # after SIGKILL, for the group to vanish
 # a container stop: every instance is stopped within this, inside s6's 40 s for the service
 # (svc-musescore-sessions/timeout-down) and Compose's 45 s (stop_grace_period)

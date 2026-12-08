@@ -707,8 +707,11 @@ class Manager:
     def _close_gracefully(self, instance_id: str, deadline: float | None) -> None:
         timeout = self._config.stop_timeout.seconds
         if deadline is not None:
-            room = int(deadline - self._clock.monotonic() - self._term_grace - self._kill_wait
-                       - END_RESERVE_SECONDS - CLOSE_GRACE_SECONDS)
+            # The close comes first: it is what saves the user's session and settings. The launcher's
+            # SIGTERM grace takes what is left (_halt shortens it): once MuseScore has closed, the
+            # session holds nothing of the user's, and SIGKILL ends whatever has not stopped by then.
+            room = int(deadline - self._clock.monotonic() - self._kill_wait - END_RESERVE_SECONDS
+                       - CLOSE_GRACE_SECONDS)
             if room < 1:
                 log.warning(instance_id, "no time left in the container stop to close MuseScore gracefully")
                 return
