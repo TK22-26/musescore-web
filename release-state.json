@@ -1,15 +1,15 @@
 {
   "latest": {
     "image": {
-      "digest": "sha256:922147c4fe3e0ec9ee2457f7c74b26851ee6f82c3de1b1151f4d32417eaf119a",
+      "digest": "sha256:25f9ba1c3799d4583520a45e275ee90f22ece422998556e27cd9974d5ed5638f",
       "name": "ghcr.io/tk22-26/musescore-web",
       "tags": [
         "4.7.8",
-        "4.7.8-build.48126651251.1",
+        "4.7.8-build.48128883887.1",
         "latest"
       ]
     },
-    "input_id": "239dc0dfd2c60616bb693a08bf7e48ec0260696ef9d46a306da893eacc02c46a",
+    "input_id": "6a1388065352d811ffef55bd7ae126fc3d1f6843d9217a5d1425deaa4a1a6277",
     "inputs": {
       "base_image": {
         "digest": "sha256:a6358fc735908de98a673a832c80b359958cc54594d33b6f8d60adc6da71c8d7",
@@ -18,7 +18,7 @@
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
       },
-      "packaging_inputs_sha256": "bb29a141caef5640cd6e18a3e0f8eb8ac51dc5f51d8d2599fd21edd08e83c43e",
+      "packaging_inputs_sha256": "d88035238c85bf2960297f6c014743ad1f00952be15e8442c2c0acfddc765bbd",
       "platforms": [
         {
           "appimage_arch": "x86_64",
@@ -44,7 +44,7 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-08T18:17:47+00:00",
+    "published_at": "2026-12-08T18:34:00+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
     "tests": [
       {
@@ -120,7 +120,7 @@
         "status": "pass"
       }
     ],
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48126651251"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48128883887"
   },
   "schema": 1
 }
