@@ -1,15 +1,15 @@
 {
   "latest": {
     "image": {
-      "digest": "sha256:bdfe7e32dd7e026fd70ac41d62b9ca7333048af917d8e221c3343782a4458567",
+      "digest": "sha256:1b9a8075c1a69f121c4fe3370b653b550d13b5c5de3a81f9039177e5dca317de",
       "name": "ghcr.io/tk22-26/musescore-web",
       "tags": [
         "4.7.8",
-        "4.7.8-build.48131923537.1",
+        "4.7.8-build.48142564344.1",
         "latest"
       ]
     },
-    "input_id": "6a1388065352d811ffef55bd7ae126fc3d1f6843d9217a5d1425deaa4a1a6277",
+    "input_id": "51a4847c96bdb235d5fb4180da99fca0a96fd3d8cdee1f47c93aa4476505831e",
     "inputs": {
       "base_image": {
         "digest": "sha256:a6358fc735908de98a673a832c80b359958cc54594d33b6f8d60adc6da71c8d7",
@@ -18,7 +18,7 @@
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
       },
-      "packaging_inputs_sha256": "d88035238c85bf2960297f6c014743ad1f00952be15e8442c2c0acfddc765bbd",
+      "packaging_inputs_sha256": "217742262ab1226cc93f52fcc555b92b49bc9d5c7fffd99b2748c72f0f3654ce",
       "platforms": [
         {
           "appimage_arch": "x86_64",
@@ -44,7 +44,7 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-08T18:43:07+00:00",
+    "published_at": "2026-12-08T19:38:30+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
     "tests": [
       {
@@ -68,6 +68,10 @@
         "status": "pass"
       },
       {
+        "check": "origin",
+        "status": "pass"
+      },
+      {
         "check": "auth",
         "status": "pass"
       },
@@ -80,6 +84,10 @@
         "status": "pass"
       },
       {
+        "check": "links",
+        "status": "pass"
+      },
+      {
         "check": "version",
         "status": "pass"
       },
@@ -89,6 +97,10 @@
       },
       {
         "check": "audio",
+        "status": "pass"
+      },
+      {
+        "check": "audio-latency",
         "status": "pass"
       },
       {
@@ -116,11 +128,15 @@
         "status": "pass"
       },
       {
+        "check": "instances",
+        "status": "pass"
+      },
+      {
         "check": "inventory",
         "status": "pass"
       }
     ],
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48131923537"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48142564344"
   },
   "schema": 1
 }
