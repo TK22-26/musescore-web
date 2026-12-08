@@ -68,7 +68,12 @@ reverse proxy; never publish the port to the internet. See [SECURITY.md](SECURIT
 | `latest` | Newest stable MuseScore release whose build passed every test. Moved only after the build tags and source were published |
 | `X.Y.Z` | Newest tested build of MuseScore X.Y.Z (moves when the base image is updated) |
 | `X.Y.Z-build.<run>.<attempt>` | One specific build. Never reused |
+| `X.Y.Z-build.<run>.<attempt>-amd64`, `-arm64` | That build's image for one platform, which the build tag lists |
 | `@sha256:<digest>` | The exact image. Pin this for fully reproducible deployments and rollback |
+
+Every tag is a multi-platform image for **linux/amd64** and **linux/arm64**: Docker pulls the one that
+matches your server. Each platform is built and tested natively, and a release is published only when
+both pass every gate.
 
 `release-state.json` in this repository records the inputs and digest of the build that `latest` points to.
 
@@ -78,11 +83,11 @@ reverse proxy; never publish the port to the internet. See [SECURITY.md](SECURIT
 flowchart LR
     A[Every 6 h: discover stable release, AppImage checksum, base-image digest] --> B{Inputs changed?}
     B -- no --> Z[Stop]
-    B -- yes --> C[Build candidate]
-    C --> D[Gates: GUI, two-page browser stream, auth, origin, links, exports, persistence, audio]
+    B -- yes --> C[Build a candidate per platform, amd64 and arm64]
+    C --> D[Gates on each: GUI, two-page browser stream, auth, origin, links, exports, persistence, audio]
     C --> S[Collect corresponding source]
     D -- fail --> X[Open issue; published image unchanged]
-    D -- pass --> P[Publish source, push build tag, verify digest, attest]
+    D -- all pass --> P[Publish source, push platform images, assemble and verify, attest]
     S --> P
     P --> L[Move X.Y.Z, then latest] --> R[Record release-state.json]
 ```
@@ -104,7 +109,6 @@ Details: [docs/updating.md](docs/updating.md) (users) and [docs/maintenance.md](
 - **One person per instance.** Everyone with the login controls the same MuseScore and sees the same
   scores; your own extra tabs and devices join it side by side. For several people, run one instance each,
   with its own directory, port and password: [Several people](docs/deployment.md#several-people).
-- **amd64 only.** arm64 is not published until it passes the same gates.
 - **Playback is streamed**, so there is a delay between pressing play and hearing it: at least your
   network round trip plus encoding and buffering. It has not been measured end to end. It is fine for
   checking playback and too much for playing along live.

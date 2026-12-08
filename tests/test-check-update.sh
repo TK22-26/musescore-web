@@ -51,6 +51,15 @@ expect up-to-date 0 "is up to date (${R}:latest = ${A})" \
     STUB_IMAGES="${R}:latest" STUB_REPO_DIGESTS="${R}@${A}\n" STUB_PUBLISHED="${A}"
 expect update-available 10 "is now ${B} (MuseScore 4.7.9); running ${A}" \
     STUB_IMAGES="${R}:latest" STUB_REPO_DIGESTS="${R}@${A}\n" STUB_PUBLISHED="${B}" STUB_IMAGE_CONFIG="${CFG}"
+expect update-available-multi-platform 10 "is now ${B} (MuseScore 4.7.9); running ${A}" \
+    STUB_IMAGES="${R}:latest" STUB_REPO_DIGESTS="${R}@${A}\n" STUB_PUBLISHED="${B}" \
+    STUB_IMAGE_CONFIG="{\"linux/amd64\":${CFG},\"linux/arm64\":${CFG}}"
+expect platforms-disagree 1 "published platforms disagree" \
+    STUB_IMAGES="${R}:latest" STUB_REPO_DIGESTS="${R}@${A}\n" STUB_PUBLISHED="${B}" \
+    STUB_IMAGE_CONFIG="{\"linux/amd64\":${CFG},\"linux/arm64\":${CFG/4.7.9/4.7.8}}"
+expect platform-label-missing 1 "no io.github.musescore-web.upstream.version label (linux/arm64)" \
+    STUB_IMAGES="${R}:latest" STUB_REPO_DIGESTS="${R}@${A}\n" STUB_PUBLISHED="${B}" \
+    STUB_IMAGE_CONFIG="{\"linux/amd64\":${CFG},\"linux/arm64\":{\"config\":{}}}"
 expect update-version-label-missing 1 "has no io.github.musescore-web.upstream.version label" \
     STUB_IMAGES="${R}:latest" STUB_REPO_DIGESTS="${R}@${A}\n" STUB_PUBLISHED="${B}" \
     STUB_IMAGE_CONFIG='{"config":{"Labels":{}}}'

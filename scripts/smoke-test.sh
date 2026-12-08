@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Runtime, GUI, browser and export gates for a candidate MuseScore Web image.
 #
-# usage: smoke-test.sh IMAGE RECORD_JSON OUT_DIR
+# usage: smoke-test.sh IMAGE RECORD_JSON PLATFORM OUT_DIR
+#
+# PLATFORM (linux/amd64 or linux/arm64) selects the record's entry for the
+# image under test, which must match the host: every gate runs natively.
 #
 # The candidate is deployed with the repository's own compose.yaml, exactly as
 # users deploy it, with a non-default PUID/PGID. Every check is a gate: any
@@ -13,14 +16,15 @@
 # installed with `npm ci`), curl, openssl and Google Chrome for the browser check.
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-    echo "usage: smoke-test.sh IMAGE RECORD_JSON OUT_DIR" >&2
+if [[ $# -ne 4 ]]; then
+    echo "usage: smoke-test.sh IMAGE RECORD_JSON PLATFORM OUT_DIR" >&2
     exit 2
 fi
 
 IMAGE="$1"
 RECORD="$(realpath "$2")"
-OUT="$(mkdir -p "$3" && realpath "$3")"
+PLATFORM="$3"
+OUT="$(mkdir -p "$4" && realpath "$4")"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 readonly TEST_UID=1234
@@ -39,7 +43,13 @@ readonly LINK_WINDOW='Open in your browser - MuseScore Web'
 CONTAINER=""
 
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputs"]["upstream"]["version"])' "${RECORD}")"
-APPIMAGE_ARCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputs"]["platforms"][0]["appimage_arch"])' "${RECORD}")"
+APPIMAGE_ARCH="$(python3 -c '
+import json, sys
+entries = [p for p in json.load(open(sys.argv[1]))["inputs"]["platforms"] if p["platform"] == sys.argv[2]]
+if len(entries) != 1:
+    sys.exit(f"the record has no single entry for {sys.argv[2]}")
+print(entries[0]["appimage_arch"])
+' "${RECORD}" "${PLATFORM}")"
 COMMIT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputs"]["upstream"]["commit"])' "${RECORD}")"
 [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version in record: ${VERSION}" >&2; exit 2; }
 
@@ -181,7 +191,9 @@ start_stack() {
 }
 
 ############################################################################
-log "candidate ${IMAGE}, MuseScore ${VERSION} (${APPIMAGE_ARCH})"
+log "candidate ${IMAGE}, MuseScore ${VERSION} (${PLATFORM}, ${APPIMAGE_ARCH})"
+image_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${IMAGE}")"
+[[ "${image_platform}" == "${PLATFORM}" ]] || fail architecture "image is ${image_platform}, expected ${PLATFORM}"
 
 # ---- static image checks --------------------------------------------------
 label() { docker image inspect --format "{{ index .Config.Labels \"$1\" }}" "${IMAGE}"; }
@@ -494,6 +506,22 @@ second_published="$(docker port "$(second_compose ps -q musescore)")"
 [[ "$(http_status --user "${USERNAME}:${PASSWORD}")" == "200" ]] || fail instances "first instance unavailable beside the second"
 second_compose down --timeout 30 > /dev/null
 pass instances "a second instance from its own directory runs beside the first on port ${SECOND_PORT}"
+
+# ---- TLS for MuseScore's online features ---------------------------------------------
+# Qt loads OpenSSL at run time (the aarch64 AppImage bundles none), so only Qt itself can
+# say whether HTTPS works. MuseScore logs Qt's TLS status at every start (src/app/main.cpp),
+# and every session of this run (the first container and its recreation) must report it.
+mapfile -t ssl_info < <(sudo find "${WORK}/config/.local/share" -path '*/logs/*.log' -type f \
+    -exec grep -ho 'SSL Info: .*' {} + 2>/dev/null)
+printf '%s\n' "${ssl_info[@]}" > "${OUT}/musescore-ssl-info.txt"
+(( ${#ssl_info[@]} > 0 )) || fail tls "MuseScore logged no SSL Info line under /config/.local/share/*/logs"
+for line in "${ssl_info[@]}"; do
+    [[ "${line}" == *"supported: 1,"* && "${line}" == *"active backend: openssl,"* ]] \
+        || fail tls "MuseScore reports TLS unavailable: ${line}"
+done
+runtime="$(sed -n 's/.*, runtime: \([^,]*\), active backend.*/\1/p' <<< "${ssl_info[-1]}")"
+[[ -n "${runtime}" ]] || fail tls "could not read the OpenSSL runtime version from: ${ssl_info[-1]}"
+pass tls "Qt's OpenSSL backend is active in all ${#ssl_info[@]} MuseScore sessions (runtime ${runtime})"
 
 # ---- inventory for license compliance -----------------------------------------
 mkdir -p "${OUT}/compliance"

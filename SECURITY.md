@@ -46,10 +46,15 @@ gives each instance its own network: do not attach other containers to it.
   and GitHub Actions by full commit SHA (updated through Dependabot pull requests).
 - Images are pushed only after every test passes. Promotion re-verifies that the registry image's layers
   are exactly the tested ones, and tags are moved by digest.
-- Each published image has a build-provenance attestation and an SPDX SBOM attestation. Verify them with:
+- Each published image has build-provenance attestations, for the multi-platform image and for each
+  platform's image, and each platform's image has its SPDX SBOM attestation. Verify them with:
 
   ```bash
   gh attestation verify oci://ghcr.io/tk22-26/musescore-web@sha256:<digest> --owner TK22-26
+  # a platform's own digest, for its SBOM:
+  docker buildx imagetools inspect ghcr.io/tk22-26/musescore-web@sha256:<digest>
+  gh attestation verify oci://ghcr.io/tk22-26/musescore-web@sha256:<platform-digest> --owner TK22-26 \
+    --predicate-type https://spdx.dev/Document/v2.3
   ```
 
 ## Vulnerability reporting and triage

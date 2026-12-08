@@ -24,9 +24,11 @@ def main() -> int:
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--image", required=True)
-    parser.add_argument("--digest", required=True)
+    parser.add_argument("--digest", required=True, help="the multi-platform index the tags point at")
+    parser.add_argument("--platform-digests", required=True, help="JSON object: platform -> image digest")
     parser.add_argument("--tag", action="append", required=True, help="tags now pointing at the digest")
-    parser.add_argument("--test-results", type=Path, required=True)
+    parser.add_argument("--test-results", action="append", required=True,
+                        help="PLATFORM=results.json of that platform's gates")
     parser.add_argument("--source-release", required=True)
     parser.add_argument("--run-url", required=True)
     args = parser.parse_args()
@@ -34,9 +36,20 @@ def main() -> int:
     if not OCI_DIGEST.match(args.digest):
         raise SystemExit(f"invalid digest {args.digest}")
     record = json.loads(args.record.read_text(encoding="utf-8"))
-    tests = json.loads(args.test_results.read_text(encoding="utf-8"))
-    if not tests.get("passed"):
-        raise SystemExit("refusing to record a build whose tests did not pass")
+    platforms = [p["platform"] for p in record["inputs"]["platforms"]]
+    platform_digests = json.loads(args.platform_digests)
+    if sorted(platform_digests) != sorted(platforms) or \
+            not all(OCI_DIGEST.match(d) for d in platform_digests.values()):
+        raise SystemExit(f"platform digests {platform_digests} do not cover exactly {platforms}")
+    gates = {}
+    for value in args.test_results:
+        platform, _, path = value.partition("=")
+        results = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not results.get("passed"):
+            raise SystemExit(f"refusing to record a build whose {platform} tests did not pass")
+        gates[platform] = [{"check": c["check"], "status": c["status"]} for c in results["checks"]]
+    if sorted(gates) != sorted(platforms):
+        raise SystemExit(f"test results for {sorted(gates)} do not cover exactly {platforms}")
 
     state = {
         "schema": 1,
@@ -46,9 +59,10 @@ def main() -> int:
             "image": {
                 "name": args.image,
                 "digest": args.digest,
+                "platforms": platform_digests,
                 "tags": sorted(args.tag),
             },
-            "tests": [{"check": c["check"], "status": c["status"]} for c in tests["checks"]],
+            "gates": gates,  # per platform; replaces the single-platform "tests" list
             "source_release": args.source_release,
             "workflow_run": args.run_url,
             "published_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),

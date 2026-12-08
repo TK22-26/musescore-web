@@ -47,15 +47,21 @@ if [[ "${running}" == "${published}" ]]; then
     exit 0
 fi
 
-# read the version from the digest just resolved, not the tag, which may have moved since
+# read the version from the digest just resolved, not the tag, which may have moved since;
+# a multi-platform image reports one config per platform, and they must agree
 version="$(docker buildx imagetools inspect --format '{{json .Image}}' "${repository}@${published}" \
     | python3 -c '
 import json, sys
-labels = json.load(sys.stdin).get("config", {}).get("Labels") or {}
-version = labels.get("io.github.musescore-web.upstream.version")
-if not version:
-    sys.exit("the published image has no io.github.musescore-web.upstream.version label")
-print(version)')"
+label = "io.github.musescore-web.upstream.version"
+data = json.load(sys.stdin)
+platforms = data if data and all("/" in key for key in data) else {"image": data}
+versions = {name: ((image.get("config") or {}).get("Labels") or {}).get(label) for name, image in platforms.items()}
+missing = " ".join(sorted(name for name, version in versions.items() if not version))
+if missing:
+    sys.exit(f"the published image has no {label} label ({missing})")
+if len(set(versions.values())) != 1:
+    sys.exit(f"the published platforms disagree on {label}: {versions}")
+print(next(iter(versions.values())))')"
 echo "MuseScore Web update available: ${image} is now ${published} (MuseScore ${version}); running ${running}."
 echo "Save your work, back up config/ and scores/, then run: docker compose pull && docker compose up -d (in ${MUSESCORE_DIR})."
 exit 10

@@ -1,6 +1,11 @@
-# Reusable: build one candidate image from an exact input record and run every
-# release gate against it. Never publishes anything. Used by ci.yml (pull
-# requests) and release.yml (before publishing).
+# Reusable: build one candidate image per platform from an exact input record
+# and run every release gate against each, natively on a runner of that
+# architecture. Never publishes anything. Used by ci.yml (pull requests) and
+# release.yml (before publishing).
+#
+# Per platform it uploads evidence-<run>-<attempt>-<arch> (gate results, the
+# image's layer diff IDs, SBOM, compliance inventory), diagnostics-...-<arch>
+# and, with export_image, image-...-<arch>.
 name: build-test
 
 on:
@@ -27,26 +32,28 @@ on:
         type: string
         required: true
       export_image:
-        description: Save the tested image as an artifact for the publish job
+        description: Save the tested images as artifacts for the publish job
         type: boolean
         default: false
-    outputs:
-      diff_ids:
-        description: JSON list of the tested image's layer diff IDs
-        value: ${{ jobs.build-test.outputs.diff_ids }}
 
 permissions:
   contents: read
 
 jobs:
   build-test:
-    name: Build and test linux/amd64
-    runs-on: ubuntu-24.04
+    name: Build and test ${{ matrix.target.platform }}
+    # a native runner per architecture; an architecture without one fails to schedule
+    runs-on: ${{ fromJSON('{"amd64":"ubuntu-24.04","arm64":"ubuntu-24.04-arm"}')[matrix.target.oci_arch] }}
     timeout-minutes: 120
-    outputs:
-      diff_ids: ${{ steps.fingerprint.outputs.diff_ids }}
+    strategy:
+      # every platform reports its own gates, even when another one fails
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.record).inputs.platforms }}
     env:
-      CANDIDATE: ${{ inputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
+      PLATFORM: ${{ matrix.target.platform }}
+      CANDIDATE: ${{ inputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target.oci_arch }}
+      SUFFIX: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target.oci_arch }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,7 +80,7 @@ jobs:
         run: |
           python3 scripts/build-args.py \
             --record "${RUNNER_TEMP}/record.json" \
-            --platform linux/amd64 \
+            --platform "${PLATFORM}" \
             --image-version "${IMAGE_VERSION}" \
             --source-bundle-url "${SOURCE_BUNDLE_URL}" \
             --repository-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
@@ -82,17 +89,16 @@ jobs:
           mapfile -d '' build_args < "${RUNNER_TEMP}/build-args.bin"
           # provenance and SBOM are attested by the publish job against the pushed digest;
           # keeping them out of the build leaves a plain single-platform image to test and push
-          docker build --pull --platform linux/amd64 --provenance=false --sbom=false \
+          docker build --pull --platform "${PLATFORM}" --provenance=false --sbom=false \
             --build-context "upstream-notices=${RUNNER_TEMP}/upstream-notices" \
             "${build_args[@]}" --tag "${CANDIDATE}" .
 
       - name: Record layer fingerprint
-        id: fingerprint
         run: |
-          diff_ids="$(docker image inspect --format '{{json .RootFS.Layers}}' "${CANDIDATE}")"
-          echo "diff_ids=${diff_ids}" >> "${GITHUB_OUTPUT}"
+          [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${CANDIDATE}")" == "${PLATFORM}" ]]
           mkdir -p "${RUNNER_TEMP}/evidence"
-          printf '%s\n' "${diff_ids}" > "${RUNNER_TEMP}/evidence/diff-ids.json"
+          docker image inspect --format '{{json .RootFS.Layers}}' "${CANDIDATE}" > "${RUNNER_TEMP}/evidence/diff-ids.json"
+          printf '%s\n' "${PLATFORM}" > "${RUNNER_TEMP}/evidence/platform"
           docker image inspect "${CANDIDATE}" --format '{{.Size}}' | awk '{printf "Image size: %.0f MiB\n", $1/1048576}'
 
       - name: Set up Node.js
@@ -101,6 +107,26 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
+      - name: Install Google Chrome (arm64 runners have none)
+        if: matrix.target.oci_arch == 'arm64'
+        env:
+          # Google Inc. (Linux Packages Signing Authority)
+          GOOGLE_KEY_FINGERPRINT: EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+        run: |
+          key="$(mktemp)"
+          curl --fail --silent --show-error --location --proto '=https' \
+            -o "${key}" https://dl.google.com/linux/linux_signing_key.pub
+          fingerprint="$(gpg --show-keys --with-colons "${key}" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          [[ "${fingerprint}" == "${GOOGLE_KEY_FINGERPRINT}" ]] \
+            || { echo "::error::Google's signing key has fingerprint ${fingerprint}"; exit 1; }
+          sudo install -d -m 0755 /etc/apt/keyrings
+          gpg --dearmor < "${key}" | sudo tee /etc/apt/keyrings/google-chrome.gpg > /dev/null
+          echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/google-chrome.list > /dev/null
+          # Chrome's dependencies come from Ubuntu, so every index is refreshed
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends google-chrome-stable
+
       - name: Install browser check dependencies
         working-directory: tests/browser
         run: |
@@ -108,7 +134,7 @@ jobs:
           google-chrome --version
 
       - name: Smoke, GUI, browser and export gates
-        run: bash scripts/smoke-test.sh "${CANDIDATE}" "${RUNNER_TEMP}/record.json" "${RUNNER_TEMP}/smoke"
+        run: bash scripts/smoke-test.sh "${CANDIDATE}" "${RUNNER_TEMP}/record.json" "${PLATFORM}" "${RUNNER_TEMP}/smoke"
 
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -156,12 +182,12 @@ jobs:
       - name: Write job summary
         if: always()
         run: |
-          python3 - "${RUNNER_TEMP}/evidence" >> "${GITHUB_STEP_SUMMARY}" <<'EOF'
+          python3 - "${RUNNER_TEMP}/evidence" "${PLATFORM}" >> "${GITHUB_STEP_SUMMARY}" <<'EOF'
           import json, sys
           from collections import Counter
           from pathlib import Path
           evidence = Path(sys.argv[1])
-          print("## Candidate gates (linux/amd64)\n")
+          print(f"## Candidate gates ({sys.argv[2]})\n")
           results = evidence / "results.json"
           if results.exists():
               data = json.loads(results.read_text())
@@ -189,7 +215,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostics-${{ env.SUFFIX }}
           path: ${{ runner.temp }}/smoke
           retention-days: 7
           if-no-files-found: ignore
@@ -197,7 +223,7 @@ jobs:
       - name: Upload release evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: evidence-${{ env.SUFFIX }}
           path: ${{ runner.temp }}/evidence
           retention-days: 7
           if-no-files-found: error
@@ -212,7 +238,7 @@ jobs:
         if: inputs.export_image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: image-${{ github.run_id }}-${{ github.run_attempt }}
+          name: image-${{ env.SUFFIX }}
           path: ${{ runner.temp }}/image.tar.zst
           retention-days: 1
           compression-level: 0
