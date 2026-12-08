@@ -318,8 +318,10 @@ link_window() { as_app xdotool search --onlyvisible --name "${LINK_WINDOW}"; }
 wait_for "link window shown" 30 link_window || fail links "the handler showed no window for a sign-in link"
 as_app xdotool search --onlyvisible --name "${LINK_WINDOW}" windowactivate --sync
 as_app xdotool key --clearmodifiers alt+c
-copied="$(as_app xclip -o -selection clipboard)"
-[[ "${copied}" == "${oauth_url}" ]] || fail links "Copy link put '${copied}' on the clipboard"
+# the dialog handles the key press asynchronously: wait for its clipboard to hold the link
+link_copied() { [[ "$(as_app xclip -o -selection clipboard -t UTF8_STRING 2>/dev/null)" == "${oauth_url}" ]]; }
+wait_for "link on the clipboard" 15 link_copied \
+    || fail links "Copy link did not put the link on the clipboard: '$(as_app xclip -o -selection clipboard -t UTF8_STRING 2>&1)'"
 as_app xdotool type --delay 5 "http://127.0.0.1:${oauth_port}/?code=smoke-code&state=another-attempt"
 as_app xdotool key Return
 sleep 3

@@ -130,6 +130,8 @@ def show(request: LinkRequest) -> None:
     window = Gtk.Window(title=WINDOW_TITLE)
     window.set_default_size(640, -1)
     window.set_position(Gtk.WindowPosition.CENTER)
+    # a dialog: the session's window manager maximises ordinary windows
+    window.set_type_hint(Gdk.WindowTypeHint.DIALOG)
     window.set_keep_above(True)
     window.connect("destroy", Gtk.main_quit)
 
