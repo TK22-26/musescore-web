@@ -79,7 +79,7 @@ settings. Do not change the port binding to `0.0.0.0` on an internet-facing host
 Pages may open the streaming WebSocket, and start or close a MuseScore, only from the address the
 request arrived at. That covers SSH tunnels and proxies that forward the `Host` header. A proxy that sends
 its own `Host` (for example `127.0.0.1:3001`) needs `MUSESCORE_ORIGIN` set to the exact address users
-open, such as `https://music.example.com`; otherwise the page loads but the stream is refused with
+open, such as `https://music.example.com` (several are separated by commas; `*` is refused); otherwise the page loads but the stream is refused with
 HTTP 403. Serve the deployment at the root of its address: a path prefix (`SUBFOLDER`) is not supported.
 
 ## Certificate
