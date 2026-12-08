@@ -110,8 +110,19 @@ LABEL \
 #   file transfer, the files panel and printing are re-enabled explicitly
 #   because they are part of the score import/export workflow.
 # - No Docker-in-Docker, Steam shim, gamepad or webcam devices.
-# - Sharing is off: a second browser takes the session over instead of
-#   silently joining it as a second controller.
+# - Co-control: another tab or device of the same login joins the session
+#   beside the first instead of taking it over; the first page keeps the
+#   display size while it is in use. No view-only or gamepad links are
+#   offered, and the sharing section is hidden: only the login opens the
+#   session.
+# - The streaming WebSocket accepts only the page's own origin: an empty
+#   value is Selkies' same-origin default, which the base image opens to any
+#   origin ('*'). Compose passes MUSESCORE_ORIGIN here when it is set.
+# - Audio in 5 ms Opus frames instead of the 10 ms default, halving the delay
+#   each frame adds.
+# - Links MuseScore opens go to musescore-web-open-url ($BROWSER), which shows
+#   them for the user's own browser and completes MuseScore sign-in; xdg-open
+#   stays disabled by HARDEN_DESKTOP and the image has no web browser.
 # - A failing init step stops the container instead of leaving it half up.
 ENV \
   TITLE="MuseScore Web (unofficial)" \
@@ -121,7 +132,12 @@ ENV \
   SELKIES_FILE_TRANSFERS="upload,download" \
   SELKIES_UI_SIDEBAR_SHOW_FILES=true \
   SELKIES_PRINTING_ENABLED=true \
-  SELKIES_ENABLE_SHARING=false \
+  SELKIES_ENABLE_SHARING=true \
+  SELKIES_ENABLE_SHARED=false \
+  SELKIES_UI_SIDEBAR_SHOW_SHARING=false \
+  SELKIES_ALLOWED_ORIGINS="" \
+  SELKIES_AUDIO_FRAME_DURATION_MS=5 \
+  BROWSER=/usr/local/bin/musescore-web-open-url \
   FILE_MANAGER_PATH=/scores \
   START_DOCKER=false \
   NO_STEAM=true \
@@ -152,7 +168,9 @@ RUN \
   echo "**** install runtime dependencies ****" && \
   apt-get update && \
   DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
-    libasound2-plugins && \
+    libasound2-plugins \
+    python3-gi \
+    gir1.2-gtk-3.0 && \
   echo "**** route ALSA output to the session PulseAudio server ****" && \
   printf '%s\n' \
     'pcm.!default { type pulse }' \
@@ -193,5 +211,12 @@ RUN \
 
 COPY LICENSE THIRD_PARTY_NOTICES.md SOURCE_COMPLIANCE.md /usr/share/doc/musescore-web/
 COPY root/ /
+
+# the link handler must be runnable and importable with the packages above;
+# that nothing comes before it in Qt's lookup (xdg-open, DEFAULT_BROWSER) is a
+# property of the running session, checked by the release tests
+RUN \
+  test -x "${BROWSER}" && \
+  python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/musescore-web"); import open_url, gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
 
 EXPOSE 3000 3001

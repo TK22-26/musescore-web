@@ -1,17 +1,20 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-# the scores directory: the image's own directory is fixed up, a mounted one is
-# checked but never chowned, so host data keeps the ownership the admin chose
-if mountpoint -q /scores; then
-    if ! s6-setuidgid abc test -w /scores; then
-        echo "**** /scores is mounted but not writable by the application user (PUID=${PUID:-911} PGID=${PGID:-911}) ****"
-        echo "**** fix it on the host, for example: sudo chown ${PUID:-911}:${PGID:-911} ./scores ****"
-        echo "**** refusing to start MuseScore with an unusable scores directory ****"
-        exit 1
-    fi
-else
-    lsiown abc:abc /scores
+# the scores directory must be a mount: scores saved in the container's own
+# filesystem would be lost when it is recreated. A mounted directory is checked
+# but never chowned, so host data keeps the ownership the admin chose.
+if ! mountpoint -q /scores; then
+    echo "**** /scores is not mounted: scores saved there would be lost when the container is recreated ****"
+    echo "**** mount a host directory or volume at /scores, for example: -v ./scores:/scores ****"
+    echo "**** refusing to start MuseScore without persistent score storage ****"
+    exit 1
+fi
+if ! s6-setuidgid abc test -w /scores; then
+    echo "**** /scores is mounted but not writable by the application user (PUID=${PUID:-911} PGID=${PGID:-911}) ****"
+    echo "**** fix it on the host, for example: sudo chown ${PUID:-911}:${PGID:-911} ./scores ****"
+    echo "**** refusing to start MuseScore with an unusable scores directory ****"
+    exit 1
 fi
 
 # default scores folder, seeded on first run only and never overwritten

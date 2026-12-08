@@ -43,17 +43,24 @@ good digest; the next scheduled run sees that the state is unchanged and rebuild
 | Architecture, version | `file` on the MuseScore binary; `--long-version` reports the expected release |
 | Startup | Init completes, HTTPS answers, MuseScore runs and maps a visible window, using the published `compose.yaml` with PUID/PGID 1234 |
 | Exposure, auth | Only `127.0.0.1:3001` is published; 401 without or with a wrong password, 200 with the right one |
+| Origin | An authenticated WebSocket upgrade from a foreign origin is refused with 403 |
 | Non-root, hardening | MuseScore runs as the session user, never root; `sudo` is unusable |
-| Audio routing | MuseScore holds a playback stream on the session's PulseAudio server, which Selkies streams to the browser |
+| Links | MuseScore's environment names the link handler as `BROWSER`, with no `DEFAULT_BROWSER` and no executable `xdg-open` ahead of it. Driven with xdotool, the handler shows a sign-in link, copies it to the clipboard, refuses an address from another attempt, and delivers the matching one to a stand-in loopback listener |
+| Audio routing, latency | MuseScore holds a playback stream on the session's PulseAudio server, which Selkies streams to the browser. That stream buffers no more than the seeded output buffer, so the setting reached the audio path |
 | Export | Simple and complex fixtures export to PDF, MIDI, MusicXML and MSCZ; the MSCZ reopens and re-exports without losing notation |
-| Browser | Headless Chrome logs in and renders the streamed desktop (non-trivial, colourful frame) |
+| Browser | Headless Chrome logs in and renders the streamed desktop (non-trivial, colourful frame). A second page with another screen size renders too, and `/api/sessions` lists both as controllers: it joined instead of taking over |
+| Settings | The seeded scores folder, disabled in-app update check and autostart persist in `/config` |
 | Persistence | Settings and scores survive container recreation, with the configured ownership |
 | App close | Closing MuseScore leaves the session up, with a menu entry to relaunch it |
-| Scores guard | An unwritable `/scores` mount stops the container with an explicit message |
+| Scores guard | A missing or unwritable `/scores` mount stops the container with an explicit message |
+| Instances | A second instance from its own directory and port runs beside the first |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 
 **Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
-keyboard shortcuts across browsers, clipboard, file-dialog workflows, latency, and arm64.
+end-to-end playback latency, keyboard shortcuts across browsers, the clipboard between the session and a
+real browser, file-dialog workflows, sign-in with a real MuseScore.com account (only the handler's relay
+is tested), MuseScore actually invoking the handler (the tests check the environment Qt reads), and
+arm64.
 
 ## Manual runs
 

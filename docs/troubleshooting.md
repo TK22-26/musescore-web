@@ -8,6 +8,9 @@ docker compose logs --tail 200 musescore
 
 ## The container stops right after starting
 
+- **`/scores is not mounted`**: the container was started without a scores directory, so saved scores
+  would be lost when it is recreated. Start it with the published `compose.yaml`, which mounts `./scores`,
+  or add `-v /path/to/scores:/scores` to `docker run`.
 - **`/scores is mounted but not writable by uid …`**: the host directory is owned by someone other than
   `PUID:PGID`. Fix it with `sudo chown -R "$(id -u):$(id -g)" scores`, or set `PUID`/`PGID` in `.env` to
   the directory's owner.
@@ -24,6 +27,10 @@ docker compose logs --tail 200 musescore
   [deployment.md](deployment.md#certificate).
 - A repeated login prompt means the username or password is wrong. Both come from `.env`. Recreate the
   container after changing them: `docker compose up -d --force-recreate`.
+- **The page loads, but the stream never starts, and the log shows `Rejected WebSocket upgrade from
+  disallowed Origin`**: your reverse proxy sends its own `Host` header. Set `MUSESCORE_ORIGIN` in `.env` to
+  the exact address you open (for example `https://music.example.com`) and recreate the container, or
+  make the proxy forward the original `Host`.
 
 ## The page loads but stays black or MuseScore does not appear
 
@@ -47,6 +54,20 @@ docker compose logs --tail 200 musescore
   stream, check that **Preferences → I/O** in MuseScore still uses ALSA.
 - Check that the browser tab is not muted, and that the right output device is selected in the sidebar.
 
+## Links and sign-in
+
+- MuseScore cannot open web pages itself: there is no browser in the container. When it opens a link,
+  a window titled **Open in your browser** shows it. Choose **Copy link** (or press Alt+C) and paste it
+  into your own browser. The clipboard is shared with your browser through the Selkies sidebar.
+- **Signing in to MuseScore.com:** start the sign-in in MuseScore, copy the link into your browser and
+  sign in there. Your browser then fails to load a page on `127.0.0.1`; that is expected, because the
+  address points into the container. Copy that page's full address from the address bar, paste it into
+  the MuseScore window, and choose **Finish sign-in**.
+- **"This address belongs to another sign-in attempt"**: you pasted the result of an earlier attempt.
+  Start the sign-in again in MuseScore and use the new link.
+- **"MuseScore is no longer waiting for this sign-in"**: MuseScore stopped listening, for example because
+  it was restarted or the attempt timed out. Start the sign-in again.
+
 ## Files
 
 - MuseScore's Open and Save dialogs start in `/scores`, which is `./scores` on the host.
@@ -56,8 +77,15 @@ docker compose logs --tail 200 musescore
 ## Settings got into a bad state
 
 Settings live in `config/.config/MuseScore/`. Stop the container, move that directory aside, and start
-again. The image writes fresh defaults, including the `/scores` default folder. To get a clean session
-without touching scores, move the whole `config/` directory aside instead; a new certificate is created.
+again. The image writes fresh defaults: the `/scores` default folder, MuseScore's own update check
+turned off (the container cannot install AppImage updates; see [updating.md](updating.md)), and a
+512-frame audio buffer for less playback delay. To get a clean session without touching scores, move
+the whole `config/` directory aside instead; a new certificate is created.
+
+These defaults are written only when no settings exist yet, so an existing deployment keeps its own. To
+apply them by hand, set **Preferences → Audio & MIDI → Buffer size** to 512, and under **Preferences →
+General → Automatic update check** clear **Check to see if a new version of MuseScore Studio is
+available**.
 
 ## Reporting a problem
 

@@ -56,6 +56,10 @@ reverse proxy; never publish the port to the internet. See [SECURITY.md](SECURIT
 | Print | MuseScore's print dialog sends a PDF to your browser's print dialog |
 | Reopen MuseScore after closing it | Right-click the empty desktop and choose **MuseScore Studio** (or **Relaunch**) |
 | Full screen, clipboard, keyboard | Selkies sidebar. Some browser-reserved shortcuts work only in full screen |
+| Use it from another tab or device | Open the same address and log in. Every page you open controls the same MuseScore side by side; none takes the session over |
+| Enter notes | Computer keyboard (**N**, then the letters **A**–**G**) or MuseScore's on-screen piano (**View → Piano keyboard**). A MIDI keyboard on your computer cannot reach MuseScore (see below) |
+| Follow a link MuseScore opens (help, tutorials) | A window shows the link: choose **Copy link** and paste it into your own browser |
+| Sign in to MuseScore.com | Start the sign-in in MuseScore, open the link in your browser and sign in. Your browser then shows an error page for `127.0.0.1`: copy that page's address into the MuseScore window and choose **Finish sign-in** |
 
 ## Image tags
 
@@ -75,7 +79,7 @@ flowchart LR
     A[Every 6 h: discover stable release, AppImage checksum, base-image digest] --> B{Inputs changed?}
     B -- no --> Z[Stop]
     B -- yes --> C[Build candidate]
-    C --> D[Gates: GUI, browser stream, auth, exports, persistence, audio routing]
+    C --> D[Gates: GUI, two-page browser stream, auth, origin, links, exports, persistence, audio]
     C --> S[Collect corresponding source]
     D -- fail --> X[Open issue; published image unchanged]
     D -- pass --> P[Publish source, push build tag, verify digest, attest]
@@ -97,14 +101,22 @@ Details: [docs/updating.md](docs/updating.md) (users) and [docs/maintenance.md](
 
 ## Known limitations
 
-- **One user, one session.** Everyone who logs in controls the same desktop and sees the same scores. A
-  second browser tab takes the session over. This is not a multi-user or multi-tenant service.
+- **One person per instance.** Everyone with the login controls the same MuseScore and sees the same
+  scores; your own extra tabs and devices join it side by side. For several people, run one instance each,
+  with its own directory, port and password: [Several people](docs/deployment.md#several-people).
 - **amd64 only.** arm64 is not published until it passes the same gates.
-- Audio is streamed (Opus over the browser connection), so expect some latency during playback.
-  Audible playback in a real browser and MIDI keyboard input are not covered by the automated tests (see
+- **Playback is streamed**, so there is a delay between pressing play and hearing it: at least your
+  network round trip plus encoding and buffering. It has not been measured end to end. It is fine for
+  checking playback and too much for playing along live.
+- **No MIDI keyboard input.** Browser streaming does not forward MIDI devices, so a keyboard on your
+  computer cannot reach MuseScore. Use the computer keyboard or MuseScore's on-screen piano.
+- **Muse Sounds / Muse Hub are not included**, and cannot be: their license does not allow
+  redistribution. Whether you can install Muse Sounds yourself inside the container is untested.
+- **Online features:** sign-in works through the copy-and-paste step above. The tests cover that step
+  against a stand-in for MuseScore's listener, not a real MuseScore.com account. Saving to MuseScore.com is
+  untested.
+- Audible playback in a real browser is not covered by the automated tests (see
   [what is tested](docs/maintenance.md#what-the-release-gates-prove)).
-- Muse Sounds / Muse Hub are not included. MuseScore's online features (account sign-in, MuseScore.com
-  upload) are untested.
 - Files saved by a newer MuseScore may not open in an older one. Back up `./scores` before upgrading
   across major versions.
 

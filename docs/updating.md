@@ -23,14 +23,16 @@ Do not use `docker compose down -v` or delete `config/` during routine updates.
 
 [`deploy/`](../deploy) contains a script and a systemd timer that check once a day whether the image
 configured in `compose.yaml` has a newer digest in the registry. When it does, they log a message to the
-journal. They never pull or restart anything.
+journal. They never pull or restart anything. The timer is a template: enable one per deployment
+directory, named after the directory's path.
 
 ```bash
 sudo install -m 0755 deploy/musescore-web-check-update /usr/local/bin/
-sudo install -m 0644 deploy/musescore-web-check-update.service deploy/musescore-web-check-update.timer /etc/systemd/system/
-sudo systemctl edit musescore-web-check-update.service   # set Environment=MUSESCORE_DIR=/srv/musescore if different
-sudo systemctl enable --now musescore-web-check-update.timer
-journalctl -u musescore-web-check-update.service
+sudo install -m 0644 'deploy/musescore-web-check-update@.service' 'deploy/musescore-web-check-update@.timer' \
+  /etc/systemd/system/
+unit="musescore-web-check-update@$(systemd-escape --path /srv/musescore)"   # your deployment directory
+sudo systemctl enable --now "${unit}.timer"
+journalctl -u "${unit}.service"
 ```
 
 ## Pin an exact build

@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily check for MuseScore Web image updates
+Description=Daily check for MuseScore Web image updates in /%I
 
 [Timer]
 OnCalendar=daily

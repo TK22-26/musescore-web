@@ -1,7 +1,12 @@
 # MuseScore Web: unofficial, community-maintained packaging of MuseScore Studio.
 # Copy .env.example to .env, set a strong MUSESCORE_PASSWORD, then:
 #   docker compose up -d
-# and open https://localhost:3001 through an SSH tunnel or VPN (see docs/deployment.md).
+# and open https://localhost:3001 through an SSH tunnel, a VPN or an
+# authenticated reverse proxy (see docs/deployment.md).
+#
+# One directory holding this file, its .env, config/ and scores/ is one
+# person's MuseScore. For several people, give each one their own directory,
+# port and address (docs/deployment.md, "Several people").
 #
 # The service listens on the host's loopback interface only. Do not publish it
 # directly to the internet; see SECURITY.md.
@@ -12,15 +17,20 @@ services:
     # revision tag (ghcr.io/tk22-26/musescore-web:4.7.8-build.<id>) or a digest
     # (ghcr.io/tk22-26/musescore-web@sha256:<digest>).
     image: ${MUSESCORE_IMAGE:-ghcr.io/tk22-26/musescore-web:latest}
-    container_name: musescore
     environment:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
-      TZ: ${TZ:-America/New_York}
+      TZ: ${TZ:-Etc/UTC}
       CUSTOM_USER: ${MUSESCORE_USER:-musescore}
       PASSWORD: ${MUSESCORE_PASSWORD:?Set MUSESCORE_PASSWORD in .env}
+      # Browser pages may open the streaming WebSocket only from the session's
+      # own address. Empty means same-origin only, which covers direct access,
+      # SSH tunnels and reverse proxies that forward the Host header; set
+      # MUSESCORE_ORIGIN only for a proxy that rewrites Host.
+      SELKIES_ALLOWED_ORIGINS: ${MUSESCORE_ORIGIN:-}
     ports:
-      - '127.0.0.1:3001:3001'
+      # each instance on a host needs its own port (docs/deployment.md)
+      - '127.0.0.1:${MUSESCORE_PORT:-3001}:3001'
     volumes:
       - ./config:/config
       - ./scores:/scores

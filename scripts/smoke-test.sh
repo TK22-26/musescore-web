@@ -25,9 +25,18 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 readonly TEST_UID=1234
 readonly TEST_GID=1234
-readonly CONTAINER=musescore
+readonly PROJECT=musescore-smoke
 readonly PORT=3001
+readonly SECOND_PROJECT=musescore-smoke-second
+readonly SECOND_PORT=3002
 readonly APP_BIN=/opt/musescore/bin/mscore4portable
+# the MuseScore process itself: its command line starts with the binary (the kernel's
+# process name is not used, MuseScore may rename its main thread)
+readonly APP_PATTERN="^${APP_BIN}( |\$)"
+readonly LINK_HANDLER=/usr/local/bin/musescore-web-open-url
+readonly LINK_WINDOW='Open in your browser - MuseScore Web'
+# the container compose started for PROJECT; set by start_stack
+CONTAINER=""
 
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputs"]["upstream"]["version"])' "${RECORD}")"
 APPIMAGE_ARCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inputs"]["platforms"][0]["appimage_arch"])' "${RECORD}")"
@@ -57,26 +66,43 @@ fail() {
     exit 1
 }
 
+# a command that fails outside an explicit gate check still names itself in the results
+unexpected_error() {
+    local line="$1" command="$2"
+    trap - ERR
+    fail unexpected-error "line ${line}: ${command}"
+}
+trap 'unexpected_error "${LINENO}" "${BASH_COMMAND}"' ERR
+
 compose() {
-    docker compose --project-directory "${WORK}" -f "${WORK}/compose.yaml" "$@"
+    docker compose -p "${PROJECT}" --project-directory "${WORK}" -f "${WORK}/compose.yaml" "$@"
+}
+
+second_compose() {
+    docker compose -p "${SECOND_PROJECT}" --project-directory "${WORK}/second" -f "${WORK}/second/compose.yaml" "$@"
 }
 
 # run a command in the container as the application user with the session environment
-as_app() {
+# (as_app_detached starts it in the background)
+app_exec() {
     docker exec -u abc \
         -e HOME=/config \
         -e DISPLAY=:1 \
         -e XAUTHORITY=/config/.XDG/Xauthority \
         -e XDG_RUNTIME_DIR=/config/.XDG \
-        "${CONTAINER}" "$@"
+        "$@"
 }
+as_app() { app_exec "${CONTAINER}" "$@"; }
+as_app_detached() { app_exec -d "${CONTAINER}" "$@"; }
 
 collect_diagnostics() {
     set +e
     docker logs "${CONTAINER}" > "${OUT}/container.log" 2>&1
-    if docker inspect musescore-unwritable > /dev/null 2>&1; then
-        docker logs musescore-unwritable > "${OUT}/unwritable-scores.log" 2>&1
-    fi
+    for guard in unwritable unmounted; do
+        if docker inspect "musescore-${guard}" > /dev/null 2>&1; then
+            docker logs "musescore-${guard}" > "${OUT}/${guard}-scores.log" 2>&1
+        fi
+    done
     as_app xwininfo -root -tree > "${OUT}/x11-windows.txt" 2>&1
     as_app ps -eo user:12,pid,ppid,etime,args > "${OUT}/processes.txt" 2>&1
     as_app pactl list sink-inputs > "${OUT}/pulse-sink-inputs.txt" 2>&1
@@ -95,9 +121,13 @@ EOF
 
 cleanup() {
     local status=$?
+    trap - ERR
     collect_diagnostics
     compose down --timeout 30 > /dev/null 2>&1 || true
-    docker rm -f musescore-unwritable > /dev/null 2>&1 || true
+    if [[ -f "${WORK}/second/compose.yaml" ]]; then
+        second_compose down --timeout 30 > /dev/null 2>&1 || true
+    fi
+    docker rm -f musescore-unwritable musescore-unmounted > /dev/null 2>&1 || true
     sudo rm -rf "${WORK}"
     exit "${status}"
 }
@@ -123,15 +153,27 @@ http_status() {
         "https://127.0.0.1:${PORT}/" || true
 }
 
+websocket_status() {
+    # websocket_status ORIGIN -> status of an authenticated upgrade of the streaming WebSocket
+    curl --silent --insecure --http1.1 --max-time 10 --output /dev/null --write-out '%{http_code}' \
+        --user "${USERNAME}:${PASSWORD}" \
+        -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+        -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" -H "Origin: $1" \
+        "https://127.0.0.1:${PORT}/api/websockets" || true
+}
+
 # Pipelines below read their whole input (grep > /dev/null, not grep -q): grep -q exits at the
 # first match, and under pipefail the producer's SIGPIPE would turn that match into a failure.
 init_done() { docker logs "${CONTAINER}" 2>&1 | grep '\[ls.io-init\] done\.' > /dev/null; }
 https_up() { [[ "$(http_status)" == "401" ]]; }
-app_running() { docker exec "${CONTAINER}" pgrep -u "${TEST_UID}" -f "${APP_BIN}"; }
+app_pid() { docker exec "${CONTAINER}" pgrep -n -u "${TEST_UID}" -f "${APP_PATTERN}"; }
+app_running() { app_pid; }
 app_window() { as_app xdotool search --onlyvisible --name 'MuseScore'; }
 
 start_stack() {
     compose up -d --no-build --pull never "$@"
+    CONTAINER="$(compose ps -q musescore)"
+    [[ -n "${CONTAINER}" ]] || fail startup "compose started no musescore container"
     wait_for "init finished" 240 init_done || fail init "container init did not finish within 240s"
     wait_for "web endpoint answering" 120 https_up || fail https-endpoint "HTTPS endpoint did not answer 401 within 120s"
     wait_for "MuseScore process running" 180 app_running || fail app-process "MuseScore did not start within 180s"
@@ -200,6 +242,7 @@ PGID=${TEST_GID}
 TZ=Etc/UTC
 MUSESCORE_USER=${USERNAME}
 MUSESCORE_PASSWORD=${PASSWORD}
+MUSESCORE_PORT=${PORT}
 EOF
 mkdir -p "${WORK}/config" "${WORK}/scores/smoke/out"
 cp "${REPO}/tests/fixtures/"*.musicxml "${WORK}/scores/smoke/"
@@ -213,6 +256,11 @@ published="$(docker port "${CONTAINER}")"
 [[ "${published}" == "3001/tcp -> 127.0.0.1:${PORT}" ]] || fail exposure "unexpected published ports: ${published}"
 [[ "$(docker inspect --format '{{.HostConfig.Privileged}}' "${CONTAINER}")" == "false" ]] || fail exposure "container is privileged"
 pass exposure "only 127.0.0.1:${PORT} published, not privileged"
+
+# the base image opens the streaming WebSocket to every origin; ours only to the page's own
+foreign="$(websocket_status https://attacker.example)"
+[[ "${foreign}" == "403" ]] || fail origin "WebSocket upgrade from a foreign origin answered ${foreign}, expected 403"
+pass origin "authenticated WebSocket upgrade from a foreign origin refused (403)"
 
 [[ "$(http_status)" == "401" ]] || fail auth "unauthenticated request was not rejected"
 [[ "$(http_status --user "${USERNAME}:wrong-${PASSWORD}")" == "401" ]] || fail auth "wrong password was not rejected"
@@ -231,6 +279,72 @@ if as_app sudo -n true > /dev/null 2>&1; then
 fi
 pass hardening "session user cannot escalate with sudo"
 
+# Qt opens links with an executable xdg-open, else $DEFAULT_BROWSER, else $BROWSER:
+# the session's xdg-open must stay disabled and MuseScore must see the handler
+pid="$(app_pid)" || fail links "no MuseScore process to inspect"
+# read as the session user: root in the container has no CAP_SYS_PTRACE for another user's process
+as_app cat "/proc/${pid}/environ" | tr '\0' '\n' > "${OUT}/musescore-environment.txt" \
+    || fail links "cannot read MuseScore's environment"
+grep -Fx "BROWSER=${LINK_HANDLER}" "${OUT}/musescore-environment.txt" > /dev/null \
+    || fail links "MuseScore's environment does not name ${LINK_HANDLER} as BROWSER"
+if grep -E '^DEFAULT_BROWSER=' "${OUT}/musescore-environment.txt" > /dev/null; then
+    fail links "DEFAULT_BROWSER is set and would take precedence over the handler"
+fi
+# `which` lists only executables on PATH; HARDEN_DESKTOP leaves xdg-open with mode 0000
+if as_app which xdg-open > /dev/null 2>&1; then
+    fail links "xdg-open is executable in the session: $(as_app which xdg-open)"
+fi
+
+# a sign-in: the handler shows the link, copies it, refuses another attempt's address and
+# delivers the right one to the waiting listener (a stand-in for MuseScore's) on loopback
+oauth_port=47613
+oauth_state="smoke$(openssl rand -hex 8)"
+oauth_url="https://musescore.com/oauth/authorize?response_type=code&client_id=smoke&redirect_uri=http%3A%2F%2F127.0.0.1%3A${oauth_port}%2F&state=${oauth_state}"
+as_app_detached python3 -I -c '
+import http.server, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open("/tmp/smoke-oauth-received", "w") as received:
+            received.write(self.path)
+        self.send_response(301)
+        self.send_header("Location", "https://musescore.com/desktop-signin-success")
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).handle_request()
+' "${oauth_port}"
+as_app_detached "${LINK_HANDLER}" "${oauth_url}"
+link_window() { as_app xdotool search --onlyvisible --name "${LINK_WINDOW}"; }
+wait_for "link window shown" 30 link_window || fail links "the handler showed no window for a sign-in link"
+as_app xdotool search --onlyvisible --name "${LINK_WINDOW}" windowactivate --sync
+as_app xdotool key --clearmodifiers alt+c
+# the dialog handles the key press asynchronously: wait for its clipboard to hold the link
+link_copied() { [[ "$(as_app xclip -o -selection clipboard -t UTF8_STRING 2>/dev/null)" == "${oauth_url}" ]]; }
+wait_for "link on the clipboard" 15 link_copied \
+    || fail links "Copy link did not put the link on the clipboard: '$(as_app xclip -o -selection clipboard -t UTF8_STRING 2>&1)'"
+as_app xdotool type --delay 5 "http://127.0.0.1:${oauth_port}/?code=smoke-code&state=another-attempt"
+as_app xdotool key Return
+sleep 3
+if as_app test -e /tmp/smoke-oauth-received; then
+    fail links "the handler delivered an address from another sign-in attempt"
+fi
+as_app xdotool key ctrl+a
+as_app xdotool type --delay 5 "http://127.0.0.1:${oauth_port}/?code=smoke-code&state=${oauth_state}"
+as_app xdotool key Return
+delivered() { as_app test -s /tmp/smoke-oauth-received; }
+wait_for "sign-in delivered" 30 delivered || fail links "the pasted sign-in address never reached the listener"
+received="$(as_app cat /tmp/smoke-oauth-received)"
+[[ "${received}" == "/?code=smoke-code&state=${oauth_state}" ]] || fail links "listener received '${received}'"
+# evidence for review: the dialog after the sign-in was delivered
+if as_app xwd -silent -id "$(as_app xdotool search --onlyvisible --name "${LINK_WINDOW}" | head -1)" \
+        > "${OUT}/link-window.xwd" 2>/dev/null && command -v convert > /dev/null; then
+    convert "xwd:${OUT}/link-window.xwd" "${OUT}/link-window.png" && rm -f "${OUT}/link-window.xwd"
+fi
+as_app xdotool key Escape
+link_closed() { ! link_window; }
+wait_for "link window closed" 15 link_closed || fail links "Escape did not close the link window"
+pass links "BROWSER handler in MuseScore's environment, xdg-open disabled; link copied, foreign sign-in refused, matching sign-in delivered to loopback"
+
 reported="$(as_app env QT_QPA_PLATFORM=offscreen /opt/musescore/AppRun --long-version 2>/dev/null)"
 [[ "${reported}" == *"${VERSION}"* ]] || fail version "AppRun --long-version reports '${reported}'"
 pass version "${reported}"
@@ -247,6 +361,28 @@ audio_stream() { as_app pactl list sink-inputs | grep -E 'application\.process\.
 wait_for "MuseScore audio stream registered with PulseAudio" 90 audio_stream \
     || fail audio "MuseScore has no PulseAudio playback stream; browser audio cannot work"
 pass audio "MuseScore output is connected to the session PulseAudio server streamed by Selkies"
+
+# the seeded output buffer must reach PulseAudio: the stream buffers no more than it holds
+buffer_frames="$(sudo sed -n 's/^bufferSize=\([0-9][0-9]*\)$/\1/p' "${WORK}/config/.config/MuseScore/MuseScore4.ini")"
+[[ "${buffer_frames}" =~ ^[0-9]+$ ]] || fail audio-latency "no seeded io bufferSize in MuseScore4.ini"
+as_app pactl list sink-inputs > "${OUT}/pulse-sink-inputs-latency.txt"
+latency="$(python3 - "${OUT}/pulse-sink-inputs-latency.txt" "${buffer_frames}" <<'EOF'
+import re, sys
+text, frames = open(sys.argv[1]).read(), int(sys.argv[2])
+for block in text.split("Sink Input #")[1:]:
+    if 'application.process.binary = "mscore4portable"' not in block:
+        continue
+    rate = int(re.search(r"Sample Specification: \S+ \d+ch (\d+)Hz", block).group(1))
+    buffered = int(re.search(r"Buffer Latency: (\d+) usec", block).group(1))
+    allowed = frames * 1_000_000 // rate
+    print(f"{buffered} {allowed} {rate}")
+    sys.exit(0 if buffered <= allowed else 1)
+print("no MuseScore stream")
+sys.exit(1)
+EOF
+)" || fail audio-latency "MuseScore's PulseAudio stream buffers more than the seeded ${buffer_frames} frames: ${latency}"
+read -r buffered_us allowed_us rate_hz <<< "${latency}"
+pass audio-latency "MuseScore stream buffers ${buffered_us} us at ${rate_hz} Hz, within its ${buffer_frames}-frame (${allowed_us} us) output buffer"
 
 # ---- command-line export with the same binary ------------------------------
 export_score() {
@@ -284,15 +420,16 @@ pass export "PDF, MIDI, MusicXML and MSCZ exports valid; advanced notation prese
 # ---- browser session ---------------------------------------------------------
 MSW_URL="https://127.0.0.1:${PORT}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}" \
     node "${REPO}/tests/browser/stream-check.mjs" > "${OUT}/browser-check.log" 2>&1 \
-    || fail browser "browser did not render the streamed application (see browser-check.log, browser-stream.png)"
-pass browser "authenticated browser session rendered the streamed desktop"
+    || fail browser "browser check failed (see browser-check.log, browser-result.json, browser-*.png)"
+pass browser "two authenticated pages rendered the streamed desktop and both control the session"
 
 # ---- persistence of configuration -------------------------------------------
 settings="$(sudo cat "${WORK}/config/.config/MuseScore/MuseScore4.ini" 2>/dev/null || true)"
 grep -qF 'paths\myScores=/scores' <<< "${settings}" || fail settings "MuseScore4.ini does not default the scores folder to /scores"
+grep -qx 'checkForUpdate=false' <<< "${settings}" || fail settings "MuseScore4.ini does not turn off MuseScore's own update check"
 autostart="$(sudo cat "${WORK}/config/.config/openbox/autostart" 2>/dev/null || true)"
 grep -qF '/usr/local/bin/start-musescore' <<< "${autostart}" || fail settings "persisted autostart does not use the stable launcher"
-pass settings "seeded settings and stable autostart persisted in /config"
+pass settings "seeded settings (scores folder, no in-app update check, output buffer) and stable autostart persisted in /config"
 
 # ---- closing the application does not crash-loop the container ---------------
 docker exec "${CONTAINER}" pkill -u "${TEST_UID}" -f "${APP_BIN}"
@@ -329,7 +466,34 @@ wait_for "container with unwritable /scores stopped" 180 stopped \
 docker logs musescore-unwritable > "${OUT}/unwritable-scores.log" 2>&1
 grep -F '/scores is mounted but not writable' "${OUT}/unwritable-scores.log" > /dev/null \
     || fail scores-guard "container stopped without the explanatory error message"
-pass scores-guard "unwritable /scores stops the container with an actionable error"
+
+docker run -d --name musescore-unmounted --shm-size 1g -e PUID="${TEST_UID}" -e PGID="${TEST_GID}" \
+    -e PASSWORD=unused "${IMAGE}" > /dev/null
+unmounted_stopped() { [[ "$(docker inspect --format '{{.State.Running}}' musescore-unmounted)" == "false" ]]; }
+wait_for "container without /scores stopped" 180 unmounted_stopped \
+    || fail scores-guard "container kept running without a /scores mount; scores would be lost on recreation"
+docker logs musescore-unmounted > "${OUT}/unmounted-scores.log" 2>&1
+grep -F '/scores is not mounted' "${OUT}/unmounted-scores.log" > /dev/null \
+    || fail scores-guard "container without /scores stopped without the explanatory error message"
+pass scores-guard "missing or unwritable /scores stops the container with an actionable error"
+
+# ---- a second person's instance beside the first ------------------------------------------
+mkdir -p "${WORK}/second/config" "${WORK}/second/scores"
+cp "${REPO}/compose.yaml" "${WORK}/second/compose.yaml"
+sed -e "s/^MUSESCORE_PORT=.*/MUSESCORE_PORT=${SECOND_PORT}/" "${WORK}/.env" > "${WORK}/second/.env"
+sudo chown -R "${TEST_UID}:${TEST_GID}" "${WORK}/second/config" "${WORK}/second/scores"
+second_compose up -d --no-build --pull never
+second_up() {
+    [[ "$(curl --silent --insecure --max-time 10 --output /dev/null --write-out '%{http_code}' \
+        "https://127.0.0.1:${SECOND_PORT}/" || true)" == "401" ]]
+}
+wait_for "second instance answering" 240 second_up || fail instances "a second instance did not come up on port ${SECOND_PORT}"
+second_published="$(docker port "$(second_compose ps -q musescore)")"
+[[ "${second_published}" == "3001/tcp -> 127.0.0.1:${SECOND_PORT}" ]] \
+    || fail instances "second instance publishes ${second_published}"
+[[ "$(http_status --user "${USERNAME}:${PASSWORD}")" == "200" ]] || fail instances "first instance unavailable beside the second"
+second_compose down --timeout 30 > /dev/null
+pass instances "a second instance from its own directory runs beside the first on port ${SECOND_PORT}"
 
 # ---- inventory for license compliance -----------------------------------------
 mkdir -p "${OUT}/compliance"

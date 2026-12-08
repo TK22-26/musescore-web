@@ -38,11 +38,13 @@ Edit `.env`:
 | `TZ` | Your time zone, e.g. `Europe/Berlin` |
 | `MUSESCORE_USER` | Login name for the web page |
 | `MUSESCORE_PASSWORD` | A long, unique password, e.g. from `openssl rand -base64 24` |
+| `MUSESCORE_PORT` | Port on `127.0.0.1` for this instance, `3001` unless another instance uses it |
+| `MUSESCORE_ORIGIN` | Leave empty, unless a reverse proxy rewrites the `Host` header (see [step 4](#4-connect)) |
 | `MUSESCORE_IMAGE` | Leave unset to follow `latest`, or pin a digest (see [updating.md](updating.md)) |
 
-`config/` and `scores/` must be owned by `PUID:PGID`. If `/scores` is mounted but not writable by that
-user, the container stops at startup with an explicit error rather than letting you edit scores you
-cannot save.
+`config/` and `scores/` must be owned by `PUID:PGID`. The container refuses to start, with an explicit
+error, if `/scores` is not mounted (scores saved inside the container would be lost when it is
+recreated) or is not writable by that user.
 
 ## 3. Start
 
@@ -68,6 +70,11 @@ For regular remote use, prefer a VPN (WireGuard, Tailscale) and keep the loopbac
 SSH-forward over the VPN or put an authenticated reverse proxy on the server. The Selkies
 [reverse-proxy guide](https://docs.linuxserver.io/selkies/user-guide/reverse-proxy/) covers the WebSocket
 settings. Do not change the port binding to `0.0.0.0` on an internet-facing host.
+
+Pages may open the streaming WebSocket only from the address the request arrived at. That covers SSH
+tunnels and proxies that forward the `Host` header. A proxy that sends its own `Host` (for example
+`127.0.0.1:3001`) needs `MUSESCORE_ORIGIN` set to the exact address users open, such as
+`https://music.example.com`; otherwise the page loads but the stream is refused with HTTP 403.
 
 ## Certificate
 
@@ -99,8 +106,36 @@ docker compose start
 To restore, stop the container, replace `config/` and `scores/` with the backup copies, keep the
 ownership `PUID:PGID`, and start it again.
 
-## Shared sessions
+## Several devices
 
-All logins share one desktop. Opening the page in a second browser takes the session over, and the
-first browser is disconnected. Run one instance (separate directory, port and password) per person if
-several people need MuseScore at the same time.
+Every page opened with the login controls the same MuseScore side by side: a laptop and a tablet, or two
+tabs, can both edit, and none takes the session over. The display keeps the size of the page that opened
+it first while that page is in use. The Selkies sidebar has no sharing links: only the login opens the
+session.
+
+## Several people
+
+One instance is one person's MuseScore: everyone with its login sees and changes the same scores. Give
+each person their own instance, each in its own directory with its own `.env`, port and password:
+
+```bash
+for person in alice bob; do
+  sudo mkdir -p "/srv/musescore-${person}" && sudo chown "$USER": "/srv/musescore-${person}"
+  cd "/srv/musescore-${person}"
+  curl -fsSLO https://raw.githubusercontent.com/TK22-26/musescore-web/main/compose.yaml
+  curl -fsSL https://raw.githubusercontent.com/TK22-26/musescore-web/main/.env.example -o .env
+  chmod 600 .env
+  mkdir -p config scores
+done
+# Edit each .env: its own MUSESCORE_PASSWORD and MUSESCORE_PORT (3001, 3002, ...).
+```
+
+Start each one from its own directory with `docker compose up -d`. Compose names each instance after its
+directory, so the directory names must differ. Each instance gets its own container, network and data.
+The update check below runs per directory.
+
+To give each person their own address, point one subdomain per person (`alice.music.example.com`) at
+their port through your reverse proxy. Put single sign-on (for example oauth2-proxy or Authelia) in
+front if you want one login system rather than one password per instance. The Selkies login stays on as
+a second layer. Each instance uses about as much memory and CPU as a single deployment, so size the host
+for the number of people working at the same time (see [Host sizing](#host-sizing)).

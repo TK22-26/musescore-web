@@ -4,11 +4,15 @@
 Runs `docker compose config` on compose.yaml and verifies that:
 
 * the configuration is rejected when MUSESCORE_PASSWORD is not set,
-* every published port is bound to 127.0.0.1 only,
+* the published port is bound to 127.0.0.1 only: 3001 by default, MUSESCORE_PORT
+  when set,
+* the streaming WebSocket is limited to the page's own origin by default, and
+  to MUSESCORE_ORIGIN when set, never opened to any origin,
 * the service is not privileged, uses no host networking, PID or IPC
   namespace, adds no capabilities and mounts neither the Docker socket nor
   broad host paths,
-* the documented bind mounts for /config and /scores are present.
+* the documented bind mounts for /config and /scores are present,
+* no fixed container name stops several instances from running on one host.
 """
 
 from __future__ import annotations
@@ -21,6 +25,13 @@ import tempfile
 from pathlib import Path
 
 ALLOWED_TARGETS = {"/config", "/scores"}
+PASSWORD = "check-compose-only"
+DEFAULT_PORT = "3001"
+# (settings, expected published port, expected SELKIES_ALLOWED_ORIGINS)
+CASES = (
+    ({}, DEFAULT_PORT, ""),
+    ({"MUSESCORE_PORT": "3105", "MUSESCORE_ORIGIN": "https://music.example.org"}, "3105", "https://music.example.org"),
+)
 
 
 def compose_config(project_dir: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
@@ -38,27 +49,46 @@ def main() -> int:
         (project / "compose.yaml").write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
         base_env = {k: v for k, v in os.environ.items() if not k.startswith("MUSESCORE_")}
 
-        missing = compose_config(project, base_env)
-        if missing.returncode == 0:
+        result = compose_config(project, base_env)
+        if result.returncode == 0:
             failures.append("compose config succeeded without MUSESCORE_PASSWORD")
-        elif "MUSESCORE_PASSWORD" not in missing.stderr:
-            failures.append(f"missing-password error does not name MUSESCORE_PASSWORD: {missing.stderr.strip()}")
+        elif "MUSESCORE_PASSWORD" not in result.stderr:
+            failures.append(f"missing-password error does not name MUSESCORE_PASSWORD: {result.stderr.strip()}")
 
-        result = compose_config(project, {**base_env, "MUSESCORE_PASSWORD": "check-compose-only"})
-        if result.returncode != 0:
-            print(result.stderr, file=sys.stderr)
-            failures.append("compose config failed with a password set")
-            config = {"services": {}}
-        else:
-            config = json.loads(result.stdout)
+        for settings, port, origins in CASES:
+            env = {**base_env, "MUSESCORE_PASSWORD": PASSWORD, **settings}
+            result = compose_config(project, env)
+            if result.returncode != 0:
+                print(result.stderr, file=sys.stderr)
+                failures.append(f"compose config failed with {settings or 'only the password'}")
+                continue
+            failures += check_config(json.loads(result.stdout), port, origins)
 
+    if failures:
+        for failure in failures:
+            print(f"check_compose: FAIL: {failure}", file=sys.stderr)
+        return 1
+    print("check_compose: OK (password required, loopback-only port, same-origin streaming by default, "
+          "no privileged features, no fixed container name)")
+    return 0
+
+
+def check_config(config: dict, expected_port: str, expected_origins: str) -> list[str]:
+    failures: list[str] = []
     services = config.get("services", {})
     if set(services) != {"musescore"}:
         failures.append(f"expected exactly one service 'musescore', found {sorted(services)}")
     for name, service in services.items():
-        for port in service.get("ports", []):
+        ports = service.get("ports", [])
+        if len(ports) != 1:
+            failures.append(f"{name}: expected one published port, found {ports}")
+        for port in ports:
             if port.get("host_ip") != "127.0.0.1":
                 failures.append(f"{name}: port {port} is not bound to 127.0.0.1")
+            if str(port.get("published")) != expected_port or port.get("target") != 3001:
+                failures.append(f"{name}: port {port} is not {expected_port} -> 3001")
+        if "container_name" in service:
+            failures.append(f"{name}: container_name {service['container_name']!r} prevents several instances per host")
         if service.get("privileged"):
             failures.append(f"{name}: privileged mode enabled")
         for key in ("network_mode", "pid", "ipc", "userns_mode"):
@@ -82,15 +112,14 @@ def main() -> int:
                 failures.append(f"{name}: mounts broad host path {src}")
         if targets != ALLOWED_TARGETS:
             failures.append(f"{name}: expected mounts {sorted(ALLOWED_TARGETS)}, found {sorted(t for t in targets if t)}")
-        if not service.get("environment", {}).get("PASSWORD"):
+        environment = service.get("environment", {})
+        if environment.get("PASSWORD") != PASSWORD:
             failures.append(f"{name}: PASSWORD is not passed to the container")
-
-    if failures:
-        for failure in failures:
-            print(f"check_compose: FAIL: {failure}", file=sys.stderr)
-        return 1
-    print("check_compose: OK (loopback-only port, password required, no privileged features)")
-    return 0
+        # the base image opens the WebSocket to any origin ('*'); compose must always override it
+        if environment.get("SELKIES_ALLOWED_ORIGINS") != expected_origins:
+            failures.append(f"{name}: SELKIES_ALLOWED_ORIGINS is {environment.get('SELKIES_ALLOWED_ORIGINS')!r}, "
+                            f"expected {expected_origins!r}")
+    return failures
 
 
 if __name__ == "__main__":
