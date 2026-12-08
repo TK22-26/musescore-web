@@ -1,7 +1,8 @@
 # Deployment
 
 These steps deploy one MuseScore Web instance for one person on an Ubuntu server (22.04 or 24.04). Any
-Linux host with Docker Engine and Compose v2 works the same way.
+64-bit x86 (amd64) or ARM (arm64) Linux host with Docker Engine and Compose v2 works the same way: Docker
+pulls the image for your server's platform.
 
 ## Host sizing
 

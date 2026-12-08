@@ -39,10 +39,11 @@ BASE_REGISTRY = "ghcr.io"
 BASE_REPOSITORY = "linuxserver/baseimage-selkies"
 BASE_TAG = "debiantrixie"
 
-# Platforms the image is built for. arm64 is added here only once the matching
-# official asset, base image and native runtime tests have been validated.
+# Platforms the image is built for. Each one is built and tested natively on its
+# own runner, and a release is published only when every platform passes.
 PLATFORMS = (
     {"platform": "linux/amd64", "appimage_arch": "x86_64", "oci_arch": "amd64"},
+    {"platform": "linux/arm64", "appimage_arch": "aarch64", "oci_arch": "arm64"},
 )
 
 # Files whose content determines the image or its validation. A change to any

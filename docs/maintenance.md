@@ -8,7 +8,7 @@ This page is for whoever maintains the repository. Users only need [updating.md]
 | --- | --- | --- |
 | `release.yml` | Every 6 hours (`17 */6 * * *` UTC), manual dispatch, pushes to `main` that touch packaging inputs | Discover inputs, then build, test, publish and promote if anything changed |
 | `ci.yml` | Pull requests, manual dispatch | Static checks, source collection and the full build and test gates. Never publishes; read-only token |
-| `build-test.yml`, `source.yml` | Called by the two above | Shared build/test and source-collection jobs, so releases and pull requests run identical gates |
+| `build-test.yml`, `source.yml` | Called by the two above | Shared build/test and source-collection jobs, so releases and pull requests run identical gates. `build-test.yml` runs once per platform, on a native runner (`ubuntu-24.04`, `ubuntu-24.04-arm`) |
 
 ### Release flow
 
@@ -20,22 +20,31 @@ This page is for whoever maintains the repository. Users only need [updating.md]
    matches the recorded state, or a run was forced.
 2. **source**: `scripts/collect-source.py` assembles the corresponding source and the notices
    ([SOURCE_COMPLIANCE.md](../SOURCE_COMPLIANCE.md)).
-3. **build-test**: builds the candidate from the exact input record and runs `scripts/smoke-test.sh`. Then
-   generates the SBOM, scans it with Grype (report only), and saves the tested image as an artifact.
-4. **publish**: re-checks that every gate passed, loads the exact tested image, and verifies its layers.
-   Publishes the source releases, pushes the immutable `X.Y.Z-build.<run>.<attempt>` tag, and verifies
-   that the registry copy's layers equal the tested ones. Then attests provenance and SBOM, and moves `X.Y.Z`
-   and finally `latest` by digest (`scripts/promote.py`).
-5. **record**: commits `release-state.json` to `main`, only for builds that moved `latest`.
-6. **verify-public**: pulls the image by digest without credentials.
-7. **notify**: opens (or comments on) one `release-failure` issue when any job fails, and closes it after
+3. **build-test**: for each platform in `PLATFORMS` (`discover-release.py`), on a runner of that
+   architecture, builds the candidate from the exact input record and runs `scripts/smoke-test.sh`. Then
+   generates the SBOM, scans it with Grype (report only), and saves the tested image and its layer diff IDs
+   as artifacts.
+4. **publish**: re-checks that every platform passed every gate, loads each exact tested image, and
+   verifies its layers. Publishes the source releases and pushes each platform under its immutable
+   `X.Y.Z-build.<run>.<attempt>-<arch>` tag. Then `scripts/promote.py assemble` checks each registry copy
+   against the tested layers and architecture and writes the multi-platform index, which lists exactly
+   those images, under `X.Y.Z-build.<run>.<attempt>`.
+5. **attest**: provenance for the index and each platform image, and each platform's SBOM.
+6. **promote**: `scripts/promote.py promote` verifies the index again and moves `X.Y.Z` and finally
+   `latest` to its digest.
+7. **record**: commits `release-state.json` (index and platform digests, each platform's gate results) to
+   `main`, only for builds that moved `latest`.
+8. **verify-public**: pulls every platform by digest without credentials.
+9. **notify**: opens (or comments on) one `release-failure` issue when any job fails, and closes it after
    the next fully successful run.
 
-`latest` is never moved by a historical rebuild (`upstream_tag` input) or a pre-release. A failed gate stops
-the run before anything is pushed. A failure after the build tag is pushed leaves `latest` on the previous
-good digest; the next scheduled run sees that the state is unchanged and rebuilds.
+`latest` is never moved by a historical rebuild (`upstream_tag` input) or a pre-release. A failed gate on any
+platform stops the run before anything is pushed. A failure after the build tags are pushed leaves `latest`
+on the previous good digest; the next scheduled run sees that the state is unchanged and rebuilds.
 
 ### What the release gates prove
+
+Every gate runs on each platform, natively, against that platform's image.
 
 | Gate | Evidence |
 | --- | --- |
@@ -54,13 +63,13 @@ good digest; the next scheduled run sees that the state is unchanged and rebuild
 | App close | Closing MuseScore leaves the session up, with a menu entry to relaunch it |
 | Scores guard | A missing or unwritable `/scores` mount stops the container with an explicit message |
 | Instances | A second instance from its own directory and port runs beside the first |
+| TLS | The `libssl` that Qt's OpenSSL backend loads at run time is in the AppImage or the image, so MuseScore's online features have TLS on each platform |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 
 **Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
 end-to-end playback latency, keyboard shortcuts across browsers, the clipboard between the session and a
 real browser, file-dialog workflows, sign-in with a real MuseScore.com account (only the handler's relay
-is tested), MuseScore actually invoking the handler (the tests check the environment Qt reads), and
-arm64.
+is tested), and MuseScore actually invoking the handler (the tests check the environment Qt reads).
 
 ## Manual runs
 
@@ -98,9 +107,9 @@ gh workflow run release.yml
   each one.
 - Triage the Grype summary following [SECURITY.md](../SECURITY.md).
 - Work through the open compliance items in [SOURCE_COMPLIANCE.md](../SOURCE_COMPLIANCE.md).
-- Before enabling arm64, add `linux/arm64` to `PLATFORMS` in `discover-release.py`, run the same gates on an
-  arm64 runner, and publish a multi-platform index. Promotion currently accepts single-platform manifests
-  only, by design.
+- To add a platform: an official AppImage for it, a base-image variant and a native GitHub runner must
+  exist. Add it to `PLATFORMS` in `discover-release.py`, to the runner map in `build-test.yml` and to the
+  platform pattern in `scripts/promote.py`, and run the gates through a pull request.
 
 ## Package visibility
 

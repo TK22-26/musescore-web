@@ -26,7 +26,7 @@ The `source-musescore-X.Y.Z` bundle, assembled by [`scripts/collect-source.py`](
 | `source-manifest.json` | Every file with its SHA-256, origin, pinned commit or URL, and where in the build it is declared. Also lists the reviewed exclusions with reasons, and the shared Qt reference |
 | `SHA256SUMS` | Checksums of all of the above |
 | `musescore-web-packaging-<commit>.tar.gz` | This repository at the commit that built the image (Dockerfile and scripts) |
-| `musescore-web-<build>-inventory.tar.gz` | Input record, SBOM, package list and bundled notices for one build (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) |
+| `musescore-web-<build>-<arch>-inventory.tar.gz` | Input record, SBOM, package list and bundled notices for one build on one platform (`amd64`, `arm64`; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) |
 
 The same collection run extracts every license, copyright and notice file from those source trees (the
 upstream tree, each fetched dependency, the muse_deps archives and PipeWire). The image build takes them
