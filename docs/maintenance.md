@@ -82,6 +82,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Scores guard, settings guard | A missing or unwritable `/scores` mount, or `EXIT_ON_APP_CLOSE=true`, stops the container with an explicit message |
 | Deployments | A second deployment from its own directory and port runs beside the first |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
+| Crashes | No process of the image dumped core at any point of the test, whether or not a gate depended on it. The test hands every core dump on the machine to `tests/core-handler.sh` while it runs, and the diagnostics' `crashes/` folder has a gdb backtrace of each dump from the image |
 
 **Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
 the delay from pressing play to hearing it, keyboard shortcuts across browsers, the clipboard between the session and a

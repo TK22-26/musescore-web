@@ -200,6 +200,53 @@ EOF
     set -e
 }
 
+# Every core dump during the test goes to tests/core-handler.sh, which the kernel runs on the host:
+# a dump outlives the container it came from. The dumps are kept in CORES, which cleanup removes;
+# what gdb makes of those of the image's processes goes to crashes/ in the diagnostics.
+readonly CORES="${WORK}/cores"
+OLD_CORE_PATTERN=""
+install_core_handler() {
+    local pattern
+    mkdir -p "${CORES}"
+    install -m 755 "${REPO}/tests/core-handler.sh" "${WORK}/core-handler"
+    pattern="|${WORK}/core-handler %P %s %t %E"
+    (( ${#pattern} < 128 )) || { echo "core pattern too long for the kernel: ${pattern}" >&2; exit 2; }
+    OLD_CORE_PATTERN="$(cat /proc/sys/kernel/core_pattern)"
+    printf '%s\n' "${pattern}" | sudo tee /proc/sys/kernel/core_pattern > /dev/null
+}
+restore_core_pattern() {
+    [[ -n "${OLD_CORE_PATTERN}" ]] || return 0
+    printf '%s\n' "${OLD_CORE_PATTERN}" | sudo tee /proc/sys/kernel/core_pattern > /dev/null
+}
+# the dumps, one line each: WHERE EXECUTABLE PID SIGNAL TIME (tests/crashes.py)
+core_dumps() { python3 -I "${REPO}/tests/crashes.py" "${CORES}"; }
+crash_backtraces() {
+    local dumps
+    dumps="$(core_dumps)" || { echo "::warning title=Smoke test crashes::cannot read the core dumps"; return 0; }
+    [[ -n "${dumps}" ]] || return 0
+    mkdir -p "${OUT}/crashes"
+    printf '%s\n' "${dumps}" > "${OUT}/crashes/dumps.tsv"
+    echo "::warning title=Smoke test crashes::$(wc -l <<< "${dumps}") process(es) dumped core during the test: see crashes/ in the diagnostics"
+    awk -F'\t' '$1 != "host" { print $3 "\t" $2 }' <<< "${dumps}" > "${CORES}/image-dumps.tsv"
+    [[ -s "${CORES}/image-dumps.tsv" ]] || return 0
+    # gdb reads the dumps of the image's processes in a container of the same image, which has every
+    # file the process had mapped at the same path
+    # shellcheck disable=SC2016 # expanded by the container's bash
+    docker run --rm --entrypoint /bin/bash -v "${CORES}:/cores:ro" -v "${OUT}/crashes:/out" "${IMAGE}" -c '
+        set -u
+        export DEBIAN_FRONTEND=noninteractive
+        if ! { apt-get update -qq && apt-get install -y -qq --no-install-recommends gdb; } > /out/gdb-install.log 2>&1; then
+            echo "gdb could not be installed (see gdb-install.log)"
+            exit 1
+        fi
+        while IFS="$(printf "\t")" read -r pid exe; do
+            timeout 300 gdb -q -batch -nx -ex "set pagination off" -ex "bt 60" -ex "info sharedlibrary" \
+                -ex "thread apply all bt 30" "${exe}" "/cores/core.${pid}" > "/out/backtrace-${pid}.txt" 2>&1
+        done < /cores/image-dumps.tsv
+    ' > "${OUT}/crashes/gdb.log" 2>&1 || echo "::warning title=Smoke test crashes::no backtraces (see crashes/gdb.log)"
+    sudo chown -R "$(id -u):$(id -g)" "${OUT}/crashes"
+}
+
 cleanup() {
     local status=$?
     trap - ERR
@@ -209,10 +256,14 @@ cleanup() {
         second_compose down --timeout 60 > /dev/null 2>&1 || true
     fi
     docker rm -f musescore-unwritable musescore-unmounted musescore-unsupported > /dev/null 2>&1 || true
+    # after the containers end, so a dump on the way out is read as well
+    crash_backtraces
+    restore_core_pattern
     sudo rm -rf "${WORK}"
     exit "${status}"
 }
 trap cleanup EXIT
+install_core_handler
 
 wait_for() {
     # wait_for DESCRIPTION TIMEOUT_SECONDS COMMAND...
@@ -944,5 +995,12 @@ docker run --rm --entrypoint /bin/bash "${IMAGE}" -c '
     tar -C "${out}" -cf - .
 ' | tar -C "${OUT}/compliance" -xf - || fail inventory "could not inventory bundled components (or the self-updater is still present)"
 pass inventory "Qt $(cat "${OUT}/compliance/qt-version"), $(wc -l < "${OUT}/compliance/dpkg.tsv") Debian packages, $(wc -l < "${OUT}/compliance/appimage-libraries.tsv") bundled libraries, $(wc -l < "${OUT}/compliance/appimage-notices.txt") bundled notices; self-updater removed"
+
+# ---- crashes: no process of the image dumped core at any point of the test --------
+# a crash fails the test even when no gate depended on the process; the backtraces are in crashes/
+dumps="$(core_dumps)" || fail crashes "the core dumps cannot be read"
+image_crashes="$(awk -F'\t' 'NF && $1 != "host" { printf "%s%s (pid %s, signal %s) in %s", sep, $2, $3, $4, $1; sep = "; " }' <<< "${dumps}")"
+[[ -z "${image_crashes}" ]] || fail crashes "${image_crashes}"
+pass crashes "no process of the image dumped core during the test"
 
 log "all gates passed"
