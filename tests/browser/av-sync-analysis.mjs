@@ -5,30 +5,52 @@
 // clock. The fixture has one note per bar on the downbeat and one bar per
 // system, at exactly one bar per second:
 //   - audio: bar k's note leaves the page for the output device at
-//     a + b * frame / sampleRate, where a and b map the audio context's clock
-//     to the page's (getOutputTimestamp, least squares);
+//     a + b * frame / sampleRate - outputLatency, where a and b map the audio
+//     context's clock to the page's (getOutputTimestamp, least squares). That
+//     mapping is to when the device plays a frame: Chrome adds the device's
+//     delay, which it reports as outputLatency (audio_destination.cc). The
+//     device is the listener's own, as is the screen, whose delay
+//     expectedDisplayTime leaves out too; in CI it is a stand-in, whose 32 ms
+//     belong to no listener. Chrome reports outputLatency to 1 ms only to a
+//     page that may use the microphone, and to 8 ms otherwise, so the run
+//     records that permission (microphonePermission);
 //   - video: bar k (k >= 2) is first seen in the first presented frame whose
-//     cursor is on a new system, at that frame's expectedDisplayTime.
+//     cursor is on a new system, at that frame's expectedDisplayTime. The
+//     cursor reaches a new system when it moves back to the left: within a
+//     bar it only moves right, and how much of it shows varies, since staff
+//     lines and notes cut through it.
 // delta[k] = audio[k] - video[k]: positive means the sound comes late.
 //
 // Every precondition is a problem when it fails: the analysis never passes on
 // partial data.
 
+// The limits are those of broadcast standards for sound and picture:
+//   - ATSC IS-191: sound never more than 15 ms ahead of the picture, nor more
+//     than 45 ms behind it. The middle 80 % of bars (p10 to p90) must be within
+//     this: single bars vary by a video frame or two (17 ms at 60 fps) as the
+//     cursor is captured, encoded and presented;
+//   - ITU-R BT.1359: viewers detect sound 45 ms ahead or 125 ms behind. No bar
+//     may be beyond that;
+//   - and the offset must not wander: its fitted change from the first
+//     measured bar to the last, over at least 50 bars (about a minute), within
+//     15 ms. With the jitter of single bars, fewer bars or a tighter limit
+//     would fail on noise instead of on drift.
 export const GATE = Object.freeze({
   barMs: 1000,
-  medianMinMs: -30,
-  medianMaxMs: 20,
-  maxSpreadMs: 25, // p90 - p10
-  maxDriftMs: 5, // fitted change of delta over the measured bars
-  minValidBars: 15,
+  windowMinMs: -15, // ATSC IS-191 (positive: sound late)
+  windowMaxMs: 45,
+  detectableMinMs: -45, // ITU-R BT.1359
+  detectableMaxMs: 125,
+  maxDriftMs: 15, // fitted change of delta over the measured bars
+  minValidBars: 50,
   minJoinRate: 0.9, // presented frames matched to an analysed decoded frame
   maxSkippedRate: 0.1, // decoded frames the analyser dropped unanalysed
   skipBars: 3, // start-up transient
-  audioIntervalToleranceMs: 3,
-  videoIntervalToleranceMs: 25,
   maxClockErrorMsPerS: 1,
+  // A misread note or system change puts a bar's sound and cursor a bar apart, or about half
+  // of one: every bar must pair within this. The counts must match too.
   pairingLimitMs: 400,
-  eventHoldoffMs: 200, // a second jump this soon after an event (an auto-pan) is the same event
+  eventHoldoffMs: 200, // a second move left this soon after a system change is part of it
 });
 
 const STATIC_MARGIN = 4;
@@ -69,12 +91,19 @@ export function cursorOf(record, baseline) {
   if (candidates.length === 0) return null;
   if (candidates.length > 1 && candidates[1].run >= 0.8 * candidates[0].run) return null;
   const c = candidates[0];
-  return { x: (c.x0 + c.x1) / 2, top: c.top, bottom: c.bottom, height: c.bottom - c.top };
+  return { x: (c.x0 + c.x1) / 2 };
 }
 
-function isJump(previous, current, width) {
-  const pitch = Math.max(8, 0.5 * Math.max(previous.height, current.height));
-  return Math.abs(current.top - previous.top) > pitch || current.x < previous.x - 0.3 * width;
+const isSystemChange = (previous, current, width) => current.x < previous.x - 0.3 * width;
+
+// The output latency the context reported last at or before page time t.
+function outputLatencyAt(latency, t) {
+  let found = latency[0];
+  for (const record of latency) {
+    if (record[0] > t) break;
+    found = record;
+  }
+  return found[2] * 1000;
 }
 
 const round = (value, digits = 1) => Number(value.toFixed(digits));
@@ -112,25 +141,29 @@ export function analyse(raw, { bars, baselineEnd }) {
     fail(`only ${ctx.stamps.length} output timestamps; cannot map audio time to page time`);
     return done();
   }
+  if (raw.microphonePermission !== 'granted') {
+    fail(`the page may not use the microphone (${raw.microphonePermission}), so Chrome reports the output latency only to 8 ms`);
+    return done();
+  }
   const clock = linearFit(ctx.stamps.map((s) => s[0]), ctx.stamps.map((s) => s[1]));
   metrics.audio.clockMsPerS = round(clock.slope, 3);
   if (Math.abs(clock.slope - 1000) >= GATE.maxClockErrorMsPerS) {
     fail(`the audio context clock runs at ${clock.slope.toFixed(3)} ms per second, not in real time`);
   }
   const audio = ctx.onsets
-    .map((o) => clock.intercept + clock.slope * (o.frame / ctx.sampleRate))
+    .map((o) => {
+      const played = clock.intercept + clock.slope * (o.frame / ctx.sampleRate);
+      return played - outputLatencyAt(ctx.latency, played);
+    })
     .sort((p, q) => p - q);
   if (audio.length !== bars) {
     fail(`heard ${audio.length} note onsets, the fixture has ${bars}`);
     return done();
   }
+  // Bars are not exactly 1000 ms apart in what the page plays: the client reclaims standing
+  // latency a packet (5 to 10 ms) at a time and fills an underrun with silence.
   const audioIntervals = audio.slice(1).map((t, i) => t - audio[i]);
-  const badAudio = audioIntervals.filter((d) => Math.abs(d - GATE.barMs) > GATE.audioIntervalToleranceMs);
   metrics.audio.intervalMs = { min: round(Math.min(...audioIntervals)), max: round(Math.max(...audioIntervals)) };
-  if (badAudio.length) {
-    fail(`note onsets are not ${GATE.barMs} ± ${GATE.audioIntervalToleranceMs} ms apart: ${badAudio.map((d) => round(d)).join(', ')}`);
-    return done();
-  }
 
   // ---- video ----------------------------------------------------------------
   const analysed = raw.decoded.filter((d) => d.clusters);
@@ -179,7 +212,7 @@ export function analyse(raw, { bars, baselineEnd }) {
     const cursor = cursorOf(byTs.get(shown[i].ts), baseline);
     if (!cursor) continue;
     withCursor += 1;
-    if (last && isJump(last.cursor, cursor, width)) {
+    if (last && isSystemChange(last.cursor, cursor, width)) {
       const t = shown[i].expected;
       if (events.length === 0 || t - events[events.length - 1].t >= GATE.eventHoldoffMs) {
         // exact only when the frame before was seen with the cursor on the old
@@ -200,17 +233,10 @@ export function analyse(raw, { bars, baselineEnd }) {
     fail(`saw the cursor reach a new system ${events.length} times, the fixture has ${bars - 1} system changes`);
     return done();
   }
-  const badVideo = [];
-  for (let j = 1; j < events.length; j++) {
-    if (events[j].valid && events[j - 1].valid) {
-      const d = events[j].t - events[j - 1].t;
-      if (Math.abs(d - GATE.barMs) > GATE.videoIntervalToleranceMs) badVideo.push(round(d));
-    }
-  }
-  if (badVideo.length) {
-    fail(`system changes are not ${GATE.barMs} ± ${GATE.videoIntervalToleranceMs} ms apart: ${badVideo.join(', ')}`);
-    return done();
-  }
+  // nor in what it shows: a system change is seen a frame or two (17 ms at 60 fps) earlier or
+  // later as the cursor is captured, encoded and presented
+  const videoIntervals = events.slice(1).map((e, j) => e.t - events[j].t);
+  metrics.video.intervalMs = { min: round(Math.min(...videoIntervals)), max: round(Math.max(...videoIntervals)) };
 
   // ---- offsets ------------------------------------------------------------
   // event j is bar j + 2, whose note is onset j + 1
@@ -242,10 +268,14 @@ export function analyse(raw, { bars, baselineEnd }) {
     drift: round(drift),
   };
   const m = metrics.deltaMs;
-  if (m.median < GATE.medianMinMs || m.median > GATE.medianMaxMs) {
-    fail(`median offset ${m.median} ms is outside [${GATE.medianMinMs}, ${GATE.medianMaxMs}] ms (positive: sound late)`);
+  m.min = round(sorted[0]);
+  m.max = round(sorted[sorted.length - 1]);
+  if (m.p10 < GATE.windowMinMs || m.p90 > GATE.windowMaxMs) {
+    fail(`the middle 80 % of bars are ${m.p10} to ${m.p90} ms, outside ${GATE.windowMinMs} to ${GATE.windowMaxMs} ms (ATSC IS-191; positive: sound late)`);
   }
-  if (m.spread > GATE.maxSpreadMs) fail(`offsets spread ${m.spread} ms (p90 - p10), more than ${GATE.maxSpreadMs} ms`);
+  if (m.min < GATE.detectableMinMs || m.max > GATE.detectableMaxMs) {
+    fail(`bars range from ${m.min} to ${m.max} ms, beyond the detectable ${GATE.detectableMinMs} to ${GATE.detectableMaxMs} ms (ITU-R BT.1359)`);
+  }
   if (Math.abs(m.drift) > GATE.maxDriftMs) fail(`offset drifts by ${m.drift} ms over the run, more than ${GATE.maxDriftMs} ms`);
   return done();
 }

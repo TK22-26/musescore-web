@@ -44,6 +44,10 @@ async function until(page, description, predicate, timeoutMs) {
 
 await run.run(async (browser) => {
   const context = await run.newContext(browser);
+  // Chrome reports the output device's latency to 1 ms only to a page that may use the
+  // microphone (8 ms otherwise); the analysis subtracts it. The client opens the microphone only
+  // when the user turns it on.
+  await context.grantPermissions(['microphone']);
   await context.addInitScript({ path: hooks });
   const page = await run.newPage(context, 'avsync');
   await page.goto(run.address(`/s/${id}/`), { waitUntil: 'domcontentloaded', timeout: 60_000 });
@@ -65,7 +69,10 @@ await run.run(async (browser) => {
   await run.screenshot(page, 'avsync-playing');
   await sleep((bars - 8) * GATE.barMs + 2_000);
 
-  const raw = await page.evaluate(() => window.__av);
+  const raw = await page.evaluate(async () => ({
+    ...window.__av,
+    microphonePermission: (await navigator.permissions.query({ name: 'microphone' })).state,
+  }));
   run.writeJson('av-sync-raw.json', raw);
   const analysis = analyse(raw, { bars, baselineEnd });
   analysis.gate = GATE;

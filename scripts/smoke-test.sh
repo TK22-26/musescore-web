@@ -596,9 +596,9 @@ NEXT_SPARE="$(ready_spare "${SPARE}")"
 pass handover "a new tab got the ready spare ${SPARE:0:8} and rendered it; spare ${NEXT_SPARE:0:8} started for the next tab"
 
 # ---- playback: the streamed sound keeps time with the cursor ---------------------
-# The fixture plays one note per bar, one bar per system, one bar per second. The
-# browser measures, bar by bar, when it plays the note against when it shows the
-# cursor on the new system (tests/browser/av-sync-analysis.mjs has the gates).
+# The fixture plays one note per bar, one bar per system, one bar per second, for 64
+# bars. The browser measures, bar by bar, when it plays the note against when it
+# shows the cursor on the new system (tests/browser/av-sync-analysis.mjs has the gates).
 AVSYNC_BARS="$(python3 -c '
 import sys, xml.etree.ElementTree as ET
 print(len(ET.parse(sys.argv[1]).getroot().find("part").findall("measure")))
@@ -624,7 +624,7 @@ wait "${BROWSER_PID}" || browser_status=$?
 BROWSER_PID=""
 (( browser_status == 0 )) \
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
-pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), drift \(.deltaMs.drift) over \(.validBars) bars; \(.video.size) at \(.video.frameRate) fps, output latency \(.audio.outputLatencyMs) ms"' "${OUT}/av-sync.json")"
+pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
 
 # ---- stopping the container closes every instance in time ----------------------
 stop_started="${SECONDS}"
