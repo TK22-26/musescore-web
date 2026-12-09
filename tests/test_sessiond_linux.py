@@ -165,7 +165,7 @@ def stub_manager(root: Path) -> Manager:
     clock = SystemClock()
     return Manager(config=config, layout=layout, clock=clock, processes=stub_processes(root / "scratch"),
                    selkies=SelkiesClient(2.0), memory=support.FakeMemory(),
-                   profile=Profile(layout, clock, config.rescue_dir),
+                   profile=Profile(layout, clock, config.rescue_dir, "4.7.8"),
                    term_grace=TERM_GRACE_SECONDS, kill_wait=KILL_WAIT_SECONDS)
 
 

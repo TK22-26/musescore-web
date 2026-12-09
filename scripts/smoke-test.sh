@@ -124,14 +124,13 @@ in_instance_detached() {
 musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_BIN}" | tail -1 | grep -E '^[0-9]+$'; }
 musescore_running() { musescore_pid "$1" > /dev/null; }
 musescore_window() { in_instance "$1" xdotool search --onlyvisible --name 'MuseScore'; }
-# log_held_keys ID WHEN: log, and keep in held-keys-ID-WHEN.txt, the keys instance ID's X server holds down
-log_held_keys() {
-    local file="${OUT}/held-keys-${1:0:8}-$2.txt"
-    if in_instance "$1" python3 -I "${TOOL}" held-keys > "${file}" 2>&1; then
-        log "keys the X server of ${1:0:8} holds ($2): $(tr '\n' ' ' < "${file}")"
-    else
-        log "cannot read the keys the X server of ${1:0:8} holds ($2): $(tr '\n' ' ' < "${file}")"
-    fi
+# the keys instance ID's X server holds down, keycode:keysym separated by spaces; nothing when none
+held_keys() { in_instance "$1" python3 -I "${TOOL}" held-keys | paste -sd' '; }
+# the newest log of MuseScore in instance ID (MuseScore names each by its start time); fails when none
+musescore_log() {
+    # shellcheck disable=SC2016 # the inner shell's
+    as_app bash -c 'shopt -s nullglob; logs=("$1"/MuseScore_*.log); ((${#logs[@]})) && printf "%s\n" "${logs[-1]}"' \
+        bash "${STATE}/instances/$1/data/MuseScore/MuseScore4/logs"
 }
 instance_env() {
     # instance_env ID VAR -> the value of VAR in instance ID's MuseScore environment
@@ -385,7 +384,13 @@ grep -qxF "${launcher_line}" <<< "${container_log}" \
     || fail startup "the spare's launcher output is not in the container log (expected the line '${launcher_line}')"
 as_app grep -qxF "${launcher_line}" "/run/musescore-web/instances/${SPARE}/instance.log" \
     || fail startup "the spare's launcher output is not in its instance.log (expected the line '${launcher_line}')"
-pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore; its launcher's output in the container log and instance.log"
+# MuseScore renders with software, as the record the manager writes requires (sessiond/profile.py)
+spare_log="$(musescore_log "${SPARE}")" || fail startup "the spare's MuseScore wrote no log"
+graphics_api="$(as_app grep -o 'Using graphics api: "[a-z0-9]*"' "${spare_log}")" \
+    || fail startup "the spare's MuseScore did not log which graphics API it uses (${spare_log})"
+[[ "${graphics_api}" == 'Using graphics api: "software"' ]] \
+    || fail startup "the spare's MuseScore does not render with software, its log says: ${graphics_api}"
+pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore, rendering with software; its launcher's output in the container log and instance.log"
 
 # ---- network exposure, authentication and request origin --------------------
 published="$(docker port "${CONTAINER}")"
@@ -743,12 +748,16 @@ as_root cat /sys/fs/cgroup/memory.current > "${OUT}/memory-current-3-instances.t
 docker stats --no-stream > "${OUT}/docker-stats-3-instances.txt" 2>&1 || true
 pass tab-isolation "each tab's MuseScore has its own display, runtime, temporary and data directory; no shared IPC"
 
-# Quit in one tab's MuseScore ends only that MuseScore (with a shared IPC it would quit them all)
-in_instance "${A}" xdotool search --onlyvisible --name 'MuseScore' windowactivate --sync key --clearmodifiers ctrl+q
+# Quit in one tab's MuseScore ends only that MuseScore (with a shared IPC it would quit them all).
+# The shortcut goes to the window with the focus, as a keyboard's does: sent to MuseScore's window by
+# id, xdotool stops at the window's end, which the press causes, before it releases the keys.
+in_instance "${A}" xdotool search --onlyvisible --name 'MuseScore' windowactivate --sync
+in_instance "${A}" xdotool key --clearmodifiers ctrl+q
 a_quit() { ! musescore_running "${A}"; }
-wait_for "MuseScore in A quit" 60 a_quit || fail app-close "File > Quit did not end the MuseScore of instance ${A:0:8}"
-# a key the X server still holds down would reach the next window to take the focus, MuseScore's own
-log_held_keys "${A}" after-quit
+wait_for "MuseScore in A quit" 60 a_quit || fail app-close "Ctrl+Q did not end the MuseScore of instance ${A:0:8}"
+# a key the X server still held down would repeat into the next window to take the focus
+held="$(held_keys "${A}")" || fail app-close "cannot read the keys the X server of ${A:0:8} holds"
+[[ -z "${held}" ]] || fail app-close "after the quit the X server of ${A:0:8} still holds down ${held}"
 sleep 10
 for id in "${B}" "${C}"; do
     musescore_running "${id}" || fail app-close "quitting MuseScore in ${A:0:8} also ended the one in ${id:0:8}"
@@ -768,12 +777,8 @@ as_app /usr/local/bin/musescore-web-instance-close "${C}" 30 > "${OUT}/close-c.l
 in_instance_detached "${C}" musescore-shared-c /usr/local/bin/start-musescore "${SHARED}"
 shared_both() { api_get /msw/api/instances | jq -e --arg a "${A}" --arg c "${C}" --arg p "${SHARED}" \
     '[.instances[] | select((.id == $a or .id == $c) and (.shared_scores | index($p) != null))] | length == 2'; }
-if ! wait_for "score reported open in A and C" 120 shared_both; then
-    for id in "${A}" "${C}"; do
-        log_held_keys "${id}" shared-score
-    done
-    fail shared-score "the manager does not report ${SHARED} open in both ${A:0:8} and ${C:0:8}: $(api_get /msw/api/instances)"
-fi
+wait_for "score reported open in A and C" 120 shared_both \
+    || fail shared-score "the manager does not report ${SHARED} open in both ${A:0:8} and ${C:0:8}: $(api_get /msw/api/instances)"
 score_window() { in_instance "$1" xdotool search --onlyvisible --name 'simple'; }
 for id in "${A}" "${C}"; do
     wait_for "score window in ${id:0:8}" 60 score_window "${id}" \
