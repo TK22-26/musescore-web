@@ -352,10 +352,14 @@ pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SP
 published="$(docker port "${CONTAINER}")"
 [[ "${published}" == "3001/tcp -> 127.0.0.1:${PORT}" ]] || fail exposure "unexpected published ports: ${published}"
 [[ "$(docker inspect --format '{{.HostConfig.Privileged}}' "${CONTAINER}")" == "false" ]] || fail exposure "container is privileged"
-# every instance listens on a Unix socket behind the proxy: nothing but the proxy is on TCP
-listeners="$(as_app python3 -I "${TOOL}" listeners)"
-[[ "$(cut -f1 <<< "${listeners}" | sort -un | xargs)" == "3001" ]]     || fail exposure "TCP listeners in the container (port, address, pid, executable, instance): $(tr '	
-' ' ;' <<< "${listeners}")"
+# every instance listens on a Unix socket behind the proxy: nothing but the proxy is on TCP.
+# Docker's embedded DNS server, on the networks Compose creates, listens on 127.0.0.11 in the
+# container's network namespace; dockerd holds that socket, so no process in the container does.
+listeners="$(as_app python3 -I "${TOOL}" listeners | grep -v -P '^\d+\t127\.0\.0\.11\tunknown$')" || true
+[[ "$(cut -f1 <<< "${listeners}" | sort -un | xargs)" == "3001" ]] \
+    || fail exposure "TCP listeners in the container (port, address, pid, executable, instance): $(tr '\t\n' ' ;' <<< "${listeners}")"
+[[ "$(cut -f2,4 <<< "${listeners}")" == $'0.0.0.0\t/usr/sbin/nginx' ]] \
+    || fail exposure "port 3001 is not held by the front proxy on 0.0.0.0: $(tr '\t\n' ' ;' <<< "${listeners}")"
 pass exposure "only 127.0.0.1:${PORT} published, not privileged; the container listens on TCP 3001 only"
 
 for path in / /msw/api/instances "/s/${SPARE}/"; do
