@@ -116,6 +116,33 @@ jobs:
         id: names
         run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/musescore-web" >> "${GITHUB_OUTPUT}"
 
+  # The sequencer emulator's own build and tests (the Dockerfile's seqemu stage), on its own so a
+  # failure there shows within minutes instead of after the whole image build. build-test runs the
+  # same stage again for the image it tests.
+  seqemu:
+    name: Sequencer emulator ${{ matrix.target.platform }}
+    needs: discover
+    runs-on: ${{ fromJSON('{"amd64":"ubuntu-24.04","arm64":"ubuntu-24.04-arm"}')[matrix.target.oci_arch] }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.discover.outputs.record).inputs.platforms }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test the seqemu stage
+        env:
+          RECORD: ${{ needs.discover.outputs.record }}
+          PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          base="$(jq -r '.inputs.base_image.reference' <<< "${RECORD}")"
+          docker build --pull --platform "${PLATFORM}" --provenance=false --sbom=false \
+            --target seqemu --build-arg "BASE_IMAGE=${base}" --progress=plain .
+
   source:
     name: Source
     needs: discover

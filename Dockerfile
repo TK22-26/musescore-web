@@ -61,7 +61,28 @@ RUN \
   rm -f /tmp/MuseScore.AppImage /tmp/verify-asset.sh
 
 ############################################################################
-# Stage 2: runtime image
+# Stage 2: the userspace ALSA sequencer that brings browser MIDI to MuseScore
+# (src/seqemu), built and tested on the base image itself, so libseqemu.so
+# needs no newer glibc than the runtime has
+############################################################################
+FROM ${BASE_IMAGE} AS seqemu
+
+RUN \
+  set -eu && \
+  apt-get update && \
+  DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+    gcc make libc6-dev libasound2-dev alsa-utils && \
+  rm -rf /var/lib/apt/lists/*
+
+COPY src/seqemu /build/src/seqemu
+COPY tests/seqemu /build/tests/seqemu
+
+# the tests drive the built library and daemon through the real alsa-lib,
+# aconnect and aseqdump
+RUN make -C /build/src/seqemu O=/out test
+
+############################################################################
+# Stage 3: runtime image
 ############################################################################
 FROM ${BASE_IMAGE}
 
