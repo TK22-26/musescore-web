@@ -628,7 +628,7 @@ wait "${BROWSER_PID}" || browser_status=$?
 BROWSER_PID=""
 (( browser_status == 0 )) \
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
-pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
+pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
 
 # ---- browser MIDI: a keyboard on the user's computer plays into MuseScore ----------
 # The browser plays C4, E4, G4 and C5 on a stand-in Web MIDI keyboard (tests/browser/midi-hooks.js)

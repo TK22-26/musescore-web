@@ -60,6 +60,15 @@ await run.run(async (browser) => {
     () => window.__av.contexts.some((c) => c.latency.length && c.latency[c.latency.length - 1][3] === 'running'),
     60_000);
   const baselineEnd = await page.evaluate(() => performance.now());
+  // the client's lip sync (patches/selkies) publishes its state on window.selkiesAvSync: sample it
+  // every second, beside the measurement
+  await page.evaluate(() => {
+    window.__avSyncSamples = [];
+    setInterval(() => {
+      const state = window.selkiesAvSync;
+      window.__avSyncSamples.push({ t: performance.now(), ...(state ? JSON.parse(JSON.stringify(state)) : { missing: true }) });
+    }, 1000);
+  });
   run.step(`instance ${id} renders and its audio runs; waiting for playback`);
   run.writeJson('avsync-ready.json', { id });
 
@@ -71,12 +80,25 @@ await run.run(async (browser) => {
 
   const raw = await page.evaluate(async () => ({
     ...window.__av,
+    avSync: window.__avSyncSamples,
     microphonePermission: (await navigator.permissions.query({ name: 'microphone' })).state,
   }));
   run.writeJson('av-sync-raw.json', raw);
   const analysis = analyse(raw, { bars, baselineEnd });
   analysis.gate = GATE;
   analysis.metrics.browser = run.result.browserVersion;
+  // the lip sync's state at the end of playback, and the range of delays it held during it
+  const synced = raw.avSync.filter((s) => !s.missing && s.t >= baselineEnd);
+  const last = raw.avSync[raw.avSync.length - 1] ?? { missing: true };
+  analysis.metrics.lipSync = {
+    last,
+    delayMs: synced.length === 0 ? null
+      : { min: Math.min(...synced.map((s) => s.delayMs)), max: Math.max(...synced.map((s) => s.delayMs)) },
+  };
+  if (last.missing || last.requested !== true || last.active !== true) {
+    analysis.passed = false;
+    analysis.problems.push(`the page's lip sync was not on at the end of playback: ${JSON.stringify(last)}`);
+  }
   run.writeJson('av-sync.json', analysis);
   run.result.avsync = analysis.metrics.deltaMs || null;
   if (!analysis.passed) {

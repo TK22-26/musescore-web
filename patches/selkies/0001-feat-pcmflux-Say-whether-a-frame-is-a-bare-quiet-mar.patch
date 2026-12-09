@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 09:52:50 -0500
-Subject: [PATCH 1/2] feat(pcmflux): Say whether a frame is a bare quiet mark
+Subject: [PATCH 01/10] feat(pcmflux): Say whether a frame is a bare quiet mark
 
 A consumer timing frames by their samples needs to tell the two-byte
 mark a header capture pushes where its sound pauses, which carries no

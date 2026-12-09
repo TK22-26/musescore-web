@@ -286,3 +286,18 @@ jobs:
       - name: Web client lint and types
         working-directory: ${{ runner.temp }}/selkies
         run: sh scripts/ci/lint-web.sh
+
+      # Selkies' unit tier runs each of these suites with node on the source tree (cargo xtask
+      # suites); these are the ones that import client code the patches change or add
+      - name: Web client audits
+        working-directory: ${{ runner.temp }}/selkies
+        run: |
+          for suite in av_sync_audit audio_decoder_worker_audit audio_multistream_audit audio_worklet_audit \
+              display_refresh_audit h264_framing_audit i18n_audit mic_worklet_rate_audit \
+              opus_wasm_fallback_audit per_display_settings_audit socket_worker_ack_stamp_audit \
+              socket_worker_audio_audit socket_worker_sent_probe_audit stream_stats_audit \
+              worker_decoder_feed_audit track_generator_probe; do
+            echo "::group::${suite}"
+            node "tests/tools/${suite}.ts"
+            echo "::endgroup::"
+          done

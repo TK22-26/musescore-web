@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 09:52:50 -0500
-Subject: [PATCH 2/2] feat(ws): Send media frames behind their capture instants
- for A/V sync
+Subject: [PATCH 02/10] feat(ws): Send media frames behind their capture
+ instants for A/V sync
 
 With av_sync on, a page that sends _avsync,1 gets every stamped audio
 and video frame wrapped as 0x08: the instant its content was captured
