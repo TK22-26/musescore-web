@@ -20,8 +20,12 @@
 //     bar it only moves right, and how much of it shows varies, since staff
 //     lines and notes cut through it. A bar is measured only when the frame
 //     presented just before that one was analysed too and showed the cursor
-//     on the old system; a bar whose change falls next to a frame the
-//     analyser dropped is left out, and at least minValidBars must remain.
+//     on the old system. When the page missed the presentation of frames in
+//     between (a gap in presentedFrames, as a busy main thread causes), the
+//     bar is still measured when every frame decoded in between was analysed
+//     and showed the cursor on the old system, since the unobserved frames
+//     are among those. A bar whose change falls next to a frame the analyser
+//     dropped is left out, and at least minValidBars must remain.
 // delta[k] = audio[k] - video[k]: positive means the sound comes late.
 //
 // Every precondition is a problem when it fails: the analysis never passes on
@@ -210,6 +214,24 @@ export function analyse(raw, { bars, baselineEnd }) {
     return done();
   }
 
+  // every decoded frame's timestamp, in order: the frames presented unobserved between two
+  // presented ones are among those decoded between them
+  const decodedOrder = raw.decoded.map((d) => d.ts).sort((p, q) => p - q);
+  const decodedBetween = (from, to) => decodedOrder.filter((ts) => ts > from && ts < to);
+  // the frames presented unobserved just before shown[i], which was seen with the cursor on a new
+  // system, all showed it on the old one (at `previous`): shown[i] is then the first presented
+  // frame with the cursor on the new system
+  const unobservedOnOldSystem = (i, previous) => {
+    const unobserved = shown[i].n - shown[i - 1].n - 1;
+    if (unobserved === 0) return true;
+    const candidates = decodedBetween(shown[i - 1].ts, shown[i].ts);
+    if (candidates.length < unobserved) return false;
+    return candidates.every((ts) => {
+      const cursor = cursorOf(byTs.get(ts), baseline);
+      return cursor !== null && !isSystemChange(previous, cursor, width);
+    });
+  };
+
   const events = [];
   let last = null;
   let withCursor = 0;
@@ -220,9 +242,9 @@ export function analyse(raw, { bars, baselineEnd }) {
     if (last && isSystemChange(last.cursor, cursor, width)) {
       const t = shown[i].expected;
       if (events.length === 0 || t - events[events.length - 1].t >= GATE.eventHoldoffMs) {
-        // exact only when the frame before was seen with the cursor on the old
-        // system and no frame was presented unobserved in between
-        const valid = last.index === i - 1 && shown[i].n === shown[i - 1].n + 1;
+        // exact only when the frame presented before was seen with the cursor on the old
+        // system, and any frame presented unobserved in between showed it there too
+        const valid = last.index === i - 1 && unobservedOnOldSystem(i, last.cursor);
         events.push({ t, valid });
       }
     }

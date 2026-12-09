@@ -17,9 +17,11 @@ const BUTTON = { x0: 40, x1: 64, top: 8, bottom: 32, run: 24 };
 // to take it back, as the Selkies client does with standing latency; the
 // cursor keeps time. `split` draws the cursor cut in two by a staff line, its
 // longest part alternating. `extraMs(k)` adds to bar k's offset.
+// `missedCallback({bar, firstOfSystem, lastBeforeSystem})` makes the page miss
+// the presentation callback of a frame: it is presented, but not in `shown`.
 function recording({
   deltaMs = 10, outputLatencyMs = 32, missingOnset = null, cursor = true, skipEvery = 0, reclaim = false,
-  split = false, microphonePermission = 'granted', extraMs = () => 0,
+  split = false, microphonePermission = 'granted', extraMs = () => 0, missedCallback = () => false,
 } = {}) {
   const contextStart = 2; // s of context time at the first onset
   // the context's clock maps to when the device plays a frame (getOutputTimestamp)
@@ -38,9 +40,13 @@ function recording({
   const decoded = [];
   const shown = [];
   let n = 0;
+  let previousBar = 0;
   for (let t = 4000; t < audio[BARS - 1] + 1500; t += FRAME_MS) {
     const ts = Math.round(t * 1000);
     const bar = systemAt.filter((s) => s <= t).length; // 0 before playback
+    const firstOfSystem = bar >= 2 && bar > previousBar;
+    const lastBeforeSystem = bar >= 1 && systemAt.filter((s) => s <= t + FRAME_MS).length > bar;
+    previousBar = bar;
     const clusters = [BUTTON];
     if (cursor && bar >= 1 && t < audio[BARS - 1] + 1000) {
       const progress = (t - systemAt[bar - 1]) / 1000;
@@ -59,7 +65,7 @@ function recording({
     } else {
       decoded.push({ ts, decodedAt: t - 8, w: WIDTH, h: 1000, clusters, more: false });
     }
-    shown.push({ ts, expected: t, n, dropped: 0 });
+    if (!missedCallback({ bar, firstOfSystem, lastBeforeSystem })) shown.push({ ts, expected: t, n, dropped: 0 });
   }
   return {
     raw: {
@@ -71,6 +77,12 @@ function recording({
     },
     baselineEnd: 4500,
   };
+}
+
+// the analysis of a recording with the given changes
+function analysed(options) {
+  const { raw, baselineEnd } = recording(options);
+  return analyse(raw, { bars: BARS, baselineEnd });
 }
 
 test('measures the offset of sound after the cursor', () => {
@@ -143,6 +155,26 @@ test('leaves out only the bars next to a dropped frame', () => {
   assert.ok(result.metrics.validBars >= GATE.minValidBars);
   assert.ok(Math.abs(result.metrics.deltaMs.median - 10) <= FRAME_MS, `median ${result.metrics.deltaMs.median}`);
   assert.equal(result.metrics.video.joinRate, 1);
+});
+
+test('measures a bar whose callback the page missed just before the system change', () => {
+  // the unobserved frame was decoded and analysed with the cursor on the old system, so the next
+  // one seen is the first to show the new system: every bar is measured, as without the misses
+  const every = analysed({ deltaMs: 10 });
+  const { raw, baselineEnd } = recording({ deltaMs: 10, missedCallback: ({ lastBeforeSystem }) => lastBeforeSystem });
+  const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.equal(result.passed, true, result.problems.join('; '));
+  assert.deepEqual(result.metrics.deltas, every.metrics.deltas);
+});
+
+test('leaves out a bar whose first frame on the new system was presented unobserved', () => {
+  // when that frame was on screen is not known: in every eighth bar
+  const every = analysed({ deltaMs: 10 });
+  const missed = ({ bar, firstOfSystem }) => firstOfSystem && bar % 8 === 0;
+  const { raw, baselineEnd } = recording({ deltaMs: 10, missedCallback: missed });
+  const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.equal(result.passed, true, result.problems.join('; '));
+  assert.deepEqual(result.metrics.deltas, every.metrics.deltas.filter((d) => d.bar % 8 !== 0));
 });
 
 test('fails when dropped frames leave too few bars measured exactly', () => {

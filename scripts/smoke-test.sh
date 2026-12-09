@@ -686,7 +686,7 @@ NEXT_SPARE="$(ready_spare "${SPARE}")"
 pass handover "a new tab got the ready spare ${SPARE:0:8} and rendered it; spare ${NEXT_SPARE:0:8} started for the next tab"
 
 # ---- playback: the streamed sound keeps time with the cursor ---------------------
-# The fixture plays one note per bar, one bar per system, one bar per second, for 64
+# The fixture plays one note per bar, one bar per system, one bar per second, for 80
 # bars. The browser measures, bar by bar, when it plays the note against when it
 # shows the cursor on the new system (tests/browser/av-sync-analysis.mjs has the gates).
 AVSYNC_BARS="$(python3 -c '
