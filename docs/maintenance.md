@@ -9,6 +9,7 @@ This page is for whoever maintains the repository. Users only need [updating.md]
 | `release.yml` | Every 6 hours (`17 */6 * * *` UTC), manual dispatch, pushes to `main` that touch packaging inputs | Discover inputs, then build, test, publish and promote if anything changed |
 | `ci.yml` | Pull requests, manual dispatch | Static checks, source collection and the full build and test gates. Never publishes; read-only token |
 | `build-test.yml`, `source.yml` | Called by the two above | Shared build/test and source-collection jobs, so releases and pull requests run identical gates. `build-test.yml` runs once per platform, on a native runner (`ubuntu-24.04`, `ubuntu-24.04-arm`) |
+| `selkies.yml` | Called by `build-test.yml` | Builds the patched Selkies per platform (cached per patch set), runs Selkies' own checks on the patches, and archives the patched source. See [patches/selkies](../patches/selkies/README.md) |
 
 ### Release flow
 
@@ -97,6 +98,12 @@ file against a reviewed SHA-256 (`reviewed_launch` in the `Dockerfile`) and fail
 changes it. When that happens, compare the new `svc-selkies/run` with the old one, carry every relevant
 change into `musescore-web-instance`, and update the hash. The build also fails when the Selkies web
 client no longer has the single `<meta charset="utf-8">` that the tab guard is inserted after.
+
+### The patched Selkies
+
+The image runs Selkies with the lip sync patches in `patches/selkies`, built from the release the base
+image ships. When the base image moves to another Selkies release, the image build fails until the
+patches are rebased onto it; [patches/selkies/README.md](../patches/selkies/README.md) lists the steps.
 
 ## Manual runs
 

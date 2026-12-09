@@ -125,6 +125,9 @@ LABEL \
 #   when it is set.
 # - Audio in 5 ms Opus frames instead of the 10 ms default, halving the delay
 #   each frame adds.
+# - Sound kept in time with the picture (SELKIES_AV_SYNC, a setting of the
+#   patched Selkies below): the page holds playback sound back by as much as
+#   the picture arrives later, so the score's cursor and what is heard agree.
 # - Links MuseScore opens go to musescore-web-open-url ($BROWSER), which shows
 #   them for the user's own browser and completes MuseScore sign-in; xdg-open
 #   stays disabled by HARDEN_DESKTOP and the image has no web browser.
@@ -142,6 +145,7 @@ ENV \
   SELKIES_UI_SIDEBAR_SHOW_SHARING=false \
   SELKIES_ALLOWED_ORIGINS="" \
   SELKIES_AUDIO_FRAME_DURATION_MS=5 \
+  SELKIES_AV_SYNC=true \
   BROWSER=/usr/local/bin/musescore-web-open-url \
   FILE_MANAGER_PATH=/scores \
   START_DOCKER=false \
@@ -227,6 +231,56 @@ RUN \
 COPY LICENSE THIRD_PARTY_NOTICES.md SOURCE_COMPLIANCE.md /usr/share/doc/musescore-web/
 COPY root/ /
 
+# The Selkies this image runs: the release the base image ships, with the lip
+# sync patches of patches/selkies applied (patches/selkies/README.md), built
+# and checked by .github/workflows/selkies.yml and supplied as a named build
+# context: docker build --build-context selkies-build=DIR. It replaces the base
+# image's bundle, its interposers and its web client. The build stops when the
+# base image's server is not the release the patches were made for (by the
+# checksum of that release's server for this architecture), or when the bundle
+# was built from other patches than these.
+RUN \
+  --mount=type=bind,source=scripts/selkies-patches.sh,target=/tmp/selkies-patches.sh \
+  --mount=type=bind,source=patches/selkies,target=/tmp/selkies-patches \
+  --mount=type=bind,from=selkies-build,target=/tmp/selkies-build \
+  set -eu && \
+  arch="$(uname -m)" && \
+  tag="$(sh /tmp/selkies-patches.sh get /tmp/selkies-patches tag)" && \
+  commit="$(sh /tmp/selkies-patches.sh get /tmp/selkies-patches commit)" && \
+  patches="$(sh /tmp/selkies-patches.sh hash /tmp/selkies-patches)" && \
+  release_server="$(sh /tmp/selkies-patches.sh get /tmp/selkies-patches release_server_sha256 "${arch}")" && \
+  echo "**** the base image ships Selkies ${tag} ****" && \
+  if ! echo "${release_server}  /opt/selkies/bin/selkies" | sha256sum --check --status; then \
+    echo "the base image's /opt/selkies/bin/selkies (sha256 $(sha256sum /opt/selkies/bin/selkies | cut -d' ' -f1)) is not the server of Selkies ${tag} for ${arch}:" >&2; \
+    echo "rebase patches/selkies onto the release the base image ships and update source.json (patches/selkies/README.md)" >&2; \
+    exit 1; \
+  fi && \
+  echo "**** the bundle was built from these patches ****" && \
+  python3 -I -c 'import json, sys; info = json.load(open(sys.argv[1])); expected = dict(zip(("patches_sha256", "tag", "commit", "arch"), sys.argv[2:])); wrong = [f"{key} is {info.get(key)!r}, expected {value!r}" for key, value in expected.items() if info.get(key) != value]; [print(f"selkies-build: {line}", file=sys.stderr) for line in wrong]; sys.exit(1 if wrong else 0)' \
+    /tmp/selkies-build/build-info.json "${patches}" "${tag}" "${commit}" "${arch}" && \
+  bundle="selkies-${tag}-${arch}-linux-gnu" && \
+  bundle_sha256="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["bundle_sha256"])' /tmp/selkies-build/build-info.json)" && \
+  echo "${bundle_sha256}  /tmp/selkies-build/${bundle}.tar.gz" | sha256sum --check --strict && \
+  echo "**** install the patched bundle, interposers and web client ****" && \
+  rm -rf /opt/selkies && \
+  tar -xzf "/tmp/selkies-build/${bundle}.tar.gz" -C /opt --no-same-owner && \
+  mv "/opt/${bundle}" /opt/selkies && \
+  for interposer in selkies_input_interposer.so selkies_v4l2_interposer.so; do \
+    test -f "/usr/lib/${interposer}" || { echo "the base image has no /usr/lib/${interposer} to replace" >&2; exit 1; }; \
+    cp "/opt/selkies/lib/selkies/preload/${interposer}" "/usr/lib/${interposer}"; \
+  done && \
+  rm -rf /usr/share/selkies/web && \
+  cp -a /tmp/selkies-build/web /usr/share/selkies/web && \
+  chown -R root:root /usr/share/selkies/web && \
+  test -f /usr/share/selkies/web/index.html && \
+  cp /tmp/selkies-build/build-info.json /usr/share/doc/musescore-web/selkies-build-info.json && \
+  version="$(selkies --version | head -n 1)" && \
+  echo "${version}" && \
+  case "${version}" in \
+    "selkies ${tag} "*) ;; \
+    *) echo "the installed server reports '${version}', expected selkies ${tag}" >&2; exit 1 ;; \
+  esac
+
 # One Selkies session per browser tab (musescore-web-instance, started by the
 # session manager) replaces the base image's single desktop and the service
 # that stops the container when that desktop's application exits.
@@ -234,7 +288,7 @@ COPY root/ /
 # reviewed: the Selkies command line in musescore-web-instance follows it. When
 # a base image update changes it, the build stops here so that the launcher is
 # reviewed against the new one instead of drifting from it.
-# The web client is the base image's, with the tab guard loaded first: the
+# The web client is the patched Selkies' (above), with the tab guard loaded first: the
 # anchor is the first element of the page, before every script of the client.
 RUN \
   set -eu && \

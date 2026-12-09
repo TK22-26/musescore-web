@@ -76,9 +76,14 @@ These are not automated, and must be reviewed before relying on the published im
 2. **Debian packages in the base image.** About 500 Debian 13 packages come from the LinuxServer.io base
    image. Each build records the exact package and source versions (`dpkg.tsv`), and the sources are
    available from the Debian archive and snapshot.debian.org. They are not mirrored here.
-3. **Selkies bundle.** The Selkies binaries (MPL-2.0) come from the base image. MPL-2.0 requires that the
-   source be made available. It is published by the Selkies project and by LinuxServer.io, and is not
-   mirrored here.
+3. **Selkies bundle.** The image replaces the base image's Selkies (MPL-2.0) with the same release built
+   with the patches in `patches/selkies`. Each image build attaches the patched source tree
+   (`selkies-<version>-musescore-web-<patch set>-source.tar.xz`) to the source release, beside the
+   packaging archive that holds the patches themselves. The Rust crates and npm packages the build
+   fetches are not mirrored; they are the versions Selkies' `Cargo.lock` and `package-lock.json` pin,
+   from crates.io and npm. The other programs the bundle carries (X servers, PulseAudio, D-Bus, CUPS)
+   are the toolchain image's builds of the releases Selkies' scripts pin, as in the official bundle;
+   their sources are not mirrored here either.
 
 4. **Fraunhofer FDK AAC.** MuseScore statically links FDK AAC 2.0.3 (`src/framework/audio/thirdparty/fdk-aac`)
    for AAC audio export; its symbols are present in the shipped binary. The FDK AAC license is a free

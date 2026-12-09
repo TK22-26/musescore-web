@@ -1,0 +1,288 @@
+# Reusable: the Selkies this image runs, built and checked. That is the release
+# patches/selkies/source.json pins with the patches beside it applied
+# (scripts/selkies-patches.sh), built per architecture by Selkies' own bundle
+# build (infra/bundle/build.sh) in its published toolchain image, pinned by
+# digest, and checked with Selkies' own formatter, linters and tests. Called by
+# build-test.yml, so every candidate image runs a bundle that was built and
+# checked from the patches in its own commit.
+#
+# Per platform it uploads selkies-<run>-<attempt>-<arch>: the bundle, the web
+# client, and build-info.json naming what they were built from. A bundle of the
+# same patch set, toolchain and build steps is taken from the cache.
+name: selkies
+
+on:
+  workflow_call:
+    inputs:
+      record:
+        description: Compact JSON input record from scripts/discover-release.py (its platforms)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: Selkies ${{ matrix.target.platform }}
+    runs-on: ${{ fromJSON('{"amd64":"ubuntu-24.04","arm64":"ubuntu-24.04-arm"}')[matrix.target.oci_arch] }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.record).inputs.platforms }}
+    env:
+      PATCHES: patches/selkies
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Name the build
+        id: build
+        run: |
+          arch="$(uname -m)"
+          patches="$(sh scripts/selkies-patches.sh hash "${PATCHES}")"
+          echo "OUT=${RUNNER_TEMP}/selkies-out" >> "${GITHUB_ENV}"
+          {
+            echo "arch=${arch}"
+            echo "patches=${patches}"
+            echo "tag=$(sh scripts/selkies-patches.sh get "${PATCHES}" tag)"
+            echo "commit=$(sh scripts/selkies-patches.sh get "${PATCHES}" commit)"
+            echo "node=$(sh scripts/selkies-patches.sh get "${PATCHES}" node)"
+            echo "toolchain_repository=$(sh scripts/selkies-patches.sh get "${PATCHES}" toolchain.repository)"
+            echo "toolchain_key=$(sh scripts/selkies-patches.sh get "${PATCHES}" toolchain.key)"
+            echo "toolchain_digest=$(sh scripts/selkies-patches.sh get "${PATCHES}" toolchain.digest "${arch}")"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Selkies patch set ${patches} on ${arch}"
+
+      - name: Restore a bundle of this patch set
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/selkies-out
+          key: selkies-bundle-${{ steps.build.outputs.arch }}-${{ steps.build.outputs.patches }}-${{ hashFiles('.github/workflows/selkies.yml', 'scripts/selkies-patches.sh') }}
+
+      - name: Make room for the toolchain image and the build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/swift
+          docker image prune --all --force > /dev/null
+          df -h /
+
+      - name: Set up Node.js
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.build.outputs.node }}
+          package-manager-cache: false
+
+      - name: Fetch Selkies and apply the patches
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sh scripts/selkies-patches.sh tree "${PATCHES}" "${RUNNER_TEMP}/selkies"
+
+      - name: Build the web client
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}/selkies
+        env:
+          # the gamepad database's lookups (web/selkies-web-core/gendb.ts), read-only
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/build-web.sh
+
+      - name: Pull the toolchain image by digest
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}/selkies
+        env:
+          REPOSITORY: ${{ steps.build.outputs.toolchain_repository }}
+          KEY: ${{ steps.build.outputs.toolchain_key }}
+          DIGEST: ${{ steps.build.outputs.toolchain_digest }}
+          ARCH: ${{ steps.build.outputs.arch }}
+        run: |
+          # The patches change nothing the toolchain is built from: the tree names the image pinned
+          expected="${REPOSITORY}:glibc-${ARCH}-${KEY}"
+          named="$(sh infra/bundle/toolchain.sh image glibc)"
+          [[ "${named}" == "${expected}" ]] \
+            || { echo "::error::the patched tree names toolchain ${named}, source.json pins ${expected}"; exit 1; }
+          docker pull "${REPOSITORY}@${DIGEST}"
+          docker tag "${REPOSITORY}@${DIGEST}" "${expected}"
+
+      - name: Build the bundle
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}/selkies
+        env:
+          SELKIES_VERSION: ${{ steps.build.outputs.tag }}
+        run: |
+          mkdir -p "${OUT}"
+          ./infra/bundle/build.sh "${RUNNER_TEMP}/bundle-out" glibc
+          bundle="selkies-${SELKIES_VERSION}-$(uname -m)-linux-gnu.tar.gz"
+          [[ -f "${RUNNER_TEMP}/bundle-out/${bundle}" ]] || { echo "::error::the build wrote no ${bundle}"; ls -la "${RUNNER_TEMP}/bundle-out"; exit 1; }
+          mv "${RUNNER_TEMP}/bundle-out/${bundle}" "${OUT}/"
+          cp -a dist/web "${OUT}/web"
+
+      - name: Record what the bundle was built from
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ARCH: ${{ steps.build.outputs.arch }}
+          TAG: ${{ steps.build.outputs.tag }}
+          COMMIT: ${{ steps.build.outputs.commit }}
+          PATCH_SET: ${{ steps.build.outputs.patches }}
+          TOOLCHAIN: ${{ steps.build.outputs.toolchain_repository }}@${{ steps.build.outputs.toolchain_digest }}
+        run: |
+          python3 - "${OUT}/build-info.json" <<'EOF'
+          import hashlib, json, os, sys
+          out = os.environ["OUT"]
+          bundle = f"selkies-{os.environ['TAG']}-{os.environ['ARCH']}-linux-gnu.tar.gz"
+          info = {
+              "tag": os.environ["TAG"],
+              "commit": os.environ["COMMIT"],
+              "patches_sha256": os.environ["PATCH_SET"],
+              "arch": os.environ["ARCH"],
+              "toolchain": os.environ["TOOLCHAIN"],
+              "bundle": bundle,
+              "bundle_sha256": hashlib.sha256(open(os.path.join(out, bundle), "rb").read()).hexdigest(),
+              "built_by": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+          }
+          json.dump(info, open(sys.argv[1], "w"), indent=2)
+          print(json.dumps(info, indent=2))
+          EOF
+
+      - name: Keep the bundle for this patch set
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/selkies-out
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Check the bundle is this patch set's
+        env:
+          ARCH: ${{ steps.build.outputs.arch }}
+          PATCH_SET: ${{ steps.build.outputs.patches }}
+        run: |
+          python3 - "${OUT}" <<'EOF'
+          import hashlib, json, os, sys
+          out = sys.argv[1]
+          info = json.load(open(os.path.join(out, "build-info.json")))
+          problems = []
+          if info["patches_sha256"] != os.environ["PATCH_SET"]:
+              problems.append(f"built from patch set {info['patches_sha256']}, not {os.environ['PATCH_SET']}")
+          if info["arch"] != os.environ["ARCH"]:
+              problems.append(f"built for {info['arch']}, not {os.environ['ARCH']}")
+          digest = hashlib.sha256(open(os.path.join(out, info["bundle"]), "rb").read()).hexdigest()
+          if digest != info["bundle_sha256"]:
+              problems.append(f"{info['bundle']} is {digest}, recorded {info['bundle_sha256']}")
+          if not os.path.isfile(os.path.join(out, "web", "index.html")):
+              problems.append("no web/index.html")
+          for problem in problems:
+              print(f"::error::{problem}")
+          sys.exit(1 if problems else 0)
+          EOF
+          ls -la "${OUT}"
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selkies-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target.oci_arch }}
+          path: ${{ runner.temp }}/selkies-out
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    name: Selkies patch checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PATCHES: patches/selkies
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch Selkies and apply the patches
+        run: |
+          sh scripts/selkies-patches.sh tree "${PATCHES}" "${RUNNER_TEMP}/selkies"
+          echo "node=$(sh scripts/selkies-patches.sh get "${PATCHES}" node)" >> "${GITHUB_ENV}"
+
+      # The source of the Selkies the image ships (MPL-2.0), as the release
+      # publishes it beside the image's other sources: the pinned commit with the
+      # patches applied, committed at the upstream commit's date so the archive is
+      # the same for the same patch set
+      - name: Archive the patched source
+        run: |
+          tree="${RUNNER_TEMP}/selkies"
+          patches="$(sh scripts/selkies-patches.sh hash "${PATCHES}")"
+          name="selkies-$(sh scripts/selkies-patches.sh get "${PATCHES}" tag)-musescore-web-${patches::12}"
+          date="$(git -C "${tree}" log -1 --format=%cI HEAD)"
+          git -C "${tree}" add -A
+          GIT_AUTHOR_DATE="${date}" GIT_COMMITTER_DATE="${date}" git -C "${tree}" \
+            -c user.name=musescore-web -c user.email=musescore-web@users.noreply.github.com \
+            commit -q -m "musescore-web patches (patch set ${patches})"
+          mkdir -p "${RUNNER_TEMP}/selkies-source"
+          git -C "${tree}" archive --format=tar --prefix="${name}/" HEAD | xz -9 -T1 \
+            > "${RUNNER_TEMP}/selkies-source/${name}-source.tar.xz"
+          ls -la "${RUNNER_TEMP}/selkies-source"
+
+      - name: Upload the patched source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selkies-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selkies-source
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.node }}
+          package-manager-cache: false
+
+      # The server's build embeds the web client from dist/web, which its tests check
+      - name: Build the web client
+        working-directory: ${{ runner.temp }}/selkies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/build-web.sh
+
+      - name: Install Selkies' toolchain and libraries
+        working-directory: ${{ runner.temp }}/selkies
+        run: |
+          scripts/ci/server-build-deps.sh
+          sudo apt-get install -y --no-install-recommends python3-dev
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      # The audio tests drive a real sound server, as Selkies' own unit test job runs them
+      - name: Start the display server and audio
+        working-directory: ${{ runner.temp }}/selkies
+        run: |
+          sudo apt-get install --no-install-recommends -y xvfb pulseaudio pulseaudio-utils
+          scripts/ci/test-stack.sh
+          echo "PULSE_SERVER=unix:$(pactl info | sed -n 's/^Server String: //p')" >> "${GITHUB_ENV}"
+
+      - name: Format
+        working-directory: ${{ runner.temp }}/selkies
+        run: |
+          # the files and exclusions of Selkies' own rustfmt hook (.pre-commit-config.yaml)
+          git ls-files -z -- '*.rs' ':!crates/selkies-rtc/vendor/**' ':!crates/pixelflux/nvcodec-sys/src/bindgen/**' \
+              ':!crates/pixelflux/va-sys/src/bindgen/**' \
+            | xargs -0 rustfmt --edition 2024 --check
+
+      - name: Settings reference is current
+        working-directory: ${{ runner.temp }}/selkies
+        run: cargo run --quiet --locked --package xtask -- settings-doc --check
+
+      - name: Clippy
+        working-directory: ${{ runner.temp }}/selkies
+        run: cargo clippy --locked -p selkies -p pcmflux --all-targets -- -D warnings
+
+      - name: Server unit tests
+        working-directory: ${{ runner.temp }}/selkies
+        run: |
+          cargo test --locked -p pcmflux --lib
+          cargo test --locked -p selkies --lib
+
+      - name: Web client lint and types
+        working-directory: ${{ runner.temp }}/selkies
+        run: sh scripts/ci/lint-web.sh
