@@ -126,11 +126,14 @@ instance_env() {
     as_app python3 -I "${TOOL}" environ "${pid}" | sed -n "s/^$2=//p"
 }
 # a converter run of MuseScore outside every instance, with data and IPC of its own and no display:
-# MuseScore sets QT_QPA_PLATFORM=xcb itself unless MU_QT_QPA_PLATFORM is set (src/app/main.cpp)
+# MuseScore sets QT_QPA_PLATFORM=xcb itself unless MU_QT_QPA_PLATFORM is set (src/app/main.cpp), and
+# the GTK theme the container names would open the container-wide DISPLAY, where no X server runs
+# (every session has its own), and end the process when it cannot
 # shellcheck disable=SC2016  # expanded by bash inside the container
 scratch_musescore() {
     as_app bash -c 'dir="$(mktemp -d)" && mkdir -p "${dir}/data" "${dir}/tmp" &&
-        exec env TMPDIR="${dir}/tmp" XDG_DATA_HOME="${dir}/data" \
+        exec env -u DISPLAY -u WAYLAND_DISPLAY -u QT_QPA_PLATFORMTHEME \
+            TMPDIR="${dir}/tmp" XDG_DATA_HOME="${dir}/data" \
             MU_QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORM=offscreen "$@"' scratch \
         timeout 300 /opt/musescore/AppRun "$@"
 }
