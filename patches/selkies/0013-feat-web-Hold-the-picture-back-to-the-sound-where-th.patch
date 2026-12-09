@@ -1,0 +1,2337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:31:51 -0500
+Subject: [PATCH 13/14] feat(web): Hold the picture back to the sound where the
+ sound is late, by up to 50 ms
+
+The sync could only hold the sound back, so a sound that reached the
+listener after its picture stayed late. The release tests found exactly
+that: in Chrome, with the worker's track generator feeding a <video>, the
+picture's lag (expected display time less capture) stepped down by one
+refresh, 18 to 22 ms, at some moment 10 to 30 s into playback and stayed
+there. All of the step lay between the decoder's output and the <video>'s
+expected display time: Chrome's VideoFrameSubmitter expects a frame on the
+screen a moving average of its compositor's receive-to-present time after
+it is submitted, and that average dropped by a refresh. The controller read
+about -2 ms of skew before the step and about -22 ms after, steady to 3 ms
+between readings; with no delay left to shed it could do nothing.
+
+The controller now decides one signed offset in [-SYNC_MAX_HOLD_MS,
+SYNC_MAX_DELAY_MS]: positive, the delay the sound is held back by, as
+before; negative, a hold on the picture by its magnitude. The needed offset
+is the picture's own median lag less the sound's own, both less what the
+sync held for that very item: the worklet's delay per packet, as before,
+and now the wait each frame had in the hold, carried with the frame like
+its capture, so a held picture is counted neither twice nor by the hold in
+force when it is shown. The asymmetry stays, on the offset: it goes up at
+once past the deadband (more sound delay or less picture hold), and comes
+down only after SYNC_LOWER_AFTER_MS of skew below it. SYNC_MAX_HOLD_MS is
+50: three refreshes at 60 Hz, a little over twice the largest hold the
+release tests needed, kept small since a held picture delays every answer
+to a click or a key. With fewer than SYNC_MIN_SAMPLES of the sound's lags
+nothing is heard, and the hold goes at once; a delay on the sound stays
+where it is, as before. The reading gives the delay and the hold, and
+`capped` names the ceiling that binds, as the log lines do.
+
+The hold sits where video is first read, ahead of any decoder
+(lib/picture-hold.ts), on every route the lag is measured on:
+
+- The socket worker holds what it diverts to the video worker, which the
+  page tells it the hold of ('hold'); each message goes on down the port it
+  was diverted to, with its wait. The video worker carries the wait with
+  the frame's stamp to the canvas draw, to the track generator's 'captured'
+  for the page's <video>, and through the JPEG composite.
+- The page holds what reaches it, from the socket worker or a socket it
+  reads itself, and carries the wait into the chunk it feeds the video
+  worker, the page decoder's stamp (main-thread track generator and canvas),
+  the frame it hands the worker sink, and the JPEG stripe queue and its
+  composite, on the page or in the stripe worker.
+- The present meter takes the wait off as it gives a lag. Arrival to screen
+  (present_ms) keeps it: the viewer does wait for it.
+
+Acks are dated at a frame's arrival, before the hold, as the bytes the ack
+counts are: the server reads the two together (ws::flight names the frame
+the count passed). A frame acked as received is noted there, and a stripe
+acked as presented, on the page or by the socket worker for the video
+worker, is dated less the wait its frame had. Either way the time an ack
+reports its id held runs from the arrival, and the server takes it off the
+round trip, so neither the steer's queue reading nor the desync gate
+counts the hold. The decode gate, the decode pace and the key frame
+requests see each chunk as the decoder gets it; the hold shifts the stream
+whole, and a hold that comes down hands its frames on together, three at
+60 fps for 50 ms, short of the gate's overload queue of six. What still
+waits when the divert turns the route over goes on at once, the way it
+came, as messages already on their way do: held past the switch, it would
+reach the decoder behind what the new route brings. What still waits when
+the socket closes is dropped with its stream.
+
+The audits cover the signed offset (a sound late past the deadband engages
+the hold after the lower window, the release tests' one-refresh step, the
+hold's ceiling and `capped`, the hold let go when the sound stops while a
+delay stays), a closed loop through the hold whose own lags stay exact as
+the hold engages, the present meter taking the wait off, the socket
+worker's hold, ack, drain and clear, and the generator's 'captured'
+carrying the wait.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ crates/selkies/src/settings/table.rs      |   2 +-
+ crates/selkies/src/ws/protocol.rs         |   2 +-
+ docs/settings.md                          |   2 +-
+ tests/tools/av_sync_audit.ts              | 155 ++++-
+ tests/tools/core_source.ts                |   3 +-
+ tests/tools/socket_worker_audio_audit.ts  |  90 ++-
+ tests/tools/stream_stats_audit.ts         |  33 +-
+ tests/tools/track_generator_probe.ts      |  17 +-
+ web/selkies-web-core/lib/av-sync.ts       | 190 ++++--
+ web/selkies-web-core/lib/present-meter.ts |  37 +-
+ web/selkies-web-core/selkies-wr-core.ts   |   1 +
+ web/selkies-web-core/selkies-ws-core.ts   | 794 +++++++++++++---------
+ 12 files changed, 873 insertions(+), 453 deletions(-)
+
+diff --git a/crates/selkies/src/settings/table.rs b/crates/selkies/src/settings/table.rs
+index eeabf93f..2353b968 100644
+--- a/crates/selkies/src/settings/table.rs
++++ b/crates/selkies/src/settings/table.rs
+@@ -527,7 +527,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
+         name: "av_sync",
+         kind: Kind::Bool,
+         default: "False",
+-        help: "Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds its sound back by as much as the picture arrives later, so playback keeps time with what the screen shows at the cost of that much more audio latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself.",
++        help: "Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds back whichever of the two would play first by as much as the other arrives later, its picture by a few display refreshes at most, so playback keeps time with what the screen shows at the cost of that much more audio or video latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself.",
+         env_vars: &[],
+         allowed: &[],
+         value_range: None,
+diff --git a/crates/selkies/src/ws/protocol.rs b/crates/selkies/src/ws/protocol.rs
+index 005b1217..4d5649a4 100644
+--- a/crates/selkies/src/ws/protocol.rs
++++ b/crates/selkies/src/ws/protocol.rs
+@@ -25,7 +25,7 @@
+ //! is its screen capture, an audio frame's the capture of its first sample
+ //! (`crate::audio::CaptureClock`); a frame the server holds no capture instant for goes out
+ //! unwrapped. Only the difference between the two streams means anything to the page, which
+-//! holds its sound back by it, so the server's clock never has to be shared.
++//! holds back its sound or its picture by it, so the server's clock never has to be shared.
+ 
+ use std::io::Read;
+ 
+diff --git a/docs/settings.md b/docs/settings.md
+index 4b58a63b..edc62cef 100644
+--- a/docs/settings.md
++++ b/docs/settings.md
+@@ -68,7 +68,7 @@ Server-to-client audio and the microphone uplink.
+ | `--audio-frame-duration-ms`<br>`SELKIES_AUDIO_FRAME_DURATION_MS` | `10`<br>enum: one of `2.5`, `5`, `10`, `20`, `40`, `60` | Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent, and the client buffers a fixed number of frames) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value. |
+ | `--audio-redundancy`<br>`SELKIES_AUDIO_REDUNDANCY` | `true`<br>bool | Enable Opus RED (RFC 2198) audio redundancy to cut dropouts/concealment under packet loss. On by default; carries prior frames as redundancy on WebRTC (browsers de-RED natively, plain-opus fallback for peers that decline) and, on WebSocket, is gated on every client supporting it. |
+ | `--audio-redundancy-distance`<br>`SELKIES_AUDIO_REDUNDANCY_DISTANCE` | `2`<br>int, 0 to 4 | Number of prior Opus frames carried as RED redundancy when audio_redundancy is enabled (0-4; higher survives longer loss bursts at proportionally more bandwidth). |
+-| `--av-sync`<br>`SELKIES_AV_SYNC` | `false`<br>bool | Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds its sound back by as much as the picture arrives later, so playback keeps time with what the screen shows at the cost of that much more audio latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself. |
++| `--av-sync`<br>`SELKIES_AV_SYNC` | `false`<br>bool | Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds back whichever of the two would play first by as much as the other arrives later, its picture by a few display refreshes at most, so playback keeps time with what the screen shows at the cost of that much more audio or video latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself. |
+ | `--backpressure-queue-size`<br>`SELKIES_BACKPRESSURE_QUEUE_SIZE` | `120`<br>int, 1 to 100000 | Audio capture broadcast queue depth in packets, clamped to 1-65536 and rounded up to a power of two; lagging receivers lose overwritten packets. Applies to WebSockets and WebRTC audio, not video. Higher values tolerate longer consumer stalls at the cost of latency. |
+ | `--microphone-enabled`<br>`SELKIES_MICROPHONE_ENABLED` | `false`<br>bool | Enable client-to-server microphone forwarding. |
+ 
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+index 56d79ad2..dd891259 100644
+--- a/tests/tools/av_sync_audit.ts
++++ b/tests/tools/av_sync_audit.ts
+@@ -13,15 +13,18 @@
+  * framing can break is refused with what broke it rather than guessed past,
+  * while a capture at or before the clock's origin hands the whole message back
+  * with the fault named and no capture. The
+- * controller raises the delay by the skew where the picture runs behind the
+- * sound, holds it while the picture's lag jitters by a refresh either way and
+- * while its median moves by 3 ms either way, as the medians did between
+- * readings in the release tests, follows a median that steps by one refresh
+- * and stays there, lowers it only once the picture has
+- * stayed ahead by more than the deadband for a whole window, never below 0,
+- * holds at 0 with nothing to shed, decides nothing short of
+- * lags on both sides, stops at its ceiling and says so, and reads the sound's
+- * own lag, so a delay still being laid in is not counted twice. The output
++ * controller raises its offset by the skew where the picture runs behind the
++ * sound, delaying the sound, holds it while the picture's lag jitters by a
++ * refresh either way and while its median moves by 3 ms either way, as the
++ * medians did between readings in the release tests, follows a median that
++ * steps by one refresh and stays there, and lowers it only once the sound has
++ * stayed behind by more than the deadband for a whole window: shedding the
++ * delay, and past 0 holding the picture back, as the release tests needed
++ * once the picture's presentation stepped down by a refresh. It decides
++ * nothing short of lags on both sides, lets a hold on the picture go at once
++ * when the sound stops while a delay on the sound stays, stops at either
++ * ceiling and says which, and reads the sound's own lag, so a delay still
++ * being laid in is not counted twice. The output
+  * clock fits the device's playing position to the page's clock through
+  * jittered stamps, skips the stamps that say nothing (an engine's zeros before
+  * the device first played, a position that has not moved), and restarts on a
+@@ -29,13 +32,15 @@
+  * lets a frame go at once with no hold, holds a timed one by the hold in force
+  * when its frame's first message came, keeps every message in arrival order
+  * whatever the hold did between them, an untimed one included, and hands each
+- * on with exactly the wait it had, a late timer's included.
++ * on with exactly the wait it had, a late timer's included. With the loop
++ * closed, a held picture's own lag takes off the wait that very frame had, so
++ * the hold settles at what the sound is behind and stays there.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+  */
+ import {
+-  AvSyncController, OutputClock, SYNC_DEADBAND_MS, SYNC_LOWER_AFTER_MS, SYNC_MAX_DELAY_MS, SYNC_MIN_SAMPLES,
++  AvSyncController, OutputClock, SYNC_DEADBAND_MS, SYNC_LOWER_AFTER_MS, SYNC_MAX_DELAY_MS, SYNC_MAX_HOLD_MS, SYNC_MIN_SAMPLES,
+   median, unwrapTimedMedia,
+ } from '../../web/selkies-web-core/lib/av-sync.ts';
+ import type { AvSyncReading } from '../../web/selkies-web-core/lib/av-sync.ts';
+@@ -124,9 +129,10 @@ const last = (r: AvSyncReading[]): AvSyncReading => r[r.length - 1];
+ 
+ const c = new AvSyncController();
+ let r = run(c, 300, () => 80, 20);
+-check('short of lags on a side, nothing is decided', last(r).neededMs === null && c.delayMs === 0, last(r));
++check('short of lags on a side, nothing is decided', last(r).neededMs === null && c.delayMs === 0 && c.holdMs === 0, last(r));
+ r = run(c, 2000, () => 80, 20);
+-check('a picture 60 ms behind its sound raises the delay by the skew', Math.abs(c.delayMs - 60) < 1e-9 && last(r).capped === false, last(r));
++check('a picture 60 ms behind its sound raises the delay by the skew', Math.abs(c.delayMs - 60) < 1e-9 && c.holdMs === 0
++  && last(r).capped === null, last(r));
+ check('the reading says the picture caught up', Math.abs(last(r).skewMs ?? NaN) < 1e-9, last(r));
+ 
+ // The picture's lag jitters by a refresh either way of 110 ms, and its median
+@@ -154,19 +160,78 @@ const early = r.filter((x) => x.delayMs !== raised).length;
+ check(`a picture ahead of its sound lowers nothing within ${SYNC_LOWER_AFTER_MS} ms`, early === 0, r.map((x) => x.delayMs));
+ r = run(c, 3000, () => 30, 20);
+ check('it lowers the delay once the picture has stayed ahead a window', Math.abs(c.delayMs - 10) < 1e-9, last(r));
+-r = run(c, 5000, () => 0, 20);
+-check('a picture ahead by more than the deadband sheds what is left, never going below 0, and says the sound is behind',
+-  c.delayMs === 0 && Math.abs((last(r).skewMs ?? NaN) + 20) < 1e-9, last(r));
++r = run(c, 1500, () => 0, 20);
++check('a picture that gets ahead of its sound with a delay held lowers nothing within the window either',
++  r.every((x) => Math.abs(x.delayMs - 10) < 1e-9 && x.holdMs === 0), r.map((x) => [x.delayMs, x.holdMs]));
++r = run(c, 3500, () => 0, 20);
++check('then it sheds the delay and holds the picture back by the rest, the one offset crossing 0',
++  c.delayMs === 0 && Math.abs(c.holdMs - 20) < 1e-9 && Math.abs(last(r).skewMs ?? NaN) < 1e-9, last(r));
+ r = run(c, 5000, () => 5, 20);
+-check('with no delay held a picture ahead holds at 0', c.delayMs === 0 && r.every((x) => x.delayMs === 0), last(r));
++check('a sound that comes back within the deadband leaves the hold where it is', Math.abs(c.holdMs - 20) < 1e-9
++  && r.every((x) => Math.abs(x.holdMs - 20) < 1e-9 && x.delayMs === 0), r.map((x) => x.holdMs));
++r = run(c, 1500, () => 40, 20);
++check('a picture that falls behind again lets go of the hold once its median moves, and delays the sound by the rest',
++  c.holdMs === 0 && Math.abs(c.delayMs - 20) < 1e-9, last(r));
+ 
+-// The ceiling.
++// The release tests: the picture's presentation steps down by a refresh at
++// some moment and stays there, its lag with it. Before the step the sound is
++// 2 ms behind its picture, after it 2 ms plus a refresh: the picture is held
++// back by that, once the sound has stayed behind for a window.
++const step = new AvSyncController();
++r = run(step, 10_000, jittered(78), 80);
++check('a sound 2 ms behind its picture holds nothing either way', step.delayMs === 0 && step.holdMs === 0
++  && r.every((x) => x.delayMs === 0 && x.holdMs === 0), last(r));
++r = run(step, 1500, jittered(78 - FRAME), 80);
++check(`a picture whose presentation steps down by a refresh holds nothing back within ${SYNC_LOWER_AFTER_MS} ms`,
++  r.every((x) => x.holdMs === 0 && x.delayMs === 0), r.map((x) => x.skewMs));
++r = run(step, 3000, jittered(78 - FRAME), 80);
++check('then it holds the picture back by what the sound is behind', Math.abs(step.holdMs - (2 + FRAME)) < 1e-3
++  && step.delayMs === 0 && Math.abs(last(r).skewMs ?? NaN) < 1e-3 && last(r).capped === null, last(r));
++const holding = step.holdMs;
++r = [...run(step, 3000, jittered(78 - FRAME + 3), 80), ...run(step, 3000, jittered(78 - FRAME - 3), 80)];
++check('which 3 ms of variation either way leaves where it is', r.every((x) => x.holdMs === holding), r.map((x) => x.holdMs));
++
++// The hold's ceiling.
++r = run(step, 3000, () => 0, 100);
++check(`a sound past the hold's ceiling holds the picture at ${SYNC_MAX_HOLD_MS} ms and says which ceiling binds`,
++  step.holdMs === SYNC_MAX_HOLD_MS && step.delayMs === 0 && last(r).capped === 'hold'
++  && Math.abs((last(r).skewMs ?? NaN) + (100 - SYNC_MAX_HOLD_MS)) < 1e-9, last(r));
++r = run(step, 3000, () => 55, 100);
++check('within the deadband of the ceiling it holds there, the ceiling no longer binding',
++  step.holdMs === SYNC_MAX_HOLD_MS && last(r).capped === null && Math.abs((last(r).skewMs ?? NaN) - 5) < 1e-9, last(r));
++
++// The sound stops: nothing is heard, so a hold on the picture only costs every
++// click and key its latency, and goes at once. A delay on the sound stays
++// where it is until the sound plays again.
++const quietAt = now;
++for (; now < quietAt + 600; now += 10) {
++  if (now % 50 < 10) for (let k = 0; k < 3; k++) step.noteVideo(now, OFFSET + 45);
++}
++let quietReading = step.update(now);
++check('a hold on the picture stays while the sound\'s lags still fill the window', step.holdMs === SYNC_MAX_HOLD_MS
++  && quietReading.audioSamples >= SYNC_MIN_SAMPLES, quietReading);
++for (; now < quietAt + 2500; now += 10) {
++  if (now % 50 < 10) for (let k = 0; k < 3; k++) step.noteVideo(now, OFFSET + 45);
++}
++quietReading = step.update(now);
++check('and goes at once when too few of them are left, the reading deciding nothing', step.holdMs === 0 && step.delayMs === 0
++  && quietReading.holdMs === 0 && quietReading.neededMs === null && quietReading.audioSamples < SYNC_MIN_SAMPLES, quietReading);
++run(c, 500, () => 40, 20);
++const delayed = c.delayMs;
++for (const stopped = now; now < stopped + 3000; now += 10) {
++  if (now % 50 < 10) for (let k = 0; k < 3; k++) c.noteVideo(now, OFFSET + 40);
++  if (now % 500 === 0) c.update(now);
++}
++check('a delay on the sound stays where it is while the sound is stopped', delayed > 0 && c.delayMs === delayed
++  && c.reading.neededMs === null, c.reading);
++
++// The delay's ceiling.
+ r = run(c, 3000, () => 300, 20);
+-check(`a picture past the ceiling holds the delay at ${SYNC_MAX_DELAY_MS} ms and says so`,
+-  c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped && (last(r).skewMs ?? 0) > 0, last(r));
++check(`a picture past the ceiling holds the delay at ${SYNC_MAX_DELAY_MS} ms and says which ceiling binds`,
++  c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped === 'delay' && (last(r).skewMs ?? 0) > 0, last(r));
+ r = run(c, 3000, () => 165, 20);
+ check('within the deadband below the ceiling it holds there, the ceiling no longer binding',
+-  c.delayMs === SYNC_MAX_DELAY_MS && !last(r).capped && Math.abs((last(r).skewMs ?? NaN) + 5) < 1e-9, last(r));
++  c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped === null && Math.abs((last(r).skewMs ?? NaN) + 5) < 1e-9, last(r));
+ 
+ // The sound's own lag decides: a packet measured while 40 ms of delay was held
+ // is handed over without it, so the delay settles once rather than climbing.
+@@ -187,7 +252,7 @@ check('lags older than the window decide nothing', stale.neededMs === null && w.
+ check(`the deadband is past the medians' 3 ms of variation and below one refresh at 60 Hz (${SYNC_DEADBAND_MS} ms)`,
+   SYNC_DEADBAND_MS > 3 && SYNC_DEADBAND_MS < FRAME);
+ w.reset();
+-check('a reset forgets the delay', w.delayMs === 0 && w.reading.neededMs === null);
++check('a reset forgets the offset', w.delayMs === 0 && w.holdMs === 0 && w.reading.neededMs === null);
+ 
+ // The output clock: the device plays context time t at page time
+ // 1234.5 + 1000.03 t (a device 30 ppm fast), each stamp off by up to 1 ms.
+@@ -299,5 +364,51 @@ advance(900);
+ check('a drain hands on what waits at once, in order and with the wait each had, and nothing twice when its timer runs',
+   drained === 'k1:10@810 k2:4@810' && taken() === 'k3:20@830', `${drained} | ${taken()}`);
+ 
++// The loop closed: the sound plays 60 ms after its capture, and each frame
++// arrives 10 ms after its, waits in the hold the sync sets, and is shown 30 ms
++// after it goes on, where its lag is measured less the wait it had. Its own
++// lag is then 40 ms whatever the hold, so the hold settles at the 20 ms the
++// sound is behind and stays there: a held picture is counted neither twice
++// nor by the hold in force when it is shown, which for the frames already on
++// their way when the hold engages is not the one they had.
++const loop = new AvSyncController();
++const shows: { at: number; capture: number; held: number }[] = [];
++const loopHold = createPictureHold<number>((capture, heldMs) => shows.push({ at: tick + 30, capture, held: heldMs }), () => tick,
++  (run, ms) => { timers.push({ at: tick + ms, run }); });
++const ownLags: number[] = [];
++const shownLags: [number, number][] = [];
++const loopHolds: [number, number][] = [];
++tick = 0;
++timers.length = 0;
++let loopFrame = 0;
++for (let t = 0; t <= 20_000; t++) {
++  advance(t);
++  while (shows.length > 0 && shows[0].at <= t) {
++    const shown = shows.shift()!;
++    const ownLag = shown.at - shown.capture - shown.held;
++    ownLags.push(ownLag);
++    shownLags.push([shown.at, shown.at - shown.capture]);
++    loop.noteVideo(shown.at, OFFSET + ownLag);
++  }
++  if (t % 10 === 0) loop.noteAudio(t, OFFSET + 60);
++  if (Math.floor(t / FRAME) !== Math.floor((t - 1) / FRAME)) loopHold.take(t - 10, loopFrame++, true);
++  if (t % 500 === 0) {
++    loop.update(t);
++    loopHold.setHold(loop.holdMs);
++    loopHolds.push([t, loop.holdMs]);
++  }
++}
++const engaged = loopHolds.find(([, ms]) => ms > 0);
++check('a held picture is measured by its own lag, the wait it had taken off, through the hold engaging',
++  ownLags.length > 1000 && ownLags.every((lag) => lag === 40), [...new Set(ownLags)]);
++check(`the hold engages once the sound has been behind for ${SYNC_LOWER_AFTER_MS} ms, and holds by what it is behind`,
++  !!engaged && engaged[0] >= SYNC_LOWER_AFTER_MS && engaged[1] === 20, engaged);
++check('and stays there rather than climbing or letting go', loopHolds.filter(([t]) => t >= engaged![0]).every(([, ms]) => ms === 20),
++  loopHolds.map(([, ms]) => ms));
++const settledFrom = engaged![0] + 20 + 30;
++check('the picture then reaches the screen 20 ms later, with its sound',
++  shownLags.filter(([at]) => at < engaged![0]).every(([, lag]) => lag === 40)
++  && shownLags.filter(([at]) => at >= settledFrom).every(([, lag]) => lag === 60), [...new Set(shownLags.map(([, lag]) => lag))]);
++
+ console.log(`[av-sync] ${passed} passed, ${failed} failed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/tests/tools/core_source.ts b/tests/tools/core_source.ts
+index 3408ae08..1a2ba2c0 100644
+--- a/tests/tools/core_source.ts
++++ b/tests/tools/core_source.ts
+@@ -22,6 +22,7 @@ import { createFrameFit } from '../../web/selkies-web-core/lib/fit-frame.ts';
+ import { createPresentMeter } from '../../web/selkies-web-core/lib/present-meter.ts';
+ import { isSkiaWebKit } from '../../web/selkies-web-core/lib/util.ts';
+ import { unwrapTimedMedia } from '../../web/selkies-web-core/lib/av-sync.ts';
++import { createPictureHold } from '../../web/selkies-web-core/lib/picture-hold.ts';
+ 
+ /** The web core's directory. */
+ export const WEB = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'web', 'selkies-web-core');
+@@ -67,7 +68,7 @@ export function literal(text: string, name: string): string {
+ }
+ 
+ /** Helpers a worker source splices in that its own module imports. */
+-const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit, unwrapTimedMedia };
++const IMPORTED: Record<string, (...args: never[]) => unknown> = { createStripeClock, createChunkStamp, createFrameFit, createPresentMeter, isSkiaWebKit, unwrapTimedMedia, createPictureHold };
+ 
+ /** Module sources a worker splices in whole, by their `?raw` import name. */
+ const RAW_SOURCES: Record<string, () => string> = {
+diff --git a/tests/tools/socket_worker_audio_audit.ts b/tests/tools/socket_worker_audio_audit.ts
+index 20034c22..b4297877 100644
+--- a/tests/tools/socket_worker_audio_audit.ts
++++ b/tests/tools/socket_worker_audio_audit.ts
+@@ -18,7 +18,13 @@
+  * carries timed and bare messages both takes each as it came. A malformed one
+  * is logged and goes nowhere; one whose capture is at or before the clock's
+  * origin is logged and its message routed untimed. Every byte count takes a
+- * timed message whole, as the server counts it.
++ * timed message whole, as the server counts it. What goes down the video
++ * worker's port waits for the A/V sync's hold on the picture first: a timed
++ * frame by the hold, a bare one only for its place behind it, each going on
++ * with how long it waited, while its ack is taken as it arrived; an id acked
++ * as presented is dated less the wait its frame had. What still waits when
++ * the divert ends goes down its port at once, and what still waits when the
++ * socket closes goes nowhere.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+@@ -43,6 +49,7 @@ class FakeWebSocket {
+   bufferedAmount = 0;
+   sent: unknown[] = [];
+   onmessage: ((event: { data: unknown }) => void) | null = null;
++  onclose: ((event: { code: number; reason: string; wasClean: boolean }) => void) | null = null;
+   constructor() { FakeWebSocket.last = this; }
+   send(d: unknown): void { this.sent.push(d); }
+   close(): void {}
+@@ -132,5 +139,86 @@ socket.onmessage({ data: new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0, 1, 0x07, 0x0
+ console.error = logError;
+ check('a malformed timed message is logged and goes nowhere',
+   errors.length === 1 && toPage.length + toDecoder.length + toVideo.length === before, errors);
++
++// The hold on the picture: what the worker diverts waits by the hold the page
++// sets, on a clock and timers the audit moves by hand, and goes on with how
++// long it waited. The ack is taken as the frame arrives, before the hold.
++let clockMs = 1000;
++const timeouts: { at: number; run: () => void }[] = [];
++const intervals: (() => void)[] = [];
++Object.assign(globalThis, {
++  performance: { now: (): number => clockMs, timeOrigin: 0 },
++  setTimeout: (run: () => void, ms: number): number => timeouts.push({ at: clockMs + ms, run }),
++  setInterval: (run: () => void): number => intervals.push(run),
++});
++/** Moves the clock to `to`, running each timer due by then. */
++const advance = (to: number): void => {
++  for (;;) {
++    timeouts.sort((a, b) => a.at - b.at);
++    if (!timeouts.length || timeouts[0].at > to) break;
++    const next = timeouts.shift()!;
++    clockMs = Math.max(clockMs, next.at);
++    next.run();
++  }
++  clockMs = to;
++};
++const videoPort: { postMessage: (m: unknown) => void; onmessage: ((event: { data: unknown }) => void) | null } =
++  { postMessage: (m: unknown) => toVideo.push(fields(m)), onmessage: null };
++post(scope, { type: 'videoPort', port: videoPort });
++post(scope, { type: 'videoState', divert: true, ack: true, ackSource: 'receive' });
++/** The ack the worker's timer sends next. */
++const nextAck = (): string | undefined => {
++  socket.sent.length = 0;
++  intervals[intervals.length - 1]();
++  return socket.sent.find((d): d is string => typeof d === 'string' && d.startsWith('CLIENT_FRAME_ACK '));
++};
++const frameOf = (id: number): number[] => [0x04, 0x01, 0x00, id, 0, 0, 0x07, 0x80, 0x04, 0x38, 0, id, 0xcc];
++toVideo.length = 0;
++post(scope, { type: 'hold', ms: 20 });
++socket.onmessage({ data: timed(9_000_000n, frameOf(9)) });
++clockMs = 1005;
++const heldAck = nextAck();
++check('a held frame is acked as it arrives, the ack dated from its arrival', toVideo.length === 0
++  && heldAck?.split(' ').slice(1, 3).join(' ') === '9 5', heldAck);
++advance(1019);
++const early = toVideo.length;
++advance(1030);
++check("a timed frame goes down the video worker's port once the hold is over, with how long it waited",
++  early === 0 && toVideo.length === 1 && toVideo[0].held === 20 && toVideo[0].capture === 9
++  && JSON.stringify(bytesOf(toVideo[0], 'buffer')) === JSON.stringify(frameOf(9)), toVideo);
++toVideo.length = 0;
++clockMs = 1100;
++socket.onmessage({ data: timed(10_000_000n, frameOf(10)) });
++clockMs = 1105;
++socket.onmessage({ data: new Uint8Array(frameOf(11)).buffer });
++advance(1119);
++const waited = toVideo.length;
++advance(1130);
++check('a bare frame keeps its place behind one held, and goes on with its own wait, untimed',
++  waited === 0 && toVideo.map((m) => [bytesOf(m, 'buffer')?.[3], m.held]).join() === '10,20,11,15'
++  && Number.isNaN(toVideo[1].capture), toVideo);
++post(scope, { type: 'videoState', divert: true, ack: true, ackSource: 'present' });
++clockMs = 1200;
++videoPort.onmessage!({ data: { presentedId: 12, held: 20 } });
++clockMs = 1210;
++const presentedAck = nextAck();
++check('an id acked as presented is dated less the wait its frame had', presentedAck?.split(' ').slice(1, 3).join(' ') === '12 30',
++  presentedAck);
++toVideo.length = 0;
++clockMs = 1250;
++socket.onmessage({ data: timed(14_000_000n, frameOf(14)) });
++clockMs = 1256;
++post(scope, { type: 'videoState', divert: false, ack: true, ackSource: 'present' });
++const drained = toVideo.map((m) => [bytesOf(m, 'buffer')?.[3], m.held]).join();
++advance(1290);
++check('what still waits when the divert ends goes down its port at once, with the wait it had, and only once',
++  drained === '14,6' && toVideo.length === 1, toVideo);
++toVideo.length = 0;
++post(scope, { type: 'videoState', divert: true, ack: true, ackSource: 'present' });
++clockMs = 1300;
++socket.onmessage({ data: timed(13_000_000n, frameOf(13)) });
++socket.onclose!({ code: 1006, reason: '', wasClean: false });
++advance(1400);
++check('what still waits when the socket closes goes nowhere', toVideo.length === 0, toVideo);
+ console.log(`[socket-worker-audio] ${passed} passed, ${failed} failed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/tests/tools/stream_stats_audit.ts b/tests/tools/stream_stats_audit.ts
+index a8c925f5..9ec55e9b 100644
+--- a/tests/tools/stream_stats_audit.ts
++++ b/tests/tools/stream_stats_audit.ts
+@@ -56,9 +56,9 @@ const watchVideo = (video: StandIn<HTMLVideoElement>, meter: PresentMeter,
+   presentModule.watchVideo(standIn<HTMLVideoElement>(video), meter, frameOf);
+ /** A reported frame's receive-to-present delay, from the times the stand-in `<video>` gives, and no capture. */
+ const delayOf = (frame: StandIn<VideoFrameCallbackMetadata>): ReportedFrame =>
+-  ({ delay: frame.presentationTime! - frame.receiveTime!, capture: NaN });
++  ({ delay: frame.presentationTime! - frame.receiveTime!, capture: NaN, held: 0 });
+ /** A reported frame nothing is known of. */
+-const unknownFrame = (): ReportedFrame => ({ delay: NaN, capture: NaN });
++const unknownFrame = (): ReportedFrame => ({ delay: NaN, capture: NaN, held: 0 });
+ 
+ let failed = 0;
+ 
+@@ -382,14 +382,15 @@ check('which carries them', window.stream_stats!.latest!.cpu_percent === 50 && w
+ // What reaches the screen: a canvas draw lands at its thread's next animation
+ // frame, and every draw ahead of the last one before that frame was replaced
+ // unseen; a <video> reports its own frames and drops. Where a frame's capture
+-// is known, the moment it counts as handed on gives its lag behind it.
++// is known, the moment it counts as handed on gives its own lag: how long
++// after its capture that is, less what the A/V sync's hold held it.
+ const frames: Array<() => void> = [];
+ const lags: [number, number][] = [];
+ const meter = createPresentMeter((land) => frames.push(land), (at, lag) => lags.push([at, lag]));
+ const epoch = (): number => performance.timeOrigin + performance.now();
+ const arrived = epoch() - 5;
+-meter.drawn(arrived - 10, NaN);
+-meter.drawn(arrived, NaN);
++meter.drawn(arrived - 10, NaN, 0);
++meter.drawn(arrived, NaN, 0);
+ check('draws wait for the next animation frame, asked for once', frames.length === 1
+   && meter.take().presented === 0, String(frames.length));
+ frames.shift()!();
+@@ -399,7 +400,7 @@ check('which hands on the newest draw and counts the one before it as replaced',
+   JSON.stringify(figures));
+ check('a take starts the next count afresh', JSON.stringify(meter.take())
+   === JSON.stringify({ presented: 0, delaySum: 0, delays: 0, superseded: 0, refused: 0 }));
+-meter.drawn(NaN, NaN);
++meter.drawn(NaN, NaN, 0);
+ meter.land();
+ figures = meter.take();
+ check('a draw landed by its own frame counts at once, and one of unknown arrival carries no delay',
+@@ -407,20 +408,20 @@ check('a draw landed by its own frame counts at once, and one of unknown arrival
+ frames.shift()!();
+ check('and the frame asked for before it then finds nothing to count', meter.take().presented === 0);
+ check('draws of frames whose capture is unknown give no lag', lags.length === 0, JSON.stringify(lags));
+-meter.drawn(arrived, 1000);
+-meter.drawn(arrived, 2000);
++meter.drawn(arrived, 1000, 3);
++meter.drawn(arrived, 2000, 7);
+ const drawnBy = epoch();
+ frames.shift()!();
+-check('the newest timed draw gives its lag behind its capture as its frame lands', lags.length === 1
+-  && lags[0][0] >= drawnBy && lags[0][1] === lags[0][0] - 2000, JSON.stringify(lags));
++check('the newest timed draw gives its own lag as its frame lands, less what the hold held that very frame', lags.length === 1
++  && lags[0][0] >= drawnBy && lags[0][1] === lags[0][0] - 2000 - 7, JSON.stringify(lags));
+ meter.take();
+-meter.drawn(arrived, 3000);
++meter.drawn(arrived, 3000, 0);
+ meter.reset();
+ frames.shift()!();
+ check('a reset forgets draws still waiting for their frame', meter.take().presented === 0 && lags.length === 1);
+ const eager = createPresentMeter(null, null);
+-eager.drawn(arrived, NaN);
+-eager.drawn(arrived, NaN);
++eager.drawn(arrived, NaN, 0);
++eager.drawn(arrived, NaN, 0);
+ eager.refused();
+ figures = eager.take();
+ check('a thread without animation frames counts each draw as it is made', figures.presented === 2
+@@ -436,14 +437,14 @@ const video = {
+ };
+ const videoLags: [number, number][] = [];
+ const followed = createPresentMeter(null, (at, lag) => videoLags.push([at, lag]));
+-const watch = watchVideo(video, followed, (frame) => ({ ...delayOf(frame), capture: frame.presentedFrames === 13 ? 40 : NaN }));
++const watch = watchVideo(video, followed, (frame) => ({ ...delayOf(frame), capture: frame.presentedFrames === 13 ? 40 : NaN, held: frame.presentedFrames === 13 ? 5 : 0 }));
+ callbacks.shift()!(0, { presentedFrames: 10, presentationTime: 100, receiveTime: 90, expectedDisplayTime: 110 });
+ callbacks.shift()!(0, { presentedFrames: 13, presentationTime: 150, receiveTime: 146, expectedDisplayTime: 160 });
+ figures = followed.take();
+ check('a <video> reports each frame\'s delay as it hands it on', figures.delays === 2 && figures.delaySum === 14
+   && figures.presented === 0, JSON.stringify(figures));
+-check('and a timed frame\'s lag behind its capture from when it is expected on the screen', videoLags.length === 1
+-  && videoLags[0][0] === performance.timeOrigin + 160 && videoLags[0][1] === performance.timeOrigin + 160 - 40,
++check('and a timed frame\'s own lag from when it is expected on the screen, less what the hold held it', videoLags.length === 1
++  && videoLags[0][0] === performance.timeOrigin + 160 && videoLags[0][1] === performance.timeOrigin + 160 - 40 - 5,
+   JSON.stringify(videoLags));
+ quality = { totalVideoFrames: 130, droppedVideoFrames: 63 };
+ let read = watch.read();
+diff --git a/tests/tools/track_generator_probe.ts b/tests/tools/track_generator_probe.ts
+index d0600476..60912a2a 100644
+--- a/tests/tools/track_generator_probe.ts
++++ b/tests/tools/track_generator_probe.ts
+@@ -26,7 +26,8 @@
+  * queued ahead of it has run, and every frame is closed exactly once, drawn or
+  * not. The bytes its stats count are those that came on the wire, a timed
+  * message (lib/av-sync.ts) whole though only the message inside it is handed
+- * over.
++ * over, and a timed frame the generator takes goes to the page with its
++ * capture and the wait the A/V sync's hold on the picture gave it.
+  * @module
+  */
+ import { join } from 'node:path';
+@@ -43,6 +44,9 @@ interface WorkerMessage {
+     jpegDecode?: boolean;
+     shown?: { presented: number; superseded: number };
+     bytes?: number;
++    timestamp?: number;
++    capture?: number;
++    held?: number;
+ }
+ 
+ /** One `postMessage` of the video worker. */
+@@ -284,12 +288,21 @@ const counted = runWorker({ withGenerator: false, globals: { ArrayBuffer } });
+ const wire: { onmessage: Handler } = { onmessage: null };
+ counted.onmessage!({ data: { type: 'statsOpen', open: true } });
+ counted.onmessage!({ data: { type: 'wireIn', port: wire, gen: 1 } });
+-wire.onmessage!({ data: { buffer: new ArrayBuffer(10), at: 1, capture: 5, bytes: 19 } });
++wire.onmessage!({ data: { buffer: new ArrayBuffer(10), at: 1, capture: 5, held: 0, bytes: 19 } });
+ wire.onmessage!({ data: new ArrayBuffer(7) });
+ counted.onmessage!({ data: { type: 'decodeStats' } });
+ const tally = counted.posts.filter((p) => p.msg && p.msg.type === 'decodeStats').pop();
+ check('the stats count a timed message whole and a bare one as it came',
+       tally && tally.msg.bytes === 19 + 7, tally && tally.msg.bytes);
+ 
++// A timed frame written to the generator is shown by the page's <video>, so
++// its capture goes to the page, with the wait the A/V sync's hold gave it.
++const timedSink = runWorker({ withGenerator: true });
++timedSink.onmessage!({ data: { frame: frame(77), at: 1, capture: 5, held: 7 } });
++const captured = timedSink.posts.find((p) => p.msg && p.msg.type === 'captured');
++check('a timed frame the generator takes goes to the page with its capture and its wait',
++      !!captured && captured.msg.timestamp === 77 && captured.msg.capture === 5 && captured.msg.held === 7,
++      captured && JSON.stringify(captured.msg));
++
+ console.log(`[track-generator] ${passed}/${passed + failed} passed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+index 47182d9f..8cac5cb6 100644
+--- a/web/selkies-web-core/lib/av-sync.ts
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -5,18 +5,22 @@
+  */
+ 
+ /**
+- * Opt-in audio and video sync for the WebSockets transport: the sound is held
+- * back just enough to leave the page together with the picture it belongs to.
++ * Opt-in audio and video sync for the WebSockets transport: whichever of the
++ * sound and the picture would leave the page first is held back just enough
++ * to leave it together with the other.
+  *
+  * Selkies plays each stream the moment it can, and neither waits on the other.
+  * Where the server's video encode falls behind, the picture then reaches the
+- * screen after the sound it was captured with; a deployment whose sound has to
+- * keep time with the picture (a score's playback cursor against its notes)
+- * turns the server's `av_sync` setting on and trades up to
+- * `SYNC_MAX_DELAY_MS` of audio latency for it. That is a deliberate, opt-in
++ * screen after the sound it was captured with, and where the picture's way
++ * through the page gets shorter (a compositor that expects its frames on the
++ * screen a refresh sooner), the sound reaches the listener after its picture.
++ * A deployment whose sound has to keep time with the picture (a score's
++ * playback cursor against its notes) turns the server's `av_sync` setting on
++ * and trades up to `SYNC_MAX_DELAY_MS` of audio latency, or up to
++ * `SYNC_MAX_HOLD_MS` of video latency, for it. That is a deliberate, opt-in
+  * exception to the rule that audio and video do not wait on each other
+- * (AGENTS.md), and only the sound ever waits: the picture is never held. With
+- * the setting off, nothing here runs and the wire is unchanged.
++ * (AGENTS.md), and only one of the two waits at a time. With the setting off,
++ * nothing here runs and the wire is unchanged.
+  *
+  * The wire. A page that plays audio (the primary display's, where workers
+  * run) sends `_avsync,1` on the first `server_settings` of a connection that
+@@ -30,9 +34,12 @@
+  * carries both: a bare message is played or shown as without the sync and is
+  * absent from the lags, neither counted as zero nor filled in. A timed
+  * message is unwrapped where it is first read (`unwrapTimedMedia`, in the
+- * socket's worker or on the page) and handled as before, its capture
+- * travelling beside it, in ms, to wherever its picture or sound leaves the
+- * page. A wrapper that breaks the framing is a protocol error, logged and
++ * socket's worker or on the page), and every video message read there then
++ * waits for the hold on the picture (lib/picture-hold.ts) before it goes on
++ * to be decoded: a timed one by the hold, an untimed one only for its place
++ * in the order. Each is then handled as before, its capture and the wait it
++ * had travelling beside it, in ms, to wherever its picture or sound leaves
++ * the page. A wrapper that breaks the framing is a protocol error, logged and
+  * dropped; one whose capture is at or before the clock's origin is one too,
+  * logged, and the whole message it wraps is handled untimed. Nothing is
+  * guessed in place of a capture. Every byte count (the stream stats, the
+@@ -49,7 +56,10 @@
+  * from the frame's timestamp. A canvas reports nothing, so a draw counts at the
+  * next animation frame of the thread that drew it, the moment
+  * lib/present-meter.ts counts it handed on for the stats. A composite of JPEG
+- * stripes carries the capture of its newest stripe.
++ * stripes carries the capture of its newest stripe, and the wait that stripe
++ * had. Each frame also carries the wait the hold on the picture gave it,
++ * which the sink takes off, so the controller sees the picture's own lag
++ * whatever hold was in force when the frame arrived or when it was shown.
+  *
+  * Audio lag: the epoch time a packet's first sample is handed to the output
+  * device, less its capture. The playback worklet notes the context frame at
+@@ -68,13 +78,14 @@
+  * the page takes off, so the controller sees the sound's own lag whatever
+  * delay was in force when it was measured.
+  *
+- * The controller (`AvSyncController`) compares the medians of the two lags
+- * over `SYNC_WINDOW_MS` and decides the delay the worklet holds; the worklet
+- * lays it into its queue at a quiet moment (the playback worklet's docblock in
+- * the WebSockets core). The page publishes what it decided as
+- * `window.selkiesAvSync` (`AvSyncDiagnostics`), and while a dashboard has its
+- * stats open each sample carries the delay held and the skew left
+- * (`av_sync_ms`, `av_skew_ms`).
++ * The controller (`AvSyncController`) compares the medians of the two own
++ * lags over `SYNC_WINDOW_MS` and decides one signed offset: a delay the
++ * worklet holds the sound back by, which it lays into its queue at a quiet
++ * moment (the playback worklet's docblock in the WebSockets core), or a hold
++ * the picture waits by where it is first read. The page publishes what it
++ * decided as `window.selkiesAvSync` (`AvSyncDiagnostics`), and while a
++ * dashboard has its stats open each sample carries the delay held and the
++ * skew left (`av_sync_ms`, `av_skew_ms`).
+  * @module
+  */
+ import { fitLine } from './line-fit.ts';
+@@ -145,14 +156,15 @@ export const SYNC_WINDOW_MS = 2000;
+ 
+ /**
+  * The fewest lags on each side a decision stands on: a median of ten stands
+- * against four outliers. A still screen sends no frames, so the delay holds
++ * against four outliers. A still screen sends no frames, so the offset holds
+  * where it is until the picture moves again rather than following the sound
+- * alone.
++ * alone. With fewer of the sound's, nothing is heard, and a picture hold is
++ * let go at once (`AvSyncController`).
+  */
+ export const SYNC_MIN_SAMPLES = 10;
+ 
+ /**
+- * How far, in ms, the needed delay may stray from the one held before the
++ * How far, in ms, the needed offset may stray from the one held before the
+  * held one follows it. In the release tests the controller's medians varied
+  * by about 3 ms either way from one reading to the next, while the picture's
+  * presentation moved by one display refresh (16.7 ms at 60 Hz) and stayed
+@@ -181,31 +193,56 @@ export const SYNC_DEADBAND_MS = 10;
+ export const SYNC_MAX_DELAY_MS = 150;
+ 
+ /**
+- * How long, in ms, the picture must stay ahead of the sound by more than the
+- * deadband before the delay comes down: one window, so that every lag the
+- * decision reads postdates the change. A delay is raised at once, since a
+- * sound ahead of its picture is what viewers notice first, and shed only once
+- * the picture has proved faster, since a sound behind its picture by less
+- * than the deadband plus this wait is within the 60 ms EBU R37 allows.
++ * The most, in ms, the sync holds the picture back. Three refreshes at 60 Hz,
++ * a little over twice the largest hold the release tests needed (22 ms, the
++ * sound behind a picture whose presentation had stepped down by a refresh).
++ * Holding the picture delays everything on the screen, the answer to every
++ * click and key with it, so the hold stays small; where the needed one is
++ * past it, the hold stays at it and the reading says so (`capped`).
++ */
++export const SYNC_MAX_HOLD_MS = 50;
++
++/**
++ * How long, in ms, the sound must stay behind the picture by more than the
++ * deadband before the offset comes down, shedding delay from the sound or
++ * holding the picture back further: one window, so that every lag the
++ * decision reads postdates the change. The offset goes up at once, since a
++ * sound ahead of its picture is what viewers notice first and a hold on the
++ * picture costs every click and key its latency, and comes down only once the
++ * sound has proved later, since a sound behind its picture by a little more
++ * than the deadband for a window is still well within the 60 ms EBU R37
++ * allows.
+  */
+ export const SYNC_LOWER_AFTER_MS = SYNC_WINDOW_MS;
+ 
+ /** What the controller read and decided, for the diagnostics. */
+ export interface AvSyncReading {
+-  /** The delay the worklet is asked to add to the sound, in ms. */
++  /** The delay the worklet is asked to add to the sound, in ms; 0 while the picture is held instead. */
+   delayMs: number;
+-  /** The delay the lags call for, the picture's median lag less the sound's own; null short of `SYNC_MIN_SAMPLES` on either side. */
++  /** How long each timed video frame is held before it is decoded, in ms (lib/picture-hold.ts); 0 while the sound is delayed instead. */
++  holdMs: number;
++  /**
++   * The offset the lags call for: the picture's own median lag less the
++   * sound's own, a delay for the sound where positive and a hold for the
++   * picture by its magnitude where negative; null short of `SYNC_MIN_SAMPLES`
++   * on either side.
++   */
+   neededMs: number | null;
+-  /** How far the picture is behind the sound as the sound now plays, `neededMs - delayMs`: positive where the picture is later. */
++  /** How far the picture is behind the sound as both now leave the page, `neededMs` less the offset held (`delayMs - holdMs`): positive where the picture is later. */
+   skewMs: number | null;
+-  /** The picture's median lag in the window, in ms, offset by the unknown distance between the two clocks. */
++  /** The picture's own median lag in the window, without the hold, in ms, offset by the unknown distance between the two clocks. */
+   videoLagMs: number | null;
+   /** The sound's own median lag in the window, without the delay, offset the same way. */
+   audioLagMs: number | null;
+   videoSamples: number;
+   audioSamples: number;
+-  /** Whether the ceiling binds: the delay is held at `SYNC_MAX_DELAY_MS` and the needed one is past it, so the picture stays behind by the rest. */
+-  capped: boolean;
++  /**
++   * Which ceiling binds, if one does: `delay` where the sound is held back by
++   * `SYNC_MAX_DELAY_MS` and the picture stays behind it by the rest, `hold`
++   * where the picture is held back by `SYNC_MAX_HOLD_MS` and the sound stays
++   * behind it by the rest; null where neither does.
++   */
++  capped: 'delay' | 'hold' | null;
+ }
+ 
+ /**
+@@ -225,50 +262,65 @@ export interface AvSyncDiagnostics extends AvSyncReading {
+ type Lag = [at: number, lag: number];
+ 
+ /**
+- * Decides the delay the sound is held back by, from the lags of the two
+- * streams. A pure state machine: the page feeds it lags and asks it to update
+- * on its metrics tick, and reads the delay back.
++ * Decides one signed offset between the two streams, from their lags: where
++ * positive, the delay the sound is held back by, and where negative, the hold
++ * the picture is held back by, its magnitude. A pure state machine: the page
++ * feeds it lags and asks it to update on its metrics tick, and reads the
++ * delay and the hold back.
++ *
++ * The decision compares the medians of the window's own lags: the picture's
++ * (each frame's measured lag less the hold applied to that very frame) and
++ * the sound's (each packet's measured lag less the delay held when it was
++ * measured). Their difference is the offset needed; less the offset held, it
++ * is the skew, how far the picture is behind the sound as both now leave the
++ * page. A skew past `SYNC_DEADBAND_MS` raises the offset to the needed one at
++ * once (more delay on the sound, or less hold on the picture); a skew below
++ * `-SYNC_DEADBAND_MS` for `SYNC_LOWER_AFTER_MS` lowers it to the needed one
++ * (less delay on the sound, or more hold on the picture). Either way the
++ * offset stays between `-SYNC_MAX_HOLD_MS` and `SYNC_MAX_DELAY_MS`, and one
++ * held at either end while the needed one lies past it is reported as
++ * `capped`, naming the end. Reading the streams' own lags, rather than the
++ * lags they leave at, decides on what the streams do and not on how far the
++ * worklet or the hold has got with the last offset they were handed, so a
++ * change still taking effect is never counted twice.
+  *
+- * The decision compares the medians of the window's lags: the picture's, and
+- * the sound's own (its measured lag less the delay held when it was
+- * measured). Their difference is the delay the sound needs; less the delay
+- * held, it is the skew, how far the picture is behind the sound as the sound
+- * now plays. A skew past `SYNC_DEADBAND_MS` raises the delay to the needed
+- * one at once; a skew below `-SYNC_DEADBAND_MS` for `SYNC_LOWER_AFTER_MS`
+- * lowers it to the needed one. Either way the delay stays between 0 and
+- * `SYNC_MAX_DELAY_MS`, so a picture ahead of the sound with no delay held
+- * leaves it at 0, and one behind by more than the ceiling holds it at the
+- * ceiling, which the reading reports as `capped`. Reading the
+- * sound's own lag, rather than the lag it plays at, decides on what the
+- * streams do and not on how far the worklet has got with the last delay it
+- * was handed, so a change still being laid in is never counted twice.
++ * With too few of the sound's lags nothing is heard, and a hold on the
++ * picture is let go at once: it would cost every click and key its latency
++ * for nothing. A delay on the sound holds where it is until the sound plays
++ * again, as both do with too few of the picture's.
+  */
+ export class AvSyncController {
+   _video: Lag[] = [];
+   _audio: Lag[] = [];
+-  _delay = 0;
++  _offset = 0;
+   _lowerSince: number | null = null;
+   _reading: AvSyncReading = AvSyncController._idle(0);
+ 
+   /**
+    * A reading with no lags to stand on.
+-   * @param delayMs The delay held.
++   * @param offsetMs The offset held.
+    * @returns
+    */
+-  static _idle(delayMs: number): AvSyncReading {
+-    return { delayMs, neededMs: null, skewMs: null, videoLagMs: null, audioLagMs: null, videoSamples: 0, audioSamples: 0, capped: false };
++  static _idle(offsetMs: number): AvSyncReading {
++    return {
++      delayMs: Math.max(offsetMs, 0), holdMs: Math.max(-offsetMs, 0), neededMs: null, skewMs: null, videoLagMs: null,
++      audioLagMs: null, videoSamples: 0, audioSamples: 0, capped: null,
++    };
+   }
+ 
+   /** The delay the sound is held back by, in ms. */
+-  get delayMs(): number { return this._delay; }
++  get delayMs(): number { return Math.max(this._offset, 0); }
++
++  /** The hold the picture is held back by, in ms. */
++  get holdMs(): number { return Math.max(-this._offset, 0); }
+ 
+   /** What the last update read and decided. */
+   get reading(): AvSyncReading { return this._reading; }
+ 
+   /**
+-   * Takes a frame's lag.
++   * Takes a frame's own lag.
+    * @param at Epoch ms it was measured at.
+-   * @param lag Its presentation less its capture, in ms.
++   * @param lag Its presentation less its capture and less the hold applied to it, in ms.
+    */
+   noteVideo(at: number, lag: number): void {
+     this._video.push([at, lag]);
+@@ -284,7 +336,7 @@ export class AvSyncController {
+   }
+ 
+   /**
+-   * Drops the lags older than the window and decides the delay.
++   * Drops the lags older than the window and decides the offset.
+    * @param now Epoch ms.
+    * @returns What it read and decided.
+    */
+@@ -292,41 +344,43 @@ export class AvSyncController {
+     const since = now - SYNC_WINDOW_MS;
+     this._video = this._video.filter(([at]) => at >= since);
+     this._audio = this._audio.filter(([at]) => at >= since);
++    if (this._audio.length < SYNC_MIN_SAMPLES) this._offset = Math.max(this._offset, 0);
+     if (this._video.length < SYNC_MIN_SAMPLES || this._audio.length < SYNC_MIN_SAMPLES) {
+       this._lowerSince = null;
+-      this._reading = { ...AvSyncController._idle(this._delay), videoSamples: this._video.length, audioSamples: this._audio.length };
++      this._reading = { ...AvSyncController._idle(this._offset), videoSamples: this._video.length, audioSamples: this._audio.length };
+       return this._reading;
+     }
+     const videoLag = median(this._video.map(([, lag]) => lag));
+     const audioLag = median(this._audio.map(([, lag]) => lag));
+     const needed = videoLag - audioLag;
+-    const skew = needed - this._delay;
+-    const wanted = Math.min(SYNC_MAX_DELAY_MS, Math.max(0, needed));
++    const skew = needed - this._offset;
++    const wanted = Math.min(SYNC_MAX_DELAY_MS, Math.max(-SYNC_MAX_HOLD_MS, needed));
+     if (skew > SYNC_DEADBAND_MS) {
+-      this._delay = wanted;
++      this._offset = wanted;
+       this._lowerSince = null;
+     } else if (skew < -SYNC_DEADBAND_MS) {
+       if (this._lowerSince === null) this._lowerSince = now;
+       if (now - this._lowerSince >= SYNC_LOWER_AFTER_MS) {
+-        this._delay = wanted;
++        this._offset = wanted;
+         this._lowerSince = null;
+       }
+     } else {
+       this._lowerSince = null;
+     }
++    const capped = this._offset === SYNC_MAX_DELAY_MS && needed > SYNC_MAX_DELAY_MS ? 'delay'
++      : this._offset === -SYNC_MAX_HOLD_MS && needed < -SYNC_MAX_HOLD_MS ? 'hold' : null;
+     this._reading = {
+-      delayMs: this._delay, neededMs: needed, skewMs: needed - this._delay, videoLagMs: videoLag, audioLagMs: audioLag,
+-      videoSamples: this._video.length, audioSamples: this._audio.length,
+-      capped: this._delay === SYNC_MAX_DELAY_MS && needed > SYNC_MAX_DELAY_MS,
++      delayMs: this.delayMs, holdMs: this.holdMs, neededMs: needed, skewMs: needed - this._offset, videoLagMs: videoLag,
++      audioLagMs: audioLag, videoSamples: this._video.length, audioSamples: this._audio.length, capped,
+     };
+     return this._reading;
+   }
+ 
+-  /** Forgets every lag and the delay, for a new connection, whose stream starts with none. */
++  /** Forgets every lag and the offset, for a new connection, whose stream starts with none. */
+   reset(): void {
+     this._video = [];
+     this._audio = [];
+-    this._delay = 0;
++    this._offset = 0;
+     this._lowerSince = null;
+     this._reading = AvSyncController._idle(0);
+   }
+diff --git a/web/selkies-web-core/lib/present-meter.ts b/web/selkies-web-core/lib/present-meter.ts
+index 17f60833..7ec6f081 100644
+--- a/web/selkies-web-core/lib/present-meter.ts
++++ b/web/selkies-web-core/lib/present-meter.ts
+@@ -10,8 +10,10 @@
+  * after they arrived, and the frames that never were -- replaced by a newer
+  * one before a display refresh took them, or refused by a sink that could
+  * not take more. Where the server times its frames (lib/av-sync.ts), the same
+- * moment a frame counts as handed on gives its lag behind its capture, to the
+- * meter's observer, whether or not the stats are open.
++ * moment a frame counts as handed on gives its own lag to the meter's
++ * observer, whether or not the stats are open: how long after its capture it
++ * was handed on, less the wait the A/V sync's hold on the picture gave it
++ * (lib/picture-hold.ts), which is the sync's and not the picture's.
+  *
+  * A `<video>` sink says so itself: requestVideoFrameCallback reports the
+  * frames it hands on (`presentationTime`), and getVideoPlaybackQuality counts
+@@ -49,16 +51,16 @@ export interface PresentFigures {
+ 
+ /** The counters one sink keeps. */
+ export interface PresentMeter {
+-  /** A canvas draw of a frame that arrived and was captured at the given times, each NaN where unknown. */
+-  drawn: (arrival: number, capture: number) => void;
++  /** A canvas draw of a frame that arrived and was captured at the given times, each NaN where unknown, after the hold on the picture held it `held` ms. */
++  drawn: (arrival: number, capture: number, held: number) => void;
+   /** Counts the draws so far as handed on now; for a thread that draws inside its own animation frame. */
+   land: () => void;
+   /** Frames a sink handed on, and the receive-to-present delay of the newest in ms (NaN where unknown). */
+   presented: (count: number, delay: number) => void;
+   superseded: (count: number) => void;
+   refused: () => void;
+-  /** A frame captured at `capture` (NaN where unknown) handed on at the epoch time `at`, for the observer. */
+-  lag: (at: number, capture: number) => void;
++  /** A frame captured at `capture` (NaN where unknown) and held `held` ms by the hold on the picture, handed on at the epoch time `at`, for the observer. */
++  lag: (at: number, capture: number, held: number) => void;
+   take: () => PresentFigures;
+   reset: () => void;
+ }
+@@ -68,35 +70,36 @@ export interface PresentMeter {
+  * embeds this factory by `toString()`, so it references nothing in module
+  * scope.
+  * @param nextFrame Runs a callback at the thread's next animation frame, or null where the thread has none, in which case a draw counts as handed on as it is made.
+- * @param onLag Takes the epoch time a frame with a known capture was handed on at and its lag behind its capture, in ms; null where nothing follows the lags.
++ * @param onLag Takes the epoch time a frame with a known capture was handed on at and its own lag, in ms: that time less its capture and less what the hold on the picture held it; null where nothing follows the lags.
+  * @returns The meter.
+  */
+ export function createPresentMeter(nextFrame: ((cb: () => void) => void) | null,
+   onLag: ((at: number, lag: number) => void) | null): PresentMeter {
+   const epoch = (): number => performance.timeOrigin + performance.now();
+   let presented = 0, delaySum = 0, delays = 0, superseded = 0, refused = 0;
+-  let drawn = 0, drawnArrival = NaN, drawnCapture = NaN, waiting = false;
++  let drawn = 0, drawnArrival = NaN, drawnCapture = NaN, drawnHeld = 0, waiting = false;
+   const hand = (count: number, delay: number): void => {
+     presented += count;
+     if (delay >= 0) { delaySum += delay; delays++; }
+   };
+-  const lag = (at: number, capture: number): void => {
+-    if (onLag && capture >= 0) onLag(at, at - capture);
++  const lag = (at: number, capture: number, held: number): void => {
++    if (onLag && capture >= 0) onLag(at, at - capture - held);
+   };
+   const land = (): void => {
+     waiting = false;
+     if (!drawn) return;
+     const now = epoch();
+     hand(1, now - drawnArrival);
+-    lag(now, drawnCapture);
++    lag(now, drawnCapture, drawnHeld);
+     superseded += drawn - 1;
+     drawn = 0;
+   };
+   return {
+-    drawn(arrival: number, capture: number): void {
++    drawn(arrival: number, capture: number, held: number): void {
+       drawn++;
+       drawnArrival = arrival;
+       drawnCapture = capture;
++      drawnHeld = held;
+       if (!nextFrame) land();
+       else if (!waiting) { waiting = true; nextFrame(land); }
+     },
+@@ -122,6 +125,8 @@ export interface ReportedFrame {
+   delay: number;
+   /** When the server captured it, in ms on its clock (lib/av-sync.ts); NaN where unknown. */
+   capture: number;
++  /** How long the hold on the picture held it, in ms (lib/picture-hold.ts); 0 where nothing did. */
++  held: number;
+ }
+ 
+ /** What a video watch read. */
+@@ -142,9 +147,9 @@ export interface VideoWatch {
+ /**
+  * Follows a `<video>` sink until stopped. The frames it hands on are reported by
+  * requestVideoFrameCallback, whose receive-to-present delay goes to the meter,
+- * and, where the caller knows the frame's capture, its lag behind it from the
+- * time the frame is expected on the screen (`expectedDisplayTime`, the
+- * refresh that takes it, as a canvas draw counts at the refresh after it).
++ * and, where the caller knows the frame's capture, its own lag from the time
++ * the frame is expected on the screen (`expectedDisplayTime`, the refresh
++ * that takes it, as a canvas draw counts at the refresh after it).
+  * What it showed and dropped is read from getVideoPlaybackQuality, where a
+  * frame replaced by a newer one before a refresh counts as dropped, since
+  * Chromium counts such a frame in `presentedFrames` as well. Once that count
+@@ -175,7 +180,7 @@ export function watchVideo(video: HTMLVideoElement, meter: PresentMeter, frameOf
+     reported = true;
+     const frame = frameOf(metadata);
+     meter.presented(0, frame.delay);
+-    meter.lag(performance.timeOrigin + metadata.expectedDisplayTime, frame.capture);
++    meter.lag(performance.timeOrigin + metadata.expectedDisplayTime, frame.capture, frame.held);
+     counted = counted || quality().totalVideoFrames !== start.totalVideoFrames;
+     if (counted) timer = setTimeout(follow, DELAY_SAMPLE_MS);
+     else follow();
+diff --git a/web/selkies-web-core/selkies-wr-core.ts b/web/selkies-web-core/selkies-wr-core.ts
+index 2e66e170..3a15341b 100644
+--- a/web/selkies-web-core/selkies-wr-core.ts
++++ b/web/selkies-web-core/selkies-wr-core.ts
+@@ -2716,6 +2716,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+ 				presentWatch = watchVideo(videoElement, presentMeter, (frame: VideoFrameCallbackMetadata): ReportedFrame => ({
+ 					delay: typeof frame.receiveTime === 'number' ? frame.presentationTime - frame.receiveTime : NaN,
+ 					capture: NaN,
++					held: 0,
+ 				}));
+ 			}
+ 			return;
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index 5b3998e1..439a58a5 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -166,7 +166,9 @@ import { createStripeClock } from './lib/stripe-clock.ts';
+ import { createChunkStamp } from './lib/chunk-stamp.ts';
+ import { createFrameFit } from './lib/fit-frame.ts';
+ import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
+-import { AvSyncController, OutputClock, OUTPUT_STAMP_MS, SYNC_MAX_DELAY_MS, unwrapTimedMedia } from './lib/av-sync.ts';
++import { AvSyncController, OutputClock, OUTPUT_STAMP_MS, SYNC_MAX_DELAY_MS, SYNC_MAX_HOLD_MS, unwrapTimedMedia } from './lib/av-sync.ts';
++import { createPictureHold } from './lib/picture-hold.ts';
++import type { PictureHold } from './lib/picture-hold.ts';
+ import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
+ import { DecodePace } from './lib/decode-pace.ts';
+ import { DecodeGate } from './lib/decode-gate.ts';
+@@ -381,7 +383,7 @@ type VideoWorkerMessage = { ack?: boolean } & (
+   | { type: 'wireDims'; w: number; h: number }
+   | { type: 'mode'; mode: string; jpegDecode?: boolean; track?: MediaStreamTrack }
+   | { type: 'videoLag'; at: number; lag: number }
+-  | { type: 'captured'; timestamp: number; capture: number }
++  | { type: 'captured'; timestamp: number; capture: number; held: number }
+ );
+ 
+ /** What the worker-held socket's worker posts to the page. */
+@@ -428,6 +430,8 @@ interface SessionSocket {
+   connectWebcam?(port: MessagePort): void;
+   /** Starts the worker's frame acknowledgements over. */
+   resetVideoAck?(): void;
++  /** Sets the A/V sync's hold on the picture the worker holds video by, in ms (lib/picture-hold.ts). */
++  setPictureHold?(ms: number): void;
+ }
+ let websocket: SessionSocket | null;
+ let clientMode: string | null = null;
+@@ -488,7 +492,7 @@ let sinkPlayRefused = false;
+  * cssText every frame.
+  */
+ let canvasGeomDirty = true;
+-let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; at: number; capture: number }[] = [];
++let jpegStripeRenderQueue: { image: StripeImage; startY: number; frameId: number; at: number; capture: number; held: number }[] = [];
+ /** JPEG stripes handed to a decoder that have not reached the queue yet. */
+ let jpegStripeDecodesPending = 0;
+ let isVideoPipelineActive = true;
+@@ -764,6 +768,10 @@ let vncStripeDecoders: Record<string, StripeDecoder> = {};
+  * wedging the row for up to half the id space.
+  */
+ const JPEG_STRIPE_REORDER_WINDOW = 256;
++/** The bytes ahead of a JPEG stripe's data: its type, a reserved byte, its frame id and its stripe Y (module docblock). */
++const JPEG_HEADER_BYTES = 6;
++/** The bytes ahead of a full video frame's coded data: its type, codec and kind, frame id, stripe Y, width, height and reference (module docblock). */
++const FULL_FRAME_HEADER_BYTES = 12;
+ let stripeDecodeSoftErrors: Record<string, { count: number; last: number }> = {};
+ let wakeLockSentinel: WakeLockSentinel | null = null;
+ let currentEncoderMode = 'h264enc';
+@@ -1418,13 +1426,19 @@ const pageShown = createPresentMeter((land: () => void): number => requestAnimat
+ let videoWatch: VideoWatch | null = null;
+ let shownSampledAt = 0, notShown = 0;
+ 
+-/** What is known of a frame from its arrival: when it arrived (epoch ms) and when the server captured it (ms on its clock), each NaN where unknown. */
++/**
++ * What is known of a frame from its arrival: when it arrived (epoch ms) and
++ * when the server captured it (ms on its clock), each NaN where unknown, and
++ * how long the A/V sync's hold on the picture held it on its way to the
++ * decoder (ms, 0 where nothing did; lib/picture-hold.ts).
++ */
+ interface FrameStamp {
+   arrival: number;
+   capture: number;
++  held: number;
+ }
+ /** The stamp of a frame nothing is known of. */
+-const NO_STAMP: FrameStamp = Object.freeze({ arrival: NaN, capture: NaN });
++const NO_STAMP: FrameStamp = Object.freeze({ arrival: NaN, capture: NaN, held: 0 });
+ /**
+  * The most frame stamps kept: a `<video>` reports a frame once every
+  * `DELAY_SAMPLE_MS` once its playback quality counts, so the stamps of the
+@@ -1438,11 +1452,12 @@ const STAMPS_KEPT = 256;
+  * @param timestamp In microseconds.
+  * @param arrival Epoch ms, NaN or 0 where unknown.
+  * @param capture ms on the server's clock, NaN where unknown.
++ * @param held ms the hold on the picture held it.
+  */
+-function noteStamp(timestamp: number, arrival: number, capture: number): void {
++function noteStamp(timestamp: number, arrival: number, capture: number, held: number): void {
+   if (!(arrival > 0) && !(capture >= 0)) return;
+   if (pageDecode.stamps.size >= STAMPS_KEPT) pageDecode.stamps.clear();
+-  pageDecode.stamps.set(Math.trunc(timestamp), { arrival: arrival > 0 ? arrival : NaN, capture });
++  pageDecode.stamps.set(Math.trunc(timestamp), { arrival: arrival > 0 ? arrival : NaN, capture, held });
+ }
+ 
+ /**
+@@ -1460,11 +1475,11 @@ function takeStamp(timestamp: number): FrameStamp {
+  * What is known of the frame the page's `<video>` reports, found by the media
+  * time a track generator keeps from the frame's timestamp.
+  * @param frame
+- * @returns Its receive-to-present delay and its capture, each NaN where unknown.
++ * @returns Its receive-to-present delay and its capture, each NaN where unknown, and what the hold on the picture held it.
+  */
+ const reportedFrame = (frame: VideoFrameCallbackMetadata): ReportedFrame => {
+   const stamp = takeStamp(Math.round(frame.mediaTime * 1e6));
+-  return { delay: performance.timeOrigin + frame.presentationTime - stamp.arrival, capture: stamp.capture };
++  return { delay: performance.timeOrigin + frame.presentationTime - stamp.arrival, capture: stamp.capture, held: stamp.held };
+ };
+ 
+ /** Follows the page's `<video>` from a fresh count while the stats are open or the A/V sync is on, and stops following it otherwise. */
+@@ -1479,17 +1494,18 @@ function followVideo(): void {
+  * first settings turn it on asks the server for timed media (`requested`),
+  * and the sync is `on` from the first timed message (`timed`) until that
+  * connection closes, so a server that never wraps leaves the page as it is
+- * without the sync. While it is on, every sink gives the picture's lags to
+- * `controller` (`noteVideoLag`); the playback worklet notes each packet's
++ * without the sync. While it is on, every sink gives the picture's own lags
++ * to `controller` (`noteVideoLag`); the playback worklet notes each packet's
+  * start, which `clock`, fed the context's output timestamps every
+  * `OUTPUT_STAMP_MS`, places on the page's clock (`noteAudioStarts`); and on
+- * each metrics tick the controller decides the delay and the worklet is told
+- * it (`updateAvSync`). `depthMs` is how deep the worklet's queue may stand
+- * for the sync, which the page's own audio relay allows for; `capped`
+- * whether the controller's ceiling bound at its last reading.
+- */
+-const avSync: { requested: boolean; timed: boolean; on: boolean; controller: AvSyncController; clock: OutputClock; clockContext: AudioContext | null; stampTimer: number | null; depthMs: number; capped: boolean } = {
+-  requested: false, timed: false, on: false, controller: new AvSyncController(), clock: new OutputClock(), clockContext: null, stampTimer: null, depthMs: 0, capped: false,
++ * each metrics tick the controller decides the offset, the worklet is told
++ * the delay and whatever holds the picture is told the hold (`updateAvSync`).
++ * `depthMs` is how deep the worklet's queue may stand for the sync, which the
++ * page's own audio relay allows for; `capped` which of the controller's
++ * ceilings bound at its last reading, if one did.
++ */
++const avSync: { requested: boolean; timed: boolean; on: boolean; controller: AvSyncController; clock: OutputClock; clockContext: AudioContext | null; stampTimer: number | null; depthMs: number; capped: 'delay' | 'hold' | null } = {
++  requested: false, timed: false, on: false, controller: new AvSyncController(), clock: new OutputClock(), clockContext: null, stampTimer: null, depthMs: 0, capped: null,
+ };
+ 
+ /**
+@@ -1529,15 +1545,16 @@ function noteTimedMedia(): void {
+   avSync.controller.reset();
+   avSync.clock.reset();
+   avSync.clockContext = null;
+-  avSync.capped = false;
++  avSync.capped = null;
+   avSync.stampTimer = setInterval(stampAudioOutput, OUTPUT_STAMP_MS);
+   tellWorkletSync();
++  tellPictureHold();
+   followVideo();
+   publishAvSync();
+-  console.info('[Selkies] A/V sync on: the sound is held back to the picture, by at most ' + SYNC_MAX_DELAY_MS + ' ms.');
++  console.info(`[Selkies] A/V sync on: the sound is held back to the picture, by at most ${SYNC_MAX_DELAY_MS} ms, or the picture to the sound, by at most ${SYNC_MAX_HOLD_MS} ms.`);
+ }
+ 
+-/** Ends the sync with its connection: the worklet sheds the delay it holds, and nothing more is measured. */
++/** Ends the sync with its connection: the worklet sheds the delay it holds, the picture is held no more, and nothing more is measured. */
+ function endAvSync(): void {
+   avSync.requested = false;
+   avSync.timed = false;
+@@ -1547,6 +1564,7 @@ function endAvSync(): void {
+   avSync.stampTimer = null;
+   avSync.controller.reset();
+   tellWorkletSync();
++  tellPictureHold();
+   followVideo();
+   publishAvSync();
+ }
+@@ -1556,6 +1574,35 @@ function tellWorkletSync(): void {
+   if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ type: 'sync', measure: avSync.on, delayMs: avSync.controller.delayMs });
+ }
+ 
++/**
++ * A video message the page's hold keeps until its wait is over: the message,
++ * its capture (ms on the server's clock, NaN for an untimed one) and its
++ * arrival (epoch ms, NaN while the stats are shut).
++ */
++interface HeldVideo {
++  buffer: ArrayBuffer;
++  capture: number;
++  arrival: number;
++}
++/**
++ * The hold on the video messages the page itself takes from the socket
++ * (lib/picture-hold.ts), those its socket's worker does not divert to the
++ * video worker; null until the connection code that takes them is up.
++ */
++let pageSocketHold: PictureHold<HeldVideo> | null = null;
++
++/**
++ * Tells whatever first takes the video the hold to hold the picture back by:
++ * the socket's worker (`setPictureHold`), for what it diverts to the video
++ * worker, and the page's own hold (`pageSocketHold`), for what reaches the
++ * page.
++ */
++function tellPictureHold(): void {
++  const ms = avSync.controller.holdMs;
++  if (pageSocketHold) pageSocketHold.setHold(ms);
++  if (websocket && typeof websocket.setPictureHold === 'function') websocket.setPictureHold(ms);
++}
++
+ /**
+  * Feeds the output clock one timestamp of the running context. A context
+  * that is not running plays nothing to date, and a new one plays on a
+@@ -1593,9 +1640,9 @@ function noteAudioStarts(starts: [number, number, number][]): void {
+ }
+ 
+ /**
+- * Gives the controller a frame's lag, from whichever sink showed it.
++ * Gives the controller a frame's own lag, from whichever sink showed it.
+  * @param at Epoch ms it left the page for the screen.
+- * @param lag That less its capture, in ms.
++ * @param lag That less its capture and less what the hold on the picture held it, in ms.
+  */
+ function noteVideoLag(at: number, lag: number): void {
+   if (avSync.on) avSync.controller.noteVideo(at, lag);
+@@ -1603,20 +1650,28 @@ function noteVideoLag(at: number, lag: number): void {
+ 
+ /**
+  * The sync's step on the page's metrics tick: the controller decides the
+- * delay from the lags of the last window, and a new one goes to the worklet.
+- * The ceiling's binding is logged as it starts and ends.
++ * offset from the lags of the last window, a new delay goes to the worklet
++ * and a new hold to whatever holds the picture. A ceiling's binding is logged
++ * as it starts and ends, naming the ceiling.
+  */
+ function updateAvSync(): void {
+   if (!avSync.on) return;
+-  const held = avSync.controller.delayMs;
++  const delayed = avSync.controller.delayMs;
++  const held = avSync.controller.holdMs;
+   const reading = avSync.controller.update(performance.timeOrigin + performance.now());
+-  if (reading.delayMs !== held) tellWorkletSync();
++  if (reading.delayMs !== delayed) tellWorkletSync();
++  if (reading.holdMs !== held) tellPictureHold();
+   if (reading.capped !== avSync.capped) {
++    const was = avSync.capped;
+     avSync.capped = reading.capped;
+-    if (reading.capped) {
++    if (reading.capped === 'delay') {
+       console.warn(`[Selkies] A/V sync: the picture runs ${Math.round(reading.neededMs!)} ms behind the sound; holding the sound back by the most allowed, ${SYNC_MAX_DELAY_MS} ms, the picture stays ${Math.round(reading.skewMs!)} ms behind.`);
+-    } else {
++    } else if (reading.capped === 'hold') {
++      console.warn(`[Selkies] A/V sync: the sound runs ${Math.round(-reading.neededMs!)} ms behind the picture; holding the picture back by the most allowed, ${SYNC_MAX_HOLD_MS} ms, the sound stays ${Math.round(-reading.skewMs!)} ms behind.`);
++    } else if (was === 'delay') {
+       console.info('[Selkies] A/V sync: the picture is back within the delay the sound may be held by.');
++    } else {
++      console.info('[Selkies] A/V sync: the sound is back within the hold the picture may be held by.');
+     }
+   }
+   publishAvSync();
+@@ -2362,23 +2417,28 @@ let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
+ // What reaches the screen from here (lib/present-meter.ts): a canvas draw lands
+ // at this thread's next animation frame, and the arrival the socket's thread
+ // dated a frame with is kept by its decode timestamp until then, with the
+-// capture the server timed it with, whose lag goes to the page's A/V sync
+-// ('videoLag'). A frame written to the track generator is shown by the page's
+-// <video>, so its capture goes to the page instead ('captured'). WebKit's Linux
+-// ports commit a worker canvas by a task queued behind the draw and run a busy
+-// worker's animation frames only once its queue drains, which would fold draws
+-// it committed one by one into one; there a draw lands at the next task.
++// capture the server timed it with and the wait the A/V sync's hold on the
++// picture gave it (lib/picture-hold.ts), whose own lag goes to the page's
++// sync ('videoLag'). A frame written to the track generator is shown by the
++// page's <video>, so its capture and wait go to the page instead ('captured').
++// WebKit's Linux ports commit a worker canvas by a task queued behind the draw
++// and run a busy worker's animation frames only once its queue drains, which
++// would fold draws it committed one by one into one; there a draw lands at the
++// next task.
+ const createPresentMeter = ${createPresentMeter.toString()};
+ const isSkiaWebKit = ${isSkiaWebKit.toString()};
+ const shown = createPresentMeter(typeof requestAnimationFrame !== 'function' ? null
+   : isSkiaWebKit(navigator.userAgent, navigator.platform) ? (land) => setTimeout(land, 0)
+   : (land) => requestAnimationFrame(land),
+   (at, lag) => self.postMessage({ type: 'videoLag', at, lag }));
+-// Per decode timestamp: { arrival, capture }, each NaN where unknown; let go
+-// all at once past 64, more frames than a decoder holds.
++// Per decode timestamp: { arrival, capture, held }, arrival and capture NaN
++// where unknown and held 0 where nothing held it; let go all at once past 64,
++// more frames than a decoder holds.
+ const stamps = new Map();
+-const NO_STAMP = Object.freeze({ arrival: NaN, capture: NaN });
+-let compositeArrival = -Infinity, compositeCapture = -Infinity;
++const NO_STAMP = Object.freeze({ arrival: NaN, capture: NaN, held: 0 });
++// The JPEG composite's newest arrival and capture, the wait of the stripe
++// that capture is the one of, and the wait of the frame it is acked as.
++let compositeArrival = -Infinity, compositeCapture = -Infinity, compositeHeld = 0, stripePendingHeld = 0;
+ const stampOf = (timestamp) => {
+   const stamp = stamps.get(timestamp);
+   stamps.delete(timestamp);
+@@ -2434,22 +2494,23 @@ const sendNeedKey = (reason) => {
+ };
+ const ack = () => self.postMessage({ ack: true });
+ // The decoded frame waiting for the canvas, when it arrived and was captured,
+-// and when the canvas last finished a draw and how long that draw took.
+-let waiting = null, waitingAt = NaN, waitingCapture = NaN, drawQueued = false, drawnAt = -Infinity, drawCost = 0;
++// what the hold held it, and when the canvas last finished a draw and how
++// long that draw took.
++let waiting = null, waitingAt = NaN, waitingCapture = NaN, waitingHeld = 0, drawQueued = false, drawnAt = -Infinity, drawCost = 0;
+ 
+ // Present one decoded VideoFrame on the active sink, which consumes it; at is
+-// when it arrived and capture when the server captured it, NaN where unknown.
+-// While this thread keeps up with the
+-// canvas, that is, has been free of drawing for as long as its last draw took,
+-// a frame is drawn at once, since a timer would only add its own delay.
+-// Otherwise the canvas takes only the newest frame, drawn by a zero-delay
+-// timer once the work queued ahead of it has run (WebKit fires a worker's
+-// timers only while no message waits): a drawImage of a VideoFrame costs
+-// WebKit 5 to 25 ms and at times over 100, so drawing every frame saturates
+-// this thread, whose timers then starve while the decode queue grows until
+-// the gate drops frames. A frame replaced before its draw is closed and
+-// counted as not shown.
+-function present(f, at, capture) {
++// when it arrived and capture when the server captured it, NaN where unknown,
++// and held how long the A/V sync's hold held it. While this thread keeps up
++// with the canvas, that is, has been free of drawing for as long as its last
++// draw took, a frame is drawn at once, since a timer would only add its own
++// delay. Otherwise the canvas takes only the newest frame, drawn by a
++// zero-delay timer once the work queued ahead of it has run (WebKit fires a
++// worker's timers only while no message waits): a drawImage of a VideoFrame
++// costs WebKit 5 to 25 ms and at times over 100, so drawing every frame
++// saturates this thread, whose timers then starve while the decode queue
++// grows until the gate drops frames. A frame replaced before its draw is
++// closed and counted as not shown.
++function present(f, at, capture, held) {
+   presentedFrames++;
+   if (statsOpen) noteDecoded(f);
+   if (mode === 'vtg' && writer && !closed) {
+@@ -2461,7 +2522,7 @@ function present(f, at, capture) {
+       return;
+     }
+     sinkDrops = 0;
+-    if (capture >= 0) self.postMessage({ type: 'captured', timestamp: f.timestamp, capture });
++    if (capture >= 0) self.postMessage({ type: 'captured', timestamp: f.timestamp, capture, held });
+     // write() consumes/closes f on success; on reject (writable errored) it does NOT, so close it here to avoid leaking the frame.
+     writer.write(f).catch(() => { try { f.close(); } catch (_) {} closed = true; self.postMessage({ type: 'error' }); });
+     return;
+@@ -2471,6 +2532,7 @@ function present(f, at, capture) {
+   waiting = f;
+   waitingAt = at;
+   waitingCapture = capture;
++  waitingHeld = held;
+   if (drawQueued) return;
+   if (performance.now() - drawnAt >= drawCost) { drawWaiting(); return; }
+   drawQueued = true;
+@@ -2488,7 +2550,7 @@ function dropWaiting() {
+ 
+ function drawWaiting() {
+   drawQueued = false;
+-  const f = waiting, at = waitingAt, capture = waitingCapture;
++  const f = waiting, at = waitingAt, capture = waitingCapture, held = waitingHeld;
+   if (!f) return;
+   waiting = null;
+   try {
+@@ -2497,7 +2559,7 @@ function drawWaiting() {
+     ctx.drawImage(f, 0, 0);
+     drawnAt = performance.now();
+     drawCost = drawnAt - start;
+-    if (statsOpen || capture >= 0) shown.drawn(at, capture);
++    if (statsOpen || capture >= 0) shown.drawn(at, capture, held);
+     // Tell the page the OffscreenCanvas has real content so it can hide the
+     // main canvas (hiding it before this point flashes black).
+     if (!presented) { presented = true; self.postMessage({ type: 'presented' }); }
+@@ -2520,7 +2582,7 @@ function configureDecoder(codec, w, h, software, description) {
+     dec = new VideoDecoder({ output: (f) => {
+                                pace.decoded(); statsFormat = f.format; tellFacts();
+                                const stamp = stampOf(f.timestamp);
+-                               present(decConfig ? fitFrameToStream(f, decConfig.codedWidth, decConfig.codedHeight) : f, stamp.arrival, stamp.capture);
++                               present(decConfig ? fitFrameToStream(f, decConfig.codedWidth, decConfig.codedHeight) : f, stamp.arrival, stamp.capture, stamp.held);
+                              },
+                              error: () => { closeDecoder(); self.postMessage({ type: 'decoderError' }); } });
+     // configure() is synchronous, so the next chunk decodes without an async gap and
+@@ -2541,8 +2603,9 @@ function configureDecoder(codec, w, h, software, description) {
+ }
+ 
+ // frameId and reference come off the wire header; a frame that names itself
+-// predicts from nothing the encoder can say (DecodeGate).
+-function decodeChunk(key, data, timestamp, frameId, reference, at, capture) {
++// predicts from nothing the encoder can say (DecodeGate). The gate and the
++// pace read the decoder as the chunk reaches it, after the A/V sync's hold.
++function decodeChunk(key, data, timestamp, frameId, reference, at, capture, held) {
+   if (!dec || dec.state !== 'configured') return;
+   const decision = gate.decide(key, frameId, reference, dec.decodeQueueSize);
+   pace.decided(dec.decodeQueueSize, decision !== 'decode');
+@@ -2554,7 +2617,7 @@ function decodeChunk(key, data, timestamp, frameId, reference, at, capture) {
+   if (statsOpen) decodeStarts.set(timestamp, performance.now());
+   if ((statsOpen && at > 0) || capture >= 0) {
+     if (stamps.size > 64) stamps.clear();
+-    stamps.set(Math.trunc(timestamp), { arrival: statsOpen && at > 0 ? at : NaN, capture: capture >= 0 ? capture : NaN });
++    stamps.set(Math.trunc(timestamp), { arrival: statsOpen && at > 0 ? at : NaN, capture: capture >= 0 ? capture : NaN, held });
+   }
+   try { dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: timestamp, data: data })); }
+   catch (err) { closeDecoder(); self.postMessage({ type: 'decoderError' }); }
+@@ -2637,8 +2700,12 @@ function stripePresent() {
+   compositeArrival = -Infinity;
+   const capture = compositeCapture >= 0 ? compositeCapture : NaN;
+   compositeCapture = -Infinity;
++  const held = compositeHeld;
++  compositeHeld = 0;
++  // The socket's worker dates the id less the wait its stripes had, which the
++  // server takes off the round trip with the rest of the time the id waited.
+   if (stripePendingId !== null && wirePort) {
+-    try { wirePort.postMessage({ presentedId: stripePendingId }); } catch (err) {}
++    try { wirePort.postMessage({ presentedId: stripePendingId, held: stripePendingHeld }); } catch (err) {}
+   }
+   // A shared viewer learns JPEG's geometry from the composite itself.
+   if (!stripeGeomKnown && (stripeBack.width !== wireDimsW || stripeBack.height !== wireDimsH)) {
+@@ -2649,7 +2716,7 @@ function stripePresent() {
+     let f = null;
+     try { f = new VideoFrame(stripeBack, { timestamp: performance.now() * 1000 }); }
+     catch (err) { return; }
+-    present(f, at, capture);
++    present(f, at, capture, held);
+     return;
+   }
+   if (ctx) {
+@@ -2657,7 +2724,7 @@ function stripePresent() {
+       oc.width = stripeBack.width; oc.height = stripeBack.height;
+     }
+     try { ctx.drawImage(stripeBack, 0, 0); } catch (err) {}
+-    if (statsOpen || capture >= 0) shown.drawn(at, capture);
++    if (statsOpen || capture >= 0) shown.drawn(at, capture, held);
+     if (!presented) { presented = true; self.postMessage({ type: 'presented' }); }
+   }
+ }
+@@ -2690,21 +2757,22 @@ function stripeMaybePresent() {
+ }
+ 
+ // Draws one decoded stripe at its row offset; always consumes the image. at is
+-// when the stripe arrived and capture when the server captured it; the
+-// composite dates from its newest.
+-function stripeCompose(image, y, h, frameId, at, capture) {
++// when the stripe arrived, capture when the server captured it and held how
++// long the A/V sync's hold held it; the composite dates from its newest.
++function stripeCompose(image, y, h, frameId, at, capture, held) {
+   const w = image.displayWidth !== undefined ? image.displayWidth : image.width;
+   if (!stripeEnsureBack(w, y + h)) { try { image.close(); } catch (err) {} return; }
+   stripeBoundary(frameId);
++  stripePendingHeld = held;
+   if (at > compositeArrival) compositeArrival = at;
+-  if (capture > compositeCapture) compositeCapture = capture;
++  if (capture > compositeCapture) { compositeCapture = capture; compositeHeld = held; }
+   try { stripeBackCtx.drawImage(image, 0, y); stripeDirty = true; } catch (err) {}
+   try { image.close(); } catch (err) {}
+   if (stripeGeomKnown && y + h >= stripeGeomH) stripeBottom = true;
+   stripeMaybePresent();
+ }
+ 
+-function onJpegStripe(buffer, at, capture) {
++function onJpegStripe(buffer, at, capture, held) {
+   if (buffer.byteLength < 7) return;
+   const head = new Uint8Array(buffer, 0, 6);
+   const frameId = (head[2] << 8) | head[3];
+@@ -2729,7 +2797,7 @@ function onJpegStripe(buffer, at, capture) {
+     jpegLastRowId[y] = frameId;
+     const h = image.displayHeight !== undefined ? image.displayHeight : image.height;
+     jpegRowHeights[y] = h;
+-    stripeCompose(image, y, h, frameId, at, capture);
++    stripeCompose(image, y, h, frameId, at, capture, held);
+   };
+   if (typeof ImageDecoder !== 'undefined') {
+     let d = null;
+@@ -2744,19 +2812,21 @@ function onJpegStripe(buffer, at, capture) {
+   }
+ }
+ 
+-// A wire message is the bytes, or while the page has its stats open or the
+-// server times its frames, the bytes with the arrival the socket's thread
+-// dated them with, the capture the server timed them with, and their size on
+-// the wire, a timed message's whole.
++// A wire message is the bytes, or while the page has its stats open, the
++// server times its frames or the A/V sync's hold held them, the bytes with the
++// arrival the socket's thread dated them with, the capture the server timed
++// them with, how long the hold held them, and their size on the wire, a timed
++// message's whole.
+ function onWire(message) {
+   const buffer = message instanceof ArrayBuffer ? message : message && message.buffer;
+   const at = message instanceof ArrayBuffer ? NaN : message && message.at;
+   const capture = message instanceof ArrayBuffer ? NaN : message && message.capture;
++  const held = message instanceof ArrayBuffer ? 0 : message && message.held;
+   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 1) return;
+   statsBytes += message instanceof ArrayBuffer ? buffer.byteLength : message.bytes;
+   if (stripedOn) {
+     const type = new Uint8Array(buffer, 0, 1)[0];
+-    if (type === 0x03) onJpegStripe(buffer, at, capture);
++    if (type === 0x03) onJpegStripe(buffer, at, capture, held);
+     return;
+   }
+   if (buffer.byteLength < 13) return;
+@@ -2785,7 +2855,7 @@ function onWire(message) {
+     wireCodec = codec; wireW = w; wireH = h; wireDesc = desc; wireRange = wireFullRange;
+     self.postMessage({ type: 'wireDims', w: w, h: h });
+   }
+-  decodeChunk(key, framed ? annexbToAvcc(bytes) : payload, chunkStamp(), frameId, reference, at, capture);
++  decodeChunk(key, framed ? annexbToAvcc(bytes) : payload, chunkStamp(), frameId, reference, at, capture, held);
+ }
+ 
+ const jpegCaps = {
+@@ -2819,7 +2889,7 @@ self.onmessage = (e) => {
+   if (m.type === 'decodeStats') { postDecodeStats(); return; }
+   if (m.type === 'chunk') {
+     // Not ready yet; the page will resend a keyframe.
+-    decodeChunk(m.key, m.data, m.timestamp, m.frameId, m.reference, m.at, m.capture);
++    decodeChunk(m.key, m.data, m.timestamp, m.frameId, m.reference, m.at, m.capture, m.held);
+     return;
+   }
+   if (m.type === 'wireIn') {
+@@ -2893,7 +2963,7 @@ self.onmessage = (e) => {
+   }
+   // Fallback: a main-thread-decoded frame transferred in.
+   if (m.frame) {
+-    present(m.frame, m.at, m.capture);
++    present(m.frame, m.at, m.capture, m.held);
+     ack();
+   }
+ };`;
+@@ -3137,6 +3207,10 @@ function updateVideoDivert(force?: boolean): void {
+   // The striped flag is part of the state: a full-frame divert rolling into
+   // JPEG's keeps `on` but changes the ack source and the sink upkeep.
+   if (on === videoDivertOn && striped === videoDivertStriped && !force) return;
++  // What the page still holds for the A/V sync goes on now, the way it came,
++  // as messages already on their way to the page do: held past the switch, it
++  // would reach a decoder behind what the socket worker diverts from now on.
++  if (on && !videoDivertOn && pageSocketHold) pageSocketHold.drain();
+   videoDivertOn = on;
+   videoDivertStriped = striped;
+   window.videoDivertOn = on;
+@@ -3263,7 +3337,7 @@ function ensureVideoWorker(): boolean {
+         return;
+       }
+       if (m.type === 'captured') {
+-        noteStamp(m.timestamp, NaN, m.capture);
++        noteStamp(m.timestamp, NaN, m.capture, m.held);
+         return;
+       }
+       if (m.type === 'decodeFacts') {
+@@ -3474,7 +3548,7 @@ function presentFrameToWorker(frame: VideoFrame): boolean {
+   }
+   try {
+     const stamp = takeStamp(frame.timestamp);
+-    videoWorker!.postMessage({ frame, at: stamp.arrival, capture: stamp.capture }, [frame]);
++    videoWorker!.postMessage({ frame, at: stamp.arrival, capture: stamp.capture, held: stamp.held }, [frame]);
+     videoWorkerInFlight++;
+   }
+   catch (e) { try { frame.close(); } catch (_) {} deactivateVideoWorker(); return true; }
+@@ -3522,9 +3596,10 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
+  * @param reference The id of the frame it predicts from.
+  * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
+  * @param capture When the server captured it, in ms on its clock; NaN for an untimed frame.
++ * @param held How long the A/V sync's hold on the picture held it, in ms.
+  * @returns True when handled there, false to fall back to main-thread decode.
+  */
+-function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: number, codec: string, frameId: number, reference: number, arrival: number, capture: number): boolean {
++function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: number, codec: string, frameId: number, reference: number, arrival: number, capture: number, held: number): boolean {
+   if (workerDecodeFailed) return false;
+   if (!ensureVideoWorker()) return false;
+   if (!activateWorkerSinkDisplay()) return false;
+@@ -3541,7 +3616,7 @@ function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: n
+     if (!isKey) requestKeyframe();
+   }
+   const data = framed ? annexbToAvcc(new Uint8Array(dataBuf)).buffer : dataBuf;
+-  try { videoWorker!.postMessage({ type: 'chunk', key: isKey, data: data, timestamp: chunkStamp(), frameId: frameId, reference: reference, at: arrival, capture: capture }, [data]); }
++  try { videoWorker!.postMessage({ type: 'chunk', key: isKey, data: data, timestamp: chunkStamp(), frameId: frameId, reference: reference, at: arrival, capture: capture, held: held }, [data]); }
+   catch (e) { return false; }
+   if (!streamStarted) startStream();
+   return true;
+@@ -4811,7 +4886,7 @@ self.onmessage = (e) => {
+   }
+   if (m.type === 'commit') {
+     if (!back) return;
+-    createImageBitmap(back).then((bitmap) => { self.postMessage({ type: 'frame', bitmap: bitmap, at: m.at, capture: m.capture }, [bitmap]); }).catch(() => {});
++    createImageBitmap(back).then((bitmap) => { self.postMessage({ type: 'frame', bitmap: bitmap, at: m.at, capture: m.capture, held: m.held }, [bitmap]); }).catch(() => {});
+     return;
+   }
+ };
+@@ -4845,12 +4920,12 @@ function ensureStripeWorker(): boolean {
+   }
+   console.info('[Selkies] JPEG stripes: compositing on an OffscreenCanvas in a worker.');
+   stripeWorker.onerror = (): void => deactivateStripeWorker();
+-  stripeWorker.onmessage = (ev: MessageEvent<{ type: string; bitmap: ImageBitmap; at: number; capture: number } | null>): void => {
++  stripeWorker.onmessage = (ev: MessageEvent<{ type: string; bitmap: ImageBitmap; at: number; capture: number; held: number } | null>): void => {
+     const m = ev.data;
+     if (!m || m.type !== 'frame') return;
+     if (canvasContext && canvas && canvas.width > 0 && canvas.height > 0) {
+       try { canvasContext.drawImage(m.bitmap, 0, 0); } catch (err) { /* ignore */ }
+-      if (streamStats.open || m.capture >= 0) pageShown.drawn(m.at, m.capture);
++      if (streamStats.open || m.capture >= 0) pageShown.drawn(m.at, m.capture, m.held);
+     }
+     try { m.bitmap.close(); } catch (err) { /* ignore */ }
+   };
+@@ -4899,28 +4974,37 @@ function stripeCompositeDraw(stripe: StripeImage, yPos: number): void {
+  * what `window.fps` reports for it. While the stats are open the composite is
+  * dated by the arrival of its newest stripe (`compositeArrival`), and where
+  * the server times its stripes it carries the newest one's capture
+- * (`compositeCapture`).
++ * (`compositeCapture`) and the wait the A/V sync's hold gave that stripe
++ * (`compositeHeld`). The frame it is acked as is dated less the wait its
++ * stripes had (`stripePendingHeld`), which the server takes off the round
++ * trip with the rest of the time the id waited.
+  */
+ function stripeCompositePresent(): void {
+   frameCount++;
+   lastVideoOutputAt = performance.now();
+   lastPresentedVideoFrameId = stripePendingFrameId;
+-  lastPresentedVideoFrameAt = performance.now();
++  lastPresentedVideoFrameAt = performance.now() - stripePendingHeld;
+   const at = compositeArrival > 0 ? compositeArrival : NaN;
+   compositeArrival = -Infinity;
+   const capture = compositeCapture >= 0 ? compositeCapture : NaN;
+   compositeCapture = -Infinity;
++  const held = compositeHeld;
++  compositeHeld = 0;
+   if (stripeWorkerActive && stripeWorker) {
+-    try { stripeWorker.postMessage({ type: 'commit', at, capture }); } catch (e) { /* ignore */ }
++    try { stripeWorker.postMessage({ type: 'commit', at, capture, held }); } catch (e) { /* ignore */ }
+   } else if (canvasContext && canvas!.width > 0 && canvas!.height > 0) {
+     canvasContext.drawImage(stripeBackCanvas!, 0, 0);
+-    if (streamStats.open || capture >= 0) pageShown.drawn(at, capture);
++    if (streamStats.open || capture >= 0) pageShown.drawn(at, capture, held);
+   }
+ }
+ /** The arrival of the newest stripe in the composite being built, in epoch ms. */
+ let compositeArrival = -Infinity;
+ /** The capture of the newest stripe in the composite being built, in ms on the server's clock. */
+ let compositeCapture = -Infinity;
++/** How long the A/V sync's hold held the stripe whose capture the composite carries, in ms. */
++let compositeHeld = 0;
++/** How long the A/V sync's hold held the stripes of the frame the composite is acked as (`stripePendingFrameId`), in ms. */
++let stripePendingHeld = 0;
+ /** Newest JPEG-stripe frame id drawn per row offset, so older out-of-order stripes are skipped. */
+ let lastDrawnJpegStripeFrameId: Record<string, number> = {};
+ 
+@@ -5055,7 +5139,7 @@ function handleDecodedVncStripeFrame(yPos: number, frame: VideoFrame): void {
+     if (canvas && canvasContext && canvas.width > 0 && canvas.height > 0) {
+       canvasContext.drawImage(frame, 0, 0);
+       const stamp = takeStamp(frame.timestamp);
+-      if (streamStats.open || stamp.capture >= 0) pageShown.drawn(stamp.arrival, stamp.capture);
++      if (streamStats.open || stamp.capture >= 0) pageShown.drawn(stamp.arrival, stamp.capture, stamp.held);
+     }
+     try { frame.close(); } catch (e) {}
+   }
+@@ -6901,8 +6985,9 @@ function initWebsockets(): void {
+    * @param frameId
+    * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
+    * @param capture When the server captured it, in ms on its clock; NaN for an untimed stripe.
++   * @param held How long the A/V sync's hold on the picture held it, in ms.
+    */
+-  async function decodeAndQueueJpegStripe(startY: number, jpegData: ArrayBuffer, frameId: number, arrival: number, capture: number): Promise<void> {
++  async function decodeAndQueueJpegStripe(startY: number, jpegData: ArrayBuffer, frameId: number, arrival: number, capture: number, held: number): Promise<void> {
+     jpegStripeDecodesPending++;
+     try {
+       let route = jpegRoute;
+@@ -6922,7 +7007,7 @@ function initWebsockets(): void {
+           return;
+         }
+       }
+-      jpegStripeRenderQueue.push({ image: await JPEG_ROUTES[route](jpegData), startY, frameId, at: arrival, capture });
++      jpegStripeRenderQueue.push({ image: await JPEG_ROUTES[route](jpegData), startY, frameId, at: arrival, capture, held });
+       schedulePaintVideoFrame();
+     } catch (error) {
+       console.error('Error decoding JPEG stripe:', error, 'startY:', startY, 'dataLength:', jpegData.byteLength);
+@@ -7027,12 +7112,18 @@ function initWebsockets(): void {
+                   stripeCompositePresent();
+                   stripePendingDirty = false;
+                 }
+-                if (segFrameId !== undefined) stripePendingFrameId = segFrameId;
++                if (segFrameId !== undefined) {
++                  stripePendingFrameId = segFrameId;
++                  stripePendingHeld = segment.held;
++                }
+                 const stripeHeight = segment.image.displayHeight ?? segment.image.height;
+                 if (segment.startY + stripeHeight >= canvas.height) bottomDrawn = true;
+                 stripeCompositeDraw(segment.image, segment.startY);
+                 if (segment.at > compositeArrival) compositeArrival = segment.at;
+-                if (segment.capture > compositeCapture) compositeCapture = segment.capture;
++                if (segment.capture > compositeCapture) {
++                  compositeCapture = segment.capture;
++                  compositeHeld = segment.held;
++                }
+                 stripePendingDirty = true;
+               } else {
+                 try { segment.image.close!(); } catch (closeError) { /* ignore */ }
+@@ -7153,6 +7244,19 @@ let statsOn = false;
+ // ('timed'), which starts its sync.
+ const unwrapTimedMedia = ${unwrapTimedMedia.toString()};
+ let timedSeen = false;
++// What it diverts to the video worker waits first for the A/V sync's hold on
++// the picture (lib/picture-hold.ts), which the page sets ('hold'), and goes on
++// with how long it waited, down the port it was diverted to as it arrived.
++// Its ack is taken as it arrives, before the hold, as the bytes are counted:
++// the server reads the two together. A stripe acked as presented is dated
++// less the wait the video worker says it had. Either way the time an ack
++// says its id was held runs from the arrival, and the server takes it off the
++// round trip. What goes to the page the page holds itself.
++const createPictureHold = ${createPictureHold.toString()};
++const pictureHold = createPictureHold((item, held) => {
++  if (item.at || item.timed || held > 0) item.port.postMessage({ buffer: item.buffer, at: item.at, capture: item.capture, held, bytes: item.bytes }, [item.buffer]);
++  else item.port.postMessage(item.buffer, [item.buffer]);
++});
+ 
+ // Firefox takes each pong's payload off bufferedAmount, though a pong was
+ // never counted, and then refuses to take off a message larger than what is
+@@ -7259,11 +7363,15 @@ self.onmessage = (e) => {
+     videoPort = m.port;
+     videoPort.onmessage = (ev) => {
+       const pm = ev.data;
+-      if (pm && pm.presentedId !== undefined) { videoLastId = pm.presentedId; videoLastIdAt = performance.now(); }
++      if (pm && pm.presentedId !== undefined) { videoLastId = pm.presentedId; videoLastIdAt = performance.now() - pm.held; }
+     };
+     return;
+   }
+   if (m.type === 'videoState') {
++    // What waits for the hold goes on now, down the port it was diverted to,
++    // as what was already posted there does: held past the switch, it would
++    // reach a decoder behind what the page feeds it from now on.
++    if (videoDivert && !m.divert) pictureHold.drain();
+     videoDivert = !!m.divert;
+     videoAck = !!m.ack;
+     videoAckSource = m.ackSource || 'receive';
+@@ -7271,6 +7379,7 @@ self.onmessage = (e) => {
+     return;
+   }
+   if (m.type === 'stats') { statsOn = !!m.on; return; }
++  if (m.type === 'hold') { pictureHold.setHold(m.ms); return; }
+   if (m.type === 'videoAckReset') {
+     // The server's ids restart; the heartbeat must not repeat the old one.
+     videoLastId = -1; videoAckedId = -1; videoAckSentAt = 0;
+@@ -7320,6 +7429,8 @@ self.onmessage = (e) => {
+     ws.onclose = (ev) => {
+       self.postMessage({ type: 'close', code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
+       ws = null;
++      // What still waits for the hold belongs to the stream that ended.
++      pictureHold.clear();
+     };
+     ws.onmessage = (ev) => {
+       let d = ev.data;
+@@ -7348,13 +7459,15 @@ self.onmessage = (e) => {
+       if (videoPort && videoDivert && d instanceof ArrayBuffer && d.byteLength > 6) {
+         const t = new Uint8Array(d, 0, 1)[0];
+         if (t === 0x03 || (t === 0x04 && d.byteLength > 10)) {
++          const head = new Uint8Array(d, 2, 2);
++          const frameId = (head[0] << 8) | head[1];
+           if (videoAckSource === 'receive') {
+-            const head = new Uint8Array(d, 2, 2);
+-            videoLastId = (head[0] << 8) | head[1];
++            videoLastId = frameId;
+             videoLastIdAt = performance.now();
+           }
+-          if (at || timed) videoPort.postMessage({ buffer: d, at, capture, bytes }, [d]);
+-          else videoPort.postMessage(d, [d]);
++          // A wrapper's capture that could not be used holds nothing; its message
++          // still goes as a record, its size on the wire being more than its bytes.
++          pictureHold.take({ port: videoPort, buffer: d, at, capture, timed, bytes }, frameId, capture >= 0);
+           return;
+         }
+       }
+@@ -7578,6 +7691,16 @@ class WorkerWebSocket {
+     try { this._worker.postMessage({ type: 'stats', on: !!on }); } catch (e) { /* closing */ }
+   }
+ 
++  /**
++   * Sets the hold the worker holds each timed video message by before it
++   * goes on to be decoded, for the A/V sync (lib/picture-hold.ts).
++   * @param ms In ms, 0 for none.
++   * @returns
++   */
++  setPictureHold(ms: number): void {
++    try { this._worker.postMessage({ type: 'hold', ms }); } catch (e) { /* closing */ }
++  }
++
+   /**
+    * Forgets the frame id the worker acks, for a pipeline reset: the server's
+    * ids restart at zero, so the heartbeat must not keep repeating an id from
+@@ -8680,6 +8803,230 @@ class WorkerWebSocket {
+     }
+   };
+ 
++  /**
++   * Takes on one video message the page's hold handed on: a JPEG stripe to the
++   * JPEG decoder, a full frame to the worker's, the main or the per-stripe
++   * decoder the mode selects. Its header was checked as it arrived.
++   * @param video The message, its capture (NaN for an untimed one) and its arrival (NaN while the stats are shut).
++   * @param held How long the hold held it, in ms.
++   */
++  const handleVideoMessage = (video: HeldVideo, held: number): void => {
++    const { buffer: arrayBuffer, capture, arrival } = video;
++    const dataView = new DataView(arrayBuffer);
++    const dataTypeByte = dataView.getUint8(0);
++    if (dataTypeByte === 0x03) {
++      // The JPEG rung of the refusal ladder lands with its first stripe.
++      if (codecRefusalPending === 'jpeg') codecRefusalPending = null;
++
++      const jpegFrameId = dataView.getUint16(2, false);
++      stripeClock.note(jpegFrameId);
++      const stripe_y_start = dataView.getUint16(4, false);
++      const jpegDataBuffer = arrayBuffer.slice(JPEG_HEADER_BYTES);
++
++      const canProcessJpeg =
++        (!isSharedMode && isVideoPipelineActive && currentEncoderMode === 'jpeg') ||
++        (isSharedMode && currentEncoderMode === 'jpeg');
++
++      if (canProcessJpeg) {
++        if (jpegDataBuffer.byteLength === 0) return;
++        decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival, capture, held);
++      }
++      return;
++    }
++
++    const video_frame_type_byte = dataView.getUint8(1);
++    const vncFrameID = dataView.getUint16(2, false);
++    stripeClock.note(vncFrameID);
++    const vncStripeYStart = dataView.getUint16(4, false);
++    const stripeWidth = dataView.getUint16(6, false);
++    const stripeHeight = dataView.getUint16(8, false);
++    const referenceFrameId = dataView.getUint16(10, false);
++    const h264Payload = arrayBuffer.slice(FULL_FRAME_HEADER_BYTES);
++
++    // A shared viewer sends no SETTINGS, so the stream geometry is learned
++    // from the frame header itself; the canvas box the sinks mirror follows.
++    if (isSharedMode && stripeWidth > 0 && stripeHeight > 0 &&
++        (manual_width !== stripeWidth || manual_height !== stripeHeight)) {
++        manual_width = stripeWidth;
++        manual_height = stripeHeight;
++        console.log(`Shared mode: stream is ${manual_width}x${manual_height} (physical).`);
++        applyManualCanvasStyle(manual_width, manual_height, true);
++    }
++    // Terminal, not the fallback ladder: reloading cannot conjure a
++    // decoder, and a shared viewer has no JPEG pipeline to drop to.
++    if (isSharedMode && typeof VideoDecoder === 'undefined') {
++        if (!sharedDecoderUnavailableNoticed) {
++            sharedDecoderUnavailableNoticed = true;
++            console.error('Shared viewing needs WebCodecs VideoDecoder, which this browser lacks.');
++            if (statusDisplayElement) {
++                statusDisplayElement.textContent = 'This browser cannot decode the shared stream (no WebCodecs).';
++                statusDisplayElement.classList.remove('hidden');
++            }
++        }
++        return;
++    }
++
++    const isKeyFrame = wireFrameIsKey(video_frame_type_byte);
++    // A step of the refusal ladder lands with the new stream's first frame;
++    // the refused stream still in flight until then is dropped.
++    if (codecRefusalPending) {
++        if (wireCodecName(video_frame_type_byte) !== codecOfEncoder(codecRefusalPending)) return;
++        codecRefusalPending = null;
++    }
++
++    if (decodeInWorker && isVideoEncoder(currentEncoderMode) && (isSharedMode || isVideoPipelineActive)) {
++        if (h264Payload.byteLength === 0) return;
++        if (isKeyFrame) {
++            const keyCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
++            if (keyCodec !== workerKeyframeCodec) {
++                workerKeyframeCodec = keyCodec;
++            }
++        }
++        const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
++        if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival, capture, held)) {
++            return;
++        }
++    }
++
++    // The page decodes a full frame through its decoder at row 0, for a
++    // shared viewer exactly as for the primary.
++    const canProcessVncStripe =
++        isVideoEncoder(currentEncoderMode) &&
++        (isSharedMode || isVideoPipelineActive);
++
++    if (canProcessVncStripe) {
++        if (h264Payload.byteLength === 0) return;
++
++        let decoderInfo = vncStripeDecoders[vncStripeYStart];
++        const chunkType = isKeyFrame ? 'key' : 'delta';
++        const needKeyframe = !decoderInfo || !decoderInfo.hasReceivedKeyframe;
++        if (chunkType === 'delta' && needKeyframe) {
++            requestKeyframe();
++            return;
++        }
++        // A reframed row is rebuilt on a key frame whose parameter sets changed too.
++        const reframed = decoderInfo && decoderInfo.framed && isKeyFrame
++            && !sameBytes(avcDescription(new Uint8Array(h264Payload)), decoderInfo.description!);
++        if (!decoderInfo || decoderInfo.decoder.state === 'closed' || reframed ||
++            (decoderInfo.decoder.state === 'configured' && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight))) {
++
++            if(decoderInfo && decoderInfo.decoder.state !== 'closed') {
++                try { decoderInfo.decoder.close(); } catch(e) { console.warn("Error closing old VNC stripe decoder:", e); }
++            }
++
++            const newStripeDecoder = new VideoDecoder({
++                output: handleDecodedVncStripeFrame.bind(null, vncStripeYStart),
++                error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
++            });
++            if (vncStripeYStart === 0) pageGate.configured();
++            if (pagePace.cap !== null && !decodeInWorker && decoderInfo
++                && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
++                pagePace.reset();
++                followDecodePace(null);
++            }
++            const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
++            const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
++            const description = framed ? avcDescription(new Uint8Array(h264Payload)) : null;
++            const decoderConfig = decoderConfigFor({
++                codec: dynamicCodec,
++                codedWidth: stripeWidth,
++                codedHeight: stripeHeight,
++                optimizeForLatency: true,
++                colorSpace: decoderColorSpace(dynamicCodec, sessionFullRange),
++                ...(description ? { description } : {})
++            });
++            pageDecode.config = decoderConfig;
++            probePageHardware(decoderConfig);
++            vncStripeDecoders[vncStripeYStart] = {
++                decoder: newStripeDecoder,
++                pendingChunks: [],
++                width: stripeWidth,
++                height: stripeHeight,
++                framed: framed,
++                description: description,
++                hasReceivedKeyframe: false
++            };
++            decoderInfo = vncStripeDecoders[vncStripeYStart];
++
++            if (!firstConfigAskedAt) firstConfigAskedAt = performance.now();
++            supportedDecoderConfig(decoderConfig)
++                .then((config: VideoDecoderConfig | null): void | Promise<never> => {
++                    if (config) {
++                        return newStripeDecoder.configure(config);
++                    } else {
++                        // The catch below closes the decoder while the map entry still points at it.
++                        answerRefusedCodec(dynamicCodec, wireCodecName(video_frame_type_byte));
++                        const refusal: Error & { quiet?: boolean } = new Error(`config not supported: ${dynamicCodec}`);
++                        refusal.quiet = true;
++                        return Promise.reject(refusal);
++                    }
++                })
++                .then((): void => {
++                    processPendingChunksForStripe(vncStripeYStart);
++                })
++                .catch((e: Error & { quiet?: boolean }): void => {
++                    if (!e.quiet) console.error(`Error configuring VNC stripe decoder Y=${vncStripeYStart}:`, e);
++                    if (vncStripeDecoders[vncStripeYStart] && vncStripeDecoders[vncStripeYStart].decoder === newStripeDecoder) {
++                        try { if (newStripeDecoder.state !== 'closed') newStripeDecoder.close(); } catch (_) {}
++                        delete vncStripeDecoders[vncStripeYStart];
++                    }
++                });
++        }
++
++        if (decoderInfo) {
++            if (chunkType === 'delta' && !decoderInfo.hasReceivedKeyframe) {
++                requestKeyframe();
++                return;
++            }
++            if (chunkType === 'key') decoderInfo.hasReceivedKeyframe = true;
++            // A frame naming its reference is let go and named, so the encoder
++            // predicts past it; a key frame is asked for only where that cannot help.
++            const queued = decoderInfo.decoder.decodeQueueSize;
++            const decision = pageGate.decide(chunkType === 'key', vncFrameID, referenceFrameId, queued);
++            pagePace.decided(queued, decision === 'lost' || decision === 'overload');
++            if (decision === 'lost') {
++                sendLostFrame(vncFrameID);
++                return;
++            }
++            if (decision === 'no_key' || decision === 'overload') {
++                decoderInfo.hasReceivedKeyframe = false;
++                requestKeyframe();
++                return;
++            }
++            const chunkTimestamp = chunkStamp();
++            const chunkData = {
++                type: chunkType as EncodedVideoChunkType,
++                timestamp: chunkTimestamp,
++                data: decoderInfo.framed ? annexbToAvcc(new Uint8Array(h264Payload)) : h264Payload
++            };
++            noteStamp(chunkTimestamp, arrival, capture, held);
++            if (decoderInfo.decoder.state === "configured") {
++                const chunk = new EncodedVideoChunk(chunkData);
++                if (streamStats.open) pageDecode.starts.set(chunkTimestamp, performance.now());
++                try {
++                    decoderInfo.decoder.decode(chunk);
++                } catch (e) {
++                    initiateFallback(asError(e), `stripe_decode_Y=${vncStripeYStart}`);
++                }
++            } else if (decoderInfo.decoder.state === "unconfigured" || (decoderInfo.decoder.state as string) === "configuring") {
++                // A mismatched geometry is a straggler from the previous encoder
++                // mode; queued, it would fail later and trip the fallback reload.
++                if (decoderInfo.width && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
++                    console.warn(`Dropping stale stripe chunk for Y=${vncStripeYStart}: ${stripeWidth}x${stripeHeight} vs decoder ${decoderInfo.width}x${decoderInfo.height}.`);
++                    return;
++                }
++                decoderInfo.pendingChunks.push(chunkData);
++            } else {
++                 console.warn(`VNC stripe decoder for Y=${vncStripeYStart} in unexpected state: ${decoderInfo.decoder.state}. Dropping chunk.`);
++            }
++        }
++    }
++  };
++
++  /** The page's hold on the video it reads, for the A/V sync (lib/picture-hold.ts). */
++  const pageHold = createPictureHold<HeldVideo>(handleVideoMessage);
++  pageSocketHold = pageHold;
++
+   /**
+    * Dispatches one message from the server (see the module docblock for the
+    * framing): audio to the decode worker, JPEG stripes to the JPEG decoder,
+@@ -8688,7 +9035,9 @@ class WorkerWebSocket {
+    * on the page hands over is unwrapped first, as the socket's worker does,
+    * and dispatched as the message it wraps. Every video chunk clears the
+    * START_VIDEO watchdog and bumps `window.videoChunksReceived`, the "encoded
+-   * video ever arrived" signal the visibility probe reads.
++   * video ever arrived" signal the visibility probe reads, sets what the next
++   * frame ack names, and then waits for the A/V sync's hold on the picture
++   * (`pageSocketHold`) before `handleVideoMessage` takes it on.
+    * @param event
+    */
+   const __rawWsMessage = (event: SocketMessage): void => {
+@@ -8724,11 +9073,26 @@ class WorkerWebSocket {
+         if (startVideoWatchdogTimer !== null) {
+           clearStartVideoWatchdog();
+         }
+-      }
+-      if (isSharedMode && (dataTypeByte === 0x03 || dataTypeByte === 0x04)) {
+-        lastSharedVideoChunkTime = performance.now();
+-        sharedStallRecoveryAttempts = 0;
+-        sharedStallNextRecoveryTime = 0;
++        if (isSharedMode) {
++          lastSharedVideoChunkTime = performance.now();
++          sharedStallRecoveryAttempts = 0;
++          sharedStallNextRecoveryTime = 0;
++        }
++        if (arrayBuffer.byteLength < (dataTypeByte === 0x03 ? JPEG_HEADER_BYTES : FULL_FRAME_HEADER_BYTES)) return;
++        // The id the next ack names and when it arrived, before the hold: the
++        // server counts what this page received against the frame it names,
++        // and the ack takes the hold off the round trip with the rest of the
++        // time the id waited.
++        const frameId = dataView.getUint16(2, false);
++        if (!isSharedMode) {
++          lastReceivedVideoFrameId = frameId;
++          lastReceivedVideoFrameAt = performance.now();
++          // Full-frame video presents through sinks the page cannot count, so its
++          // rate is measured off the wire.
++          if (dataTypeByte === 0x04) uniqueWireFrameIdsThisPeriod.add(frameId);
++        }
++        pageHold.take({ buffer: arrayBuffer, capture, arrival }, frameId, capture >= 0);
++        return;
+       }
+ 
+       if (dataTypeByte === 1) {
+@@ -8751,226 +9115,6 @@ class WorkerWebSocket {
+           }
+         }
+ 
+-      } else if (dataTypeByte === 0x03) {
+-        const jpegHeaderLength = 6;
+-        if (arrayBuffer.byteLength < jpegHeaderLength) return;
+-        // The JPEG rung of the refusal ladder lands with its first stripe.
+-        if (codecRefusalPending === 'jpeg') codecRefusalPending = null;
+-
+-        const jpegFrameId = dataView.getUint16(2, false);
+-        stripeClock.note(jpegFrameId);
+-        if (!isSharedMode) { lastReceivedVideoFrameId = jpegFrameId; lastReceivedVideoFrameAt = performance.now(); }
+-        const stripe_y_start = dataView.getUint16(4, false);
+-        const jpegDataBuffer = arrayBuffer.slice(jpegHeaderLength);
+-
+-        const canProcessJpeg =
+-          (!isSharedMode && isVideoPipelineActive && currentEncoderMode === 'jpeg') ||
+-          (isSharedMode && currentEncoderMode === 'jpeg');
+-
+-        if (canProcessJpeg) {
+-          if (jpegDataBuffer.byteLength === 0) return;
+-          decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival, capture);
+-        }
+-
+-      } else if (dataTypeByte === 0x04) {
+-        const EXPECTED_HEADER_LENGTH = 12;
+-        if (arrayBuffer.byteLength < EXPECTED_HEADER_LENGTH) return;
+-
+-        const video_frame_type_byte = dataView.getUint8(1);
+-        const vncFrameID = dataView.getUint16(2, false);
+-        stripeClock.note(vncFrameID);
+-        if (!isSharedMode) {
+-            lastReceivedVideoFrameId = vncFrameID;
+-            lastReceivedVideoFrameAt = performance.now();
+-            // Full-frame video presents through sinks the page cannot count, so its
+-            // rate is measured off the wire.
+-            uniqueWireFrameIdsThisPeriod.add(lastReceivedVideoFrameId);
+-        }
+-        const vncStripeYStart = dataView.getUint16(4, false);
+-        const stripeWidth = dataView.getUint16(6, false);
+-        const stripeHeight = dataView.getUint16(8, false);
+-        const referenceFrameId = dataView.getUint16(10, false);
+-        const h264Payload = arrayBuffer.slice(EXPECTED_HEADER_LENGTH);
+-
+-        // A shared viewer sends no SETTINGS, so the stream geometry is learned
+-        // from the frame header itself; the canvas box the sinks mirror follows.
+-        if (isSharedMode && stripeWidth > 0 && stripeHeight > 0 &&
+-            (manual_width !== stripeWidth || manual_height !== stripeHeight)) {
+-            manual_width = stripeWidth;
+-            manual_height = stripeHeight;
+-            console.log(`Shared mode: stream is ${manual_width}x${manual_height} (physical).`);
+-            applyManualCanvasStyle(manual_width, manual_height, true);
+-        }
+-        // Terminal, not the fallback ladder: reloading cannot conjure a
+-        // decoder, and a shared viewer has no JPEG pipeline to drop to.
+-        if (isSharedMode && typeof VideoDecoder === 'undefined') {
+-            if (!sharedDecoderUnavailableNoticed) {
+-                sharedDecoderUnavailableNoticed = true;
+-                console.error('Shared viewing needs WebCodecs VideoDecoder, which this browser lacks.');
+-                if (statusDisplayElement) {
+-                    statusDisplayElement.textContent = 'This browser cannot decode the shared stream (no WebCodecs).';
+-                    statusDisplayElement.classList.remove('hidden');
+-                }
+-            }
+-            return;
+-        }
+-
+-        const isKeyFrame = wireFrameIsKey(video_frame_type_byte);
+-        // A step of the refusal ladder lands with the new stream's first frame;
+-        // the refused stream still in flight until then is dropped.
+-        if (codecRefusalPending) {
+-            if (wireCodecName(video_frame_type_byte) !== codecOfEncoder(codecRefusalPending)) return;
+-            codecRefusalPending = null;
+-        }
+-
+-        if (decodeInWorker && isVideoEncoder(currentEncoderMode) && (isSharedMode || isVideoPipelineActive)) {
+-            if (h264Payload.byteLength === 0) return;
+-            if (isKeyFrame) {
+-                const keyCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
+-                if (keyCodec !== workerKeyframeCodec) {
+-                    workerKeyframeCodec = keyCodec;
+-                }
+-            }
+-            const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
+-            if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival, capture)) {
+-                return;
+-            }
+-        }
+-
+-        // The page decodes a full frame through its decoder at row 0, for a
+-        // shared viewer exactly as for the primary.
+-        const canProcessVncStripe =
+-            isVideoEncoder(currentEncoderMode) &&
+-            (isSharedMode || isVideoPipelineActive);
+-
+-        if (canProcessVncStripe) {
+-            if (h264Payload.byteLength === 0) return;
+-
+-            let decoderInfo = vncStripeDecoders[vncStripeYStart];
+-            const chunkType = isKeyFrame ? 'key' : 'delta';
+-            const needKeyframe = !decoderInfo || !decoderInfo.hasReceivedKeyframe;
+-            if (chunkType === 'delta' && needKeyframe) {
+-                requestKeyframe();
+-                return;
+-            }
+-            // A reframed row is rebuilt on a key frame whose parameter sets changed too.
+-            const reframed = decoderInfo && decoderInfo.framed && isKeyFrame
+-                && !sameBytes(avcDescription(new Uint8Array(h264Payload)), decoderInfo.description!);
+-            if (!decoderInfo || decoderInfo.decoder.state === 'closed' || reframed ||
+-                (decoderInfo.decoder.state === 'configured' && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight))) {
+-
+-                if(decoderInfo && decoderInfo.decoder.state !== 'closed') {
+-                    try { decoderInfo.decoder.close(); } catch(e) { console.warn("Error closing old VNC stripe decoder:", e); }
+-                }
+-
+-                const newStripeDecoder = new VideoDecoder({
+-                    output: handleDecodedVncStripeFrame.bind(null, vncStripeYStart),
+-                    error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
+-                });
+-                if (vncStripeYStart === 0) pageGate.configured();
+-                if (pagePace.cap !== null && !decodeInWorker && decoderInfo
+-                    && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
+-                    pagePace.reset();
+-                    followDecodePace(null);
+-                }
+-                const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
+-                const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
+-                const description = framed ? avcDescription(new Uint8Array(h264Payload)) : null;
+-                const decoderConfig = decoderConfigFor({
+-                    codec: dynamicCodec,
+-                    codedWidth: stripeWidth,
+-                    codedHeight: stripeHeight,
+-                    optimizeForLatency: true,
+-                    colorSpace: decoderColorSpace(dynamicCodec, sessionFullRange),
+-                    ...(description ? { description } : {})
+-                });
+-                pageDecode.config = decoderConfig;
+-                probePageHardware(decoderConfig);
+-                vncStripeDecoders[vncStripeYStart] = {
+-                    decoder: newStripeDecoder,
+-                    pendingChunks: [],
+-                    width: stripeWidth,
+-                    height: stripeHeight,
+-                    framed: framed,
+-                    description: description,
+-                    hasReceivedKeyframe: false
+-                };
+-                decoderInfo = vncStripeDecoders[vncStripeYStart];
+-
+-                if (!firstConfigAskedAt) firstConfigAskedAt = performance.now();
+-                supportedDecoderConfig(decoderConfig)
+-                    .then((config: VideoDecoderConfig | null): void | Promise<never> => {
+-                        if (config) {
+-                            return newStripeDecoder.configure(config);
+-                        } else {
+-                            // The catch below closes the decoder while the map entry still points at it.
+-                            answerRefusedCodec(dynamicCodec, wireCodecName(video_frame_type_byte));
+-                            const refusal: Error & { quiet?: boolean } = new Error(`config not supported: ${dynamicCodec}`);
+-                            refusal.quiet = true;
+-                            return Promise.reject(refusal);
+-                        }
+-                    })
+-                    .then((): void => {
+-                        processPendingChunksForStripe(vncStripeYStart);
+-                    })
+-                    .catch((e: Error & { quiet?: boolean }): void => {
+-                        if (!e.quiet) console.error(`Error configuring VNC stripe decoder Y=${vncStripeYStart}:`, e);
+-                        if (vncStripeDecoders[vncStripeYStart] && vncStripeDecoders[vncStripeYStart].decoder === newStripeDecoder) {
+-                            try { if (newStripeDecoder.state !== 'closed') newStripeDecoder.close(); } catch (_) {}
+-                            delete vncStripeDecoders[vncStripeYStart];
+-                        }
+-                    });
+-            }
+-
+-            if (decoderInfo) {
+-                if (chunkType === 'delta' && !decoderInfo.hasReceivedKeyframe) {
+-                    requestKeyframe();
+-                    return;
+-                }
+-                if (chunkType === 'key') decoderInfo.hasReceivedKeyframe = true;
+-                // A frame naming its reference is let go and named, so the encoder
+-                // predicts past it; a key frame is asked for only where that cannot help.
+-                const queued = decoderInfo.decoder.decodeQueueSize;
+-                const decision = pageGate.decide(chunkType === 'key', vncFrameID, referenceFrameId, queued);
+-                pagePace.decided(queued, decision === 'lost' || decision === 'overload');
+-                if (decision === 'lost') {
+-                    sendLostFrame(vncFrameID);
+-                    return;
+-                }
+-                if (decision === 'no_key' || decision === 'overload') {
+-                    decoderInfo.hasReceivedKeyframe = false;
+-                    requestKeyframe();
+-                    return;
+-                }
+-                const chunkTimestamp = chunkStamp();
+-                const chunkData = {
+-                    type: chunkType as EncodedVideoChunkType,
+-                    timestamp: chunkTimestamp,
+-                    data: decoderInfo.framed ? annexbToAvcc(new Uint8Array(h264Payload)) : h264Payload
+-                };
+-                noteStamp(chunkTimestamp, arrival, capture);
+-                if (decoderInfo.decoder.state === "configured") {
+-                    const chunk = new EncodedVideoChunk(chunkData);
+-                    if (streamStats.open) pageDecode.starts.set(chunkTimestamp, performance.now());
+-                    try {
+-                        decoderInfo.decoder.decode(chunk);
+-                    } catch (e) {
+-                        initiateFallback(asError(e), `stripe_decode_Y=${vncStripeYStart}`);
+-                    }
+-                } else if (decoderInfo.decoder.state === "unconfigured" || (decoderInfo.decoder.state as string) === "configuring") {
+-                    // A mismatched geometry is a straggler from the previous encoder
+-                    // mode; queued, it would fail later and trip the fallback reload.
+-                    if (decoderInfo.width && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
+-                        console.warn(`Dropping stale stripe chunk for Y=${vncStripeYStart}: ${stripeWidth}x${stripeHeight} vs decoder ${decoderInfo.width}x${decoderInfo.height}.`);
+-                        return;
+-                    }
+-                    decoderInfo.pendingChunks.push(chunkData);
+-                } else {
+-                     console.warn(`VNC stripe decoder for Y=${vncStripeYStart} in unexpected state: ${decoderInfo.decoder.state}. Dropping chunk.`);
+-                }
+-            }
+-        }
+-
+       } else {
+         console.warn('Unknown binary data payload type received:', dataTypeByte);
+       }
+@@ -9778,6 +9922,8 @@ class WorkerWebSocket {
+   const onSocketClose = (event: SocketClose): void => {
+     console.log('[websockets] Connection closed', event);
+     endAvSync();
++    // The video still held for the sync belongs to the stream that ended.
++    pageHold.clear();
+     pageVisibilityWanted = false;
+     streamStats.disconnected();
+     // No renewal will come; a rumble playing stops now rather than at its lease.

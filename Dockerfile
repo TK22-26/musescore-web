@@ -127,7 +127,8 @@ LABEL \
 #   each frame adds.
 # - Sound kept in time with the picture (SELKIES_AV_SYNC, a setting of the
 #   patched Selkies below): the page holds playback sound back by as much as
-#   the picture arrives later, so the score's cursor and what is heard agree.
+#   the picture arrives later, or the picture by as much as the sound does
+#   (up to 50 ms), so the score's cursor and what is heard agree.
 # - Links MuseScore opens go to musescore-web-open-url ($BROWSER), which shows
 #   them for the user's own browser and completes MuseScore sign-in; xdg-open
 #   stays disabled by HARDEN_DESKTOP and the image has no web browser.

@@ -96,14 +96,13 @@ await run.run(async (browser) => {
   const analysis = analyse(raw, { bars, baselineEnd });
   analysis.gate = GATE;
   analysis.metrics.browser = run.result.browserVersion;
-  // the lip sync's state at the end of playback, and the range of delays it held during it
+  // the lip sync's state at the end of playback, and the range of the sound's delay and of the
+  // picture's hold during it (one of them is 0 at any time)
   const synced = raw.avSync.filter((s) => !s.missing && s.t >= baselineEnd);
   const last = raw.avSync[raw.avSync.length - 1] ?? { missing: true };
-  analysis.metrics.lipSync = {
-    last,
-    delayMs: synced.length === 0 ? null
-      : { min: Math.min(...synced.map((s) => s.delayMs)), max: Math.max(...synced.map((s) => s.delayMs)) },
-  };
+  const range = (name) => (synced.length === 0 ? null
+    : { min: Math.min(...synced.map((s) => s[name])), max: Math.max(...synced.map((s) => s[name])) });
+  analysis.metrics.lipSync = { last, delayMs: range('delayMs'), holdMs: range('holdMs') };
   if (last.missing || last.requested !== true || last.active !== true) {
     analysis.passed = false;
     analysis.problems.push(`the page's lip sync was not on at the end of playback: ${JSON.stringify(last)}`);
