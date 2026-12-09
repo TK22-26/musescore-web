@@ -117,7 +117,8 @@ readonly APP_LOGS=/scores/smoke/out/logs
 in_instance_detached() {
     local id="$1" name="$2"; shift 2
     # shellcheck disable=SC2016 # $1 and $@ are the inner shell's
-    docker exec -d -u abc "${CONTAINER}" sh -c 'log="$1"; shift; exec "$@" >> "${log}" 2>&1' sh         "${APP_LOGS}/${name}.log" python3 -I "${TOOL}" exec "${id}" "$@"
+    docker exec -d -u abc "${CONTAINER}" sh -c 'log="$1"; shift; exec "$@" >> "${log}" 2>&1' sh \
+        "${APP_LOGS}/${name}.log" python3 -I "${TOOL}" exec "${id}" "$@"
 }
 # the MuseScore process of instance ID (fails while there is none)
 musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_BIN}" | tail -1 | grep -E '^[0-9]+$'; }
@@ -646,8 +647,12 @@ browser_status=0
 wait "${BROWSER_PID}" || browser_status=$?
 BROWSER_PID=""
 sudo python3 -I "${REPO}/tests/cpu_usage.py" snapshot "${OUT}/cpu-avsync-after.json"
-python3 -I "${REPO}/tests/cpu_usage.py" report "${OUT}/cpu-avsync-before.json" "${OUT}/cpu-avsync-after.json"     > "${OUT}/av-sync-cpu.txt" 2>&1
-log "CPU while playing: $(head -1 "${OUT}/av-sync-cpu.txt"); the busiest: $(sed -n '4,9p' "${OUT}/av-sync-cpu.txt"     | awk '{inst = substr($0, 23, 8); sub(/ +$/, "", inst); printf "%s%s%s %s%%", sep, substr($0, 33),         (inst == "-" ? "" : " [" inst "]"), $1; sep = ", "}')"
+python3 -I "${REPO}/tests/cpu_usage.py" report "${OUT}/cpu-avsync-before.json" "${OUT}/cpu-avsync-after.json" \
+    > "${OUT}/av-sync-cpu.txt" 2>&1
+# the report's rows: share, pid, instance (columns 23 to 30), process (from column 33)
+log "CPU while playing: $(head -1 "${OUT}/av-sync-cpu.txt"); the busiest: $(sed -n '4,9p' "${OUT}/av-sync-cpu.txt" \
+    | awk '{inst = substr($0, 23, 8); sub(/ +$/, "", inst); printf "%s%s%s %s%%", sep, substr($0, 33),
+        (inst == "-" ? "" : " [" inst "]"), $1; sep = ", "}')"
 (( browser_status == 0 )) \
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
 pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
