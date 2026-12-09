@@ -118,13 +118,32 @@ export class BrowserRun {
     }
   }
 
-  // Wait until the page is on an instance's address and the stream shows the
-  // application; return the instance id.
+  // Wait until the page owns an instance and the stream shows the application;
+  // return the instance id.
+  //
+  // The id is the one of the document whose tab guard published that it owns its
+  // instance (<html data-msw-instance="owned">), read in that same document. Until
+  // the guard has decided, the address is no answer: a duplicated tab starts on the
+  // first tab's address and is sent on to a MuseScore of its own only once the
+  // guard has found the first tab's lock held. waitForFunction follows the page
+  // through those navigations.
   async waitForInstance(page, name) {
-    await page.waitForURL((u) => INSTANCE_PATH.test(new URL(u).pathname), { timeout: 120_000 });
-    const id = new URL(page.url()).pathname.match(INSTANCE_PATH)[1];
+    const owned = await page.waitForFunction(
+      () => document.documentElement.dataset.mswInstance === 'owned' && location.pathname,
+      null, { timeout: 120_000 });
+    const pathname = await owned.jsonValue();
+    await owned.dispose();
+    const match = INSTANCE_PATH.exec(pathname);
+    if (match === null) {
+      throw new Error(`${name}: the tab guard owns an instance on ${pathname}, which is no instance's address`);
+    }
+    const id = match[1];
     await page.waitForSelector('canvas, video', { state: 'attached', timeout: 60_000 });
     await this.waitForRender(page, name);
+    const now = INSTANCE_PATH.exec(new URL(page.url()).pathname);
+    if (now === null || now[1] !== id) {
+      throw new Error(`${name}: the page left instance ${id} for ${page.url()} after its guard owned it`);
+    }
     this.result.pages[name].instance = id;
     return id;
   }

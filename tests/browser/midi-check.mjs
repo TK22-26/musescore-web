@@ -34,8 +34,6 @@ await run.run(async (browser) => {
   if (await run.waitForInstance(page, 'midi') !== id) {
     throw new Error(`the page left instance ${id}`);
   }
-  await page.waitForFunction(() => document.documentElement.dataset.mswInstance === 'owned', null,
-    { timeout: 30_000 });
 
   const before = await bridgeState(page);
   const askedEarly = await page.evaluate(() => window.__mswTestKeyboard.requests.length);
