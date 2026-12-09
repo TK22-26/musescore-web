@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:49:45 -0500
+Subject: [PATCH 09/10] fix(web): Take bare and unstamped media on a synced
+ connection, and count timed messages whole
+
+A server with av_sync on sends a frame it has no capture instant for bare,
+so one connection carries timed and bare messages both. A bare one already
+went its way untimed and stays out of the lags; the docblocks now say so.
+
+A wrapper whose capture is at or before the clock's origin is a protocol
+error, but the message inside it is whole: unwrapTimedMedia hands it back
+with the fault named and no capture, and the reader logs it and handles the
+message untimed instead of dropping it. A wrapper that breaks the framing
+is still dropped.
+
+The server counts a timed message at its size on the wire, prefix included,
+and so does every count here now. The socket worker's received count, which
+each frame ack carries, and the page-held socket's already read the message
+whole; the stats now do too, from the size the socket worker passes beside
+an unwrapped message to the page and the video worker, and from the
+message as read where the page unwraps it.
+
+The audits drive a capture at and before the clock's origin, bare and timed
+media on one connection, the size each route passes on, the ack's count, and
+the video worker's stats counting a timed message whole.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/av_sync_audit.ts             | 14 +++--
+ tests/tools/socket_worker_audio_audit.ts | 41 +++++++++++++--
+ tests/tools/track_generator_probe.ts     | 17 +++++-
+ web/selkies-web-core/lib/av-sync.ts      | 48 ++++++++++-------
+ web/selkies-web-core/selkies-ws-core.ts  | 66 ++++++++++++++----------
+ 5 files changed, 134 insertions(+), 52 deletions(-)
+
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+index e9cb00e0..7634381d 100644
+--- a/tests/tools/av_sync_audit.ts
++++ b/tests/tools/av_sync_audit.ts
+@@ -10,7 +10,9 @@
+  *
+  * A timed message unwraps to the message the server would have sent bare and
+  * its capture in ms, exact to the microsecond at any uptime, and every way the
+- * framing can break is refused with what broke it rather than guessed past. The
++ * framing can break is refused with what broke it rather than guessed past,
++ * while a capture at or before the clock's origin hands the whole message back
++ * with the fault named and no capture. The
+  * controller raises the delay by the skew where the picture runs behind the
+  * sound, holds it while the picture's lag jitters by a refresh either way, and
+  * also while its median steps by one, lowers it only once the picture has
+@@ -53,7 +55,8 @@ function timed(captureNs: bigint, inner: number[]): ArrayBuffer {
+ 
+ // The framing.
+ const audio = unwrapTimedMedia(timed(5_000_000_123_456_789n, [0x01, 0x00, 0xfc, 0x01]));
+-check('a timed audio message unwraps to the bare message', 'inner' in audio && Array.from(new Uint8Array(audio.inner)).join() === '1,0,252,1',
++check('a timed audio message unwraps to the bare message, with no fault', 'inner' in audio
++  && Array.from(new Uint8Array(audio.inner)).join() === '1,0,252,1' && audio.fault === null,
+   'inner' in audio ? Array.from(new Uint8Array(audio.inner)) : audio);
+ check('its capture is in ms, exact to the microsecond past 2^53 ns', 'capture' in audio && audio.capture === 5_000_000_123.456,
+   'capture' in audio ? audio.capture : audio);
+@@ -74,12 +77,17 @@ const refusals: [string, ArrayBuffer][] = [
+   ['padding', timed(1n, [0x07, 0])],
+   ['a gzipped control text', timed(1n, [0x05, 0x1f, 0x8b])],
+   ['a timed message inside a timed message', timed(1n, [0x08, 0, 0, 0, 0, 0, 0, 0, 1, 0x01, 0x00])],
+-  ['a capture before the clock\'s origin', timed(-1n, [0x01, 0x00, 0xfc])],
+ ];
+ for (const [what, bytes] of refusals) {
+   const got = unwrapTimedMedia(bytes);
+   check(`${what} is malformed, said and not guessed past`, 'malformed' in got && !('inner' in got), got);
+ }
++for (const [what, ns] of [['at the clock\'s origin', 0n], ['before it', -1n]] as const) {
++  const got = unwrapTimedMedia(timed(ns, [0x01, 0x00, 0xfc]));
++  check(`a capture ${what} is a fault, said, and the message it wraps comes back whole with no capture`,
++    'inner' in got && Array.from(new Uint8Array(got.inner)).join() === '1,0,252' && Number.isNaN(got.capture)
++    && typeof got.fault === 'string' && got.fault.includes(String(ns)), got);
++}
+ 
+ check('the median of an odd count is its middle', median([5, 1, 3]) === 3);
+ check('the median of an even count is the mean of its middle two', median([4, 1, 3, 2]) === 2.5);
+diff --git a/tests/tools/socket_worker_audio_audit.ts b/tests/tools/socket_worker_audio_audit.ts
+index 026404fe..20034c22 100644
+--- a/tests/tools/socket_worker_audio_audit.ts
++++ b/tests/tools/socket_worker_audio_audit.ts
+@@ -14,8 +14,11 @@
+  * page. A timed message (0x08) takes the route of the message it wraps,
+  * unwrapped and with its capture in ms beside it: audio down the decoder's
+  * port, video down the video worker's while it decodes, anything else to the
+- * page. The page is told of the connection's first, once. A malformed one is
+- * logged and goes nowhere.
++ * page. The page is told of the connection's first, once. A connection that
++ * carries timed and bare messages both takes each as it came. A malformed one
++ * is logged and goes nowhere; one whose capture is at or before the clock's
++ * origin is logged and its message routed untimed. Every byte count takes a
++ * timed message whole, as the server counts it.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+@@ -33,13 +36,15 @@ function check(label: string, ok: boolean, detail: unknown = ''): void {
+   console.log(`${ok ? 'PASS' : 'FAIL'}  [socket-worker-audio] ${label}  ${JSON.stringify(detail)}`);
+ }
+ 
+-/** The worker's socket, as far as the audit drives it. */
++/** The worker's socket, as far as the audit drives it: it keeps what is sent. */
+ class FakeWebSocket {
+   static last: FakeWebSocket | null = null;
+   readyState = 1;
++  bufferedAmount = 0;
++  sent: unknown[] = [];
+   onmessage: ((event: { data: unknown }) => void) | null = null;
+   constructor() { FakeWebSocket.last = this; }
+-  send(): void {}
++  send(d: unknown): void { this.sent.push(d); }
+   close(): void {}
+ }
+ Object.assign(globalThis, { WebSocket: FakeWebSocket });
+@@ -52,6 +57,13 @@ post(scope, { type: 'audioPort', port: { postMessage: (m: unknown) => toDecoder.
+ post(scope, { type: 'open', url: 'ws://stub', primary: true });
+ const socket = FakeWebSocket.last;
+ if (!socket?.onmessage) throw new Error('the worker opened no socket');
++// What the socket handed over, in bytes, each message whole.
++let delivered = 0;
++const read = socket.onmessage;
++socket.onmessage = (event): void => {
++  if (event.data instanceof ArrayBuffer) delivered += event.data.byteLength;
++  read(event);
++};
+ const sent = [[0x01, 0x00, 0xfc, 0x01, 0x02], [0x01, 0x00, 0xfc, 0x03], [0x01, 0x80]];
+ for (const bytes of sent) socket.onmessage({ data: new Uint8Array(bytes).buffer });
+ const got = toDecoder.map((m) => (m.buffer instanceof ArrayBuffer ? Array.from(new Uint8Array(m.buffer)) : null));
+@@ -91,6 +103,27 @@ check("a timed frame goes down the video worker's port unwrapped, with its captu
+   toVideo.length === 1 && JSON.stringify(bytesOf(toVideo[0], 'buffer')) === JSON.stringify(frame) && toVideo[0].capture === 4, toVideo);
+ const told = toPage.filter((m) => m.type === 'timed').length;
+ check("the page is told of the connection's first timed message, once", told === 1, told);
++check('a timed frame and a timed stripe carry their whole size on the wire',
++  toVideo[0].bytes === 9 + frame.length && page?.bytes === 9 + stripe.length, { video: toVideo[0].bytes, page: page?.bytes });
++const bareFrame = [0x04, 0x01, 0x00, 0x08, 0, 0, 0x07, 0x80, 0x04, 0x38, 0, 0x08, 0xbb];
++socket.onmessage({ data: new Uint8Array(bareFrame).buffer });
++socket.onmessage({ data: new Uint8Array([0x01, 0x00, 0xfc, 0x06]).buffer });
++const bare = toDecoder[toDecoder.length - 1];
++check('a bare frame and bare audio on the same connection go their ways untimed',
++  toVideo.length === 2 && toVideo[1] instanceof ArrayBuffer && Number.isNaN(bare.capture)
++  && JSON.stringify(bytesOf(bare, 'buffer')) === JSON.stringify([0x01, 0x00, 0xfc, 0x06]), { video: toVideo[1], audio: bare });
++const faults: unknown[][] = [];
++const logFault = console.error;
++console.error = (...args: unknown[]): void => { faults.push(args); };
++socket.onmessage({ data: timed(0n, [0x01, 0x00, 0xfc, 0x09]) });
++console.error = logFault;
++const unstamped = toDecoder[toDecoder.length - 1];
++check('a capture at the clock\'s origin is logged and its audio goes down the decoder\'s port untimed',
++  faults.length === 1 && Number.isNaN(unstamped.capture)
++  && JSON.stringify(bytesOf(unstamped, 'buffer')) === JSON.stringify([0x01, 0x00, 0xfc, 0x09]), faults);
++post(scope, { type: 'send', data: 'CLIENT_FRAME_ACK 1 0 0' });
++const ack = socket.sent.find((d): d is string => typeof d === 'string' && d.startsWith('CLIENT_FRAME_ACK '));
++check('the count each ack carries takes a timed message whole', ack?.split(' ').pop() === String(delivered), { ack, delivered });
+ const errors: unknown[][] = [];
+ const logError = console.error;
+ console.error = (...args: unknown[]): void => { errors.push(args); };
+diff --git a/tests/tools/track_generator_probe.ts b/tests/tools/track_generator_probe.ts
+index 32822a68..d0600476 100644
+--- a/tests/tools/track_generator_probe.ts
++++ b/tests/tools/track_generator_probe.ts
+@@ -24,7 +24,9 @@
+  * reports: a thread that keeps up draws every frame at once, one still busy
+  * with its last draw draws only the newest of what arrived, once the work
+  * queued ahead of it has run, and every frame is closed exactly once, drawn or
+- * not.
++ * not. The bytes its stats count are those that came on the wire, a timed
++ * message (lib/av-sync.ts) whole though only the message inside it is handed
++ * over.
+  * @module
+  */
+ import { join } from 'node:path';
+@@ -40,6 +42,7 @@ interface WorkerMessage {
+     track?: object;
+     jpegDecode?: boolean;
+     shown?: { presented: number; superseded: number };
++    bytes?: number;
+ }
+ 
+ /** One `postMessage` of the video worker. */
+@@ -276,5 +279,17 @@ check('a worker without one says so instead of throwing',
+       noProcessor.posts.some((m) => m && m.type === 'track_unsupported'),
+       noProcessor.posts.map((m) => m && m.type));
+ 
++// The worker's realm takes the audit's buffers as its own, as a transfer would.
++const counted = runWorker({ withGenerator: false, globals: { ArrayBuffer } });
++const wire: { onmessage: Handler } = { onmessage: null };
++counted.onmessage!({ data: { type: 'statsOpen', open: true } });
++counted.onmessage!({ data: { type: 'wireIn', port: wire, gen: 1 } });
++wire.onmessage!({ data: { buffer: new ArrayBuffer(10), at: 1, capture: 5, bytes: 19 } });
++wire.onmessage!({ data: new ArrayBuffer(7) });
++counted.onmessage!({ data: { type: 'decodeStats' } });
++const tally = counted.posts.filter((p) => p.msg && p.msg.type === 'decodeStats').pop();
++check('the stats count a timed message whole and a bare one as it came',
++      tally && tally.msg.bytes === 19 + 7, tally && tally.msg.bytes);
++
+ console.log(`[track-generator] ${passed}/${passed + failed} passed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+index 1e50284c..f3db9292 100644
+--- a/web/selkies-web-core/lib/av-sync.ts
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -22,18 +22,25 @@
+  * run) sends `_avsync,1` on the first `server_settings` of a connection that
+  * names `av_sync` true, and the sync starts at the first timed message that
+  * comes back. The server then wraps every `0x01`, `0x03` and `0x04`
+- * message to that page as `[0x08][i64 capture ns, big-endian][the message,
+- * its own opcode first]`: the instant, on the server's CLOCK_MONOTONIC, a
+- * video frame was captured (every stripe of a frame carries the frame's), or
+- * an audio frame's first sample was, or a quiet mark's silence began. The
++ * message it has a capture instant for to that page as `[0x08][i64 capture
++ * ns, big-endian][the message, its own opcode first]`: the instant, on the
++ * server's CLOCK_MONOTONIC, a video frame was captured (every stripe of a
++ * frame carries the frame's), or an audio frame's first sample was, or a
++ * quiet mark's silence began. One it has none for comes bare, so a connection
++ * carries both: a bare message is played or shown as without the sync and is
++ * absent from the lags, neither counted as zero nor filled in. A timed
+  * message is unwrapped where it is first read (`unwrapTimedMedia`, in the
+  * socket's worker or on the page) and handled as before, its capture
+  * travelling beside it, in ms, to wherever its picture or sound leaves the
+- * page. A malformed one is a protocol error, logged and dropped; nothing is
+- * guessed in its place. The server's clock is not the page's, so every lag
+- * below is page time less capture time, offset by the same unknown distance
+- * between the two clocks, which cancels where a video lag is compared with an
+- * audio lag. Only that difference is ever acted on.
++ * page. A wrapper that breaks the framing is a protocol error, logged and
++ * dropped; one whose capture is at or before the clock's origin is one too,
++ * logged, and the whole message it wraps is handled untimed. Nothing is
++ * guessed in place of a capture. Every byte count (the stream stats, the
++ * count each frame ack carries) takes a timed message whole, its prefix
++ * included, as the server counts it. The server's clock is not the page's,
++ * so every lag below is page time less capture time, offset by the same
++ * unknown distance between the two clocks, which cancels where a video lag
++ * is compared with an audio lag. Only that difference is ever acted on.
+  *
+  * Video lag: the epoch time a frame leaves the page for the screen, less its
+  * capture. A `<video>` sink reports when the frame is expected to be visible
+@@ -77,8 +84,10 @@ import type { Line } from './line-fit.ts';
+ export interface TimedMedia {
+   /** The message, its own opcode first. */
+   inner: ArrayBuffer;
+-  /** The capture instant on the server's monotonic clock, in ms. */
++  /** The capture instant on the server's monotonic clock, in ms; NaN where the wrapper's is unusable (`fault`). */
+   capture: number;
++  /** What makes the capture unusable, a protocol error the reader logs before handling the message untimed; null for a usable one. */
++  fault: string | null;
+ }
+ 
+ /** A timed media message that broke the framing, with what was wrong with it. */
+@@ -92,13 +101,15 @@ export interface MalformedMedia {
+  * (`0x04`). The message is copied out once here, so every reader after this
+  * one takes a message at offset 0 exactly as it took a bare one; the
+  * nanoseconds are converted to milliseconds through whole microseconds, which
+- * a double holds exactly for any uptime. Self-contained by design: the socket
+- * worker embeds this function by `toString()`, so it references nothing in
+- * module scope.
++ * a double holds exactly for any uptime. A capture at or before the clock's
++ * origin is no instant the server could have taken, but the message behind it
++ * is whole, so it is handed back with the fault named and no capture rather
++ * than dropped. Self-contained by design: the socket worker embeds this
++ * function by `toString()`, so it references nothing in module scope.
+  * @param buffer The whole binary message, its `0x08` opcode included.
+- * @returns The message and its capture, or what makes it malformed: a capture
+- *     cut short, no message behind it, a message of a kind the server does not
+- *     time, or a capture before the clock's origin.
++ * @returns The message and its capture (or the fault in it), or what makes the
++ *     wrapper malformed: a capture cut short, no message behind it, or a
++ *     message of a kind the server does not time.
+  */
+ export function unwrapTimedMedia(buffer: ArrayBuffer): TimedMedia | MalformedMedia {
+   // 1 opcode byte and 8 capture bytes, then at least the message's own opcode.
+@@ -107,8 +118,9 @@ export function unwrapTimedMedia(buffer: ArrayBuffer): TimedMedia | MalformedMed
+   const kind = view.getUint8(9);
+   if (kind !== 0x01 && kind !== 0x03 && kind !== 0x04) return { malformed: `timed media message wraps opcode 0x${kind.toString(16).padStart(2, '0')}` };
+   const ns = view.getBigInt64(1, false);
+-  if (ns < 0n) return { malformed: `timed media message captured at ${ns} ns, before the clock's origin` };
+-  return { inner: buffer.slice(9), capture: Number(ns / 1000n) / 1000 };
++  const inner = buffer.slice(9);
++  if (ns <= 0n) return { inner, capture: NaN, fault: `timed media message captured at ${ns} ns, at or before the clock's origin` };
++  return { inner, capture: Number(ns / 1000n) / 1000, fault: null };
+ }
+ 
+ /**
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index 5f232daa..5b3998e1 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -32,7 +32,9 @@
+  * true: `i64` the capture instant in ns on the server's monotonic clock,
+  * big-endian, then a whole `0x01`, `0x03` or `0x04` message, which is
+  * unwrapped where it is first read and handled as that message
+- * (lib/av-sync.ts; a malformed one is logged and dropped). From the
++ * (lib/av-sync.ts: a frame the server has no capture for still comes bare, a
++ * malformed wrapper is logged and dropped, and a capture at or before the
++ * clock's origin is logged and its message handled untimed). From the
+  * client: `0x02` microphone Opus, `0x06` webcam frames (startWebcamCapture),
+  * and `0x05` gzipped large text once the server echoed `_gz,1`. Text messages
+  * are control. The client sends `SETTINGS,{json}`, `r,WxH,displayId`,
+@@ -42,9 +44,10 @@
+  * keeps up with, 0 for any; lib/decode-pace.ts),
+  * `CLIENT_FRAME_ACK <id> <heldMs> <sentMs> <receivedBytes>` (`sentMs`: this
+  * clock as the ack leaves; `receivedBytes`: the bytes of the binary messages
+- * the socket has handed over by then), `cr`, `REQUEST_CLIPBOARD`, the
+- * chunked clipboard upload of lib/clipboard-worker-bridge.ts,
+- * `cmd,<command>`, `SET_NATIVE_CURSOR_RENDERING,<0|1>`,
++ * the socket has handed over by then, a timed one whole), `cr`,
++ * `REQUEST_CLIPBOARD`, the chunked clipboard upload of
++ * lib/clipboard-worker-bridge.ts, `cmd,<command>`,
++ * `SET_NATIVE_CURSOR_RENDERING,<0|1>`,
+  * `vp,<originX>,<originY>,<scaleX>,<scaleY>` (this page's stream box on the
+  * user's desktop, relayed to the other displays), and the input verbs of
+  * lib/input.ts, its trackpad mode's `_pointer_echo,<0|1>` among them, which
+@@ -304,6 +307,8 @@ interface SocketMessage {
+   at?: number;
+   /** The capture instant the server timed it with, in ms on its clock, where the socket's worker unwrapped it (lib/av-sync.ts); NaN where it came untimed. */
+   capture?: number;
++  /** Its size on the wire, where the socket's worker read it: a timed message's whole, its prefix included. */
++  bytes?: number;
+ }
+ 
+ /** How the session socket closed, as a `CloseEvent` or the worker's record of one carries it. */
+@@ -381,7 +386,7 @@ type VideoWorkerMessage = { ack?: boolean } & (
+ 
+ /** What the worker-held socket's worker posts to the page. */
+ type SocketWorkerMessage =
+-  | { type: 'message'; data: string | ArrayBuffer; at?: number; capture?: number }
++  | { type: 'message'; data: string | ArrayBuffer; at?: number; capture?: number; bytes?: number }
+   | { type: 'buffered'; amount: number }
+   | { type: 'audioTick' | 'timed' | 'open' | 'error' }
+   | ({ type: 'close' } & SocketClose);
+@@ -1430,7 +1435,7 @@ const STAMPS_KEPT = 256;
+ 
+ /**
+  * Keeps what is known of a frame by the timestamp it carries, where anything is.
+- * @param timestamp µs.
++ * @param timestamp In microseconds.
+  * @param arrival Epoch ms, NaN or 0 where unknown.
+  * @param capture ms on the server's clock, NaN where unknown.
+  */
+@@ -1442,7 +1447,7 @@ function noteStamp(timestamp: number, arrival: number, capture: number): void {
+ 
+ /**
+  * What is known of a frame by the timestamp it carries, forgotten once read.
+- * @param timestamp µs.
++ * @param timestamp In microseconds.
+  * @returns
+  */
+ function takeStamp(timestamp: number): FrameStamp {
+@@ -2741,13 +2746,14 @@ function onJpegStripe(buffer, at, capture) {
+ 
+ // A wire message is the bytes, or while the page has its stats open or the
+ // server times its frames, the bytes with the arrival the socket's thread
+-// dated them with and the capture the server timed them with.
++// dated them with, the capture the server timed them with, and their size on
++// the wire, a timed message's whole.
+ function onWire(message) {
+   const buffer = message instanceof ArrayBuffer ? message : message && message.buffer;
+   const at = message instanceof ArrayBuffer ? NaN : message && message.at;
+   const capture = message instanceof ArrayBuffer ? NaN : message && message.capture;
+   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 1) return;
+-  statsBytes += buffer.byteLength;
++  statsBytes += message instanceof ArrayBuffer ? buffer.byteLength : message.bytes;
+   if (stripedOn) {
+     const type = new Uint8Array(buffer, 0, 1)[0];
+     if (type === 0x03) onJpegStripe(buffer, at, capture);
+@@ -7141,8 +7147,10 @@ let videoLastId = -1, videoLastIdAt = 0, videoAckedId = -1, videoAckSentAt = 0,
+ let statsOn = false;
+ // A timed media message (0x08, lib/av-sync.ts) is unwrapped as it arrives,
+ // so every route below takes the message as it would have come bare, with
+-// its capture (ms on the server's clock, NaN for an untimed one) beside it.
+-// The page is told of a connection's first ('timed'), which starts its sync.
++// its capture (ms on the server's clock, NaN for an untimed one) beside it,
++// and its size on the wire wherever a route counts bytes, since the server
++// counts a timed message whole. The page is told of a connection's first
++// ('timed'), which starts its sync.
+ const unwrapTimedMedia = ${unwrapTimedMedia.toString()};
+ let timedSeen = false;
+ 
+@@ -7315,14 +7323,17 @@ self.onmessage = (e) => {
+     };
+     ws.onmessage = (ev) => {
+       let d = ev.data;
+-      if (d instanceof ArrayBuffer) receivedBytes += d.byteLength;
++      const bytes = d instanceof ArrayBuffer ? d.byteLength : 0;
++      receivedBytes += bytes;
+       const at = statsOn ? performance.timeOrigin + performance.now() : 0;
+-      let capture = NaN;
++      let capture = NaN, timed = false;
+       if (d instanceof ArrayBuffer && d.byteLength >= 1 && new Uint8Array(d, 0, 1)[0] === 0x08) {
+-        const timed = unwrapTimedMedia(d);
+-        if ('malformed' in timed) { console.error('[Selkies] Dropped a malformed timed media message: ' + timed.malformed); return; }
+-        d = timed.inner;
+-        capture = timed.capture;
++        const unwrapped = unwrapTimedMedia(d);
++        if ('malformed' in unwrapped) { console.error('[Selkies] Dropped a malformed timed media message: ' + unwrapped.malformed); return; }
++        if (unwrapped.fault) console.error('[Selkies] A timed media message carries no usable capture; handled untimed: ' + unwrapped.fault);
++        d = unwrapped.inner;
++        capture = unwrapped.capture;
++        timed = true;
+         if (!timedSeen) { timedSeen = true; self.postMessage({ type: 'timed' }); }
+       }
+       if (audioPort && audioOn && primary && d instanceof ArrayBuffer &&
+@@ -7342,7 +7353,7 @@ self.onmessage = (e) => {
+             videoLastId = (head[0] << 8) | head[1];
+             videoLastIdAt = performance.now();
+           }
+-          if (at || capture >= 0) videoPort.postMessage({ buffer: d, at, capture }, [d]);
++          if (at || timed) videoPort.postMessage({ buffer: d, at, capture, bytes }, [d]);
+           else videoPort.postMessage(d, [d]);
+           return;
+         }
+@@ -7351,7 +7362,7 @@ self.onmessage = (e) => {
+       if (d instanceof ArrayBuffer) {
+         // Padding (0x07) is dropped here rather than handed to the page.
+         if (d.byteLength >= 1 && new Uint8Array(d, 0, 1)[0] === 0x07) return;
+-        self.postMessage({ type: 'message', data: d, at, capture }, [d]);
++        self.postMessage({ type: 'message', data: d, at, capture, bytes }, [d]);
+       } else self.postMessage({ type: 'message', data: d });
+     };
+     return;
+@@ -7413,7 +7424,7 @@ class WorkerWebSocket {
+       reported = true;
+       const m = e.data;
+       if (m.type === 'message') {
+-        const ev = { data: m.data, at: m.at, capture: m.capture };
++        const ev = { data: m.data, at: m.at, capture: m.capture, bytes: m.bytes };
+         if (this.onmessage) this.onmessage(ev);
+         this._emit('message', ev);
+         return;
+@@ -8686,20 +8697,23 @@ class WorkerWebSocket {
+       if (arrayBuffer.byteLength < 1) return;
+       // The capture the server timed the message with, in ms on its clock; NaN for an untimed one.
+       let capture = event.capture ?? NaN;
++      // Its size on the wire, a timed message's whole, as the server counts it.
++      const wireBytes = event.bytes ?? arrayBuffer.byteLength;
+       if (new Uint8Array(arrayBuffer, 0, 1)[0] === 0x08) {
+-        const timed = unwrapTimedMedia(arrayBuffer);
+-        if ('malformed' in timed) {
+-          console.error(`[Selkies] Dropped a malformed timed media message: ${timed.malformed}`);
++        const unwrapped = unwrapTimedMedia(arrayBuffer);
++        if ('malformed' in unwrapped) {
++          console.error(`[Selkies] Dropped a malformed timed media message: ${unwrapped.malformed}`);
+           return;
+         }
+-        arrayBuffer = timed.inner;
+-        capture = timed.capture;
++        if (unwrapped.fault) console.error(`[Selkies] A timed media message carries no usable capture; handled untimed: ${unwrapped.fault}`);
++        arrayBuffer = unwrapped.inner;
++        capture = unwrapped.capture;
+         noteTimedMedia();
+       }
+       const dataView = new DataView(arrayBuffer);
+       // The server's padding while it probes a cut stream's path (`_pad,1`) carries nothing.
+       if (dataView.getUint8(0) === 0x07) return;
+-      streamStats.noteBytes(arrayBuffer.byteLength);
++      streamStats.noteBytes(wireBytes);
+       const dataTypeByte = dataView.getUint8(0);
+       // When the socket's thread took the message, or failing that now.
+       const arrival = !streamStats.open ? NaN : event.at! > 0 ? event.at! : performance.timeOrigin + performance.now();

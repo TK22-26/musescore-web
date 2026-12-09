@@ -149,6 +149,10 @@ collect_diagnostics() {
         as_app python3 -I "${TOOL}" survey > "${OUT}/processes-survey.tsv" 2>&1
         as_app python3 -I "${TOOL}" listeners > "${OUT}/tcp-listeners.tsv" 2>&1
         api_get /msw/api/instances > "${OUT}/instances.json" 2>&1
+        # every instance's own log (its launcher, seqd, the session and what it starts), ended ones included
+        mkdir -p "${OUT}/instance-logs"
+        as_app sh -c 'cd /run/musescore-web/instances 2>/dev/null && tar -cf - --ignore-failed-read */instance.log' \
+            | tar -C "${OUT}/instance-logs" -xf - 2>&1
         local id
         for id in $(jq -r '.instances[]?.id' "${OUT}/instances.json" 2>/dev/null); do
             in_instance "${id}" xwininfo -root -tree > "${OUT}/x11-windows-${id:0:8}.txt" 2>&1
@@ -357,7 +361,14 @@ wait_for "MuseScore running in the spare" 180 musescore_running "${SPARE}" \
     || fail startup "MuseScore did not start in the spare instance within 180s"
 wait_for "MuseScore window mapped in the spare" 180 musescore_window "${SPARE}" \
     || fail startup "no visible MuseScore window in the spare instance within 180s"
-pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore"
+# the launcher's output reaches the container log and the instance's log as it is written, each
+# line marked with the instance
+launcher_line="[msw ${SPARE:0:8}] starting the session for /s/${SPARE}/"
+docker logs "${CONTAINER}" 2>&1 | grep -qxF "${launcher_line}" \
+    || fail startup "the spare's launcher output is not in the container log (expected the line '${launcher_line}')"
+as_app grep -qxF "${launcher_line}" "/run/musescore-web/instances/${SPARE}/instance.log" \
+    || fail startup "the spare's launcher output is not in its instance.log (expected the line '${launcher_line}')"
+pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore; its launcher's output in the container log and instance.log"
 
 # ---- network exposure, authentication and request origin --------------------
 published="$(docker port "${CONTAINER}")"
@@ -630,7 +641,7 @@ wait "${BROWSER_PID}" || browser_status=$?
 BROWSER_PID=""
 (( browser_status == 0 )) \
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
-pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
+pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
 
 # ---- browser MIDI: a keyboard on the user's computer plays into MuseScore ----------
 # The browser plays C4, E4, G4 and C5 on a stand-in Web MIDI keyboard (tests/browser/midi-hooks.js)
@@ -641,14 +652,35 @@ INSTANCE_LOG="/run/musescore-web/instances/${SPARE}/instance.log"
 export_score /scores/smoke/midi-input.musicxml /scores/smoke/out/midi-input.mscz
 as_app /usr/local/bin/musescore-web-instance-close "${SPARE}" 30 > "${OUT}/close-midi.log" 2>&1 \
     || fail midi "MuseScore in ${SPARE:0:8} did not close on request (see close-midi.log)"
-in_instance_detached "${SPARE}" /usr/local/bin/start-musescore /scores/smoke/out/midi-input.mscz
+# this MuseScore's own output (alsa-lib's and libseqemu's messages go to its stderr) is kept for the diagnostics
+readonly MIDI_MUSESCORE_LOG="/run/musescore-web/instances/${SPARE}/tmp/musescore-midi.log"
+# shellcheck disable=SC2016 # $1 and $2 are the inner shell's
+in_instance_detached "${SPARE}" bash -c 'exec /usr/local/bin/start-musescore "$1" > "$2" 2>&1' start-musescore \
+    /scores/smoke/out/midi-input.mscz "${MIDI_MUSESCORE_LOG}"
 midi_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input'; }
 wait_for "MIDI input score open in ${SPARE:0:8}" 120 midi_window \
     || fail midi "MuseScore in ${SPARE:0:8} shows no window for the MIDI input score"
+midi_probe() {
+    # what the MIDI path looks like from inside the instance, for the diagnostics
+    local pid
+    pid="$(musescore_pid "${SPARE}")"
+    {
+        echo "== seqd processes"; as_app pgrep -a -f /usr/local/lib/musescore-web/seqemu/seqd
+        echo "== the instance's seqemu directory"; as_app ls -la "/run/musescore-web/instances/${SPARE}/seqemu"
+        echo "== MuseScore (pid ${pid}): LD_PRELOAD and MSW_SEQEMU_DIR"
+        as_app python3 -I "${TOOL}" environ "${pid}" | grep -E '^(LD_PRELOAD|MSW_SEQEMU_DIR|MSW_INSTANCE_DIR)='
+        echo "== MuseScore's mapped seqemu and ALSA libraries"
+        as_app grep -E 'libseqemu|libasound' "/proc/${pid}/maps" | awk '{ print $6 }' | sort -u
+        echo "== MuseScore's MIDI settings"; as_app grep -E '^\[|inputDeviceId|enableInput' /config/.config/MuseScore/MuseScore4.ini
+        echo "== MuseScore's output"; as_app cat "${MIDI_MUSESCORE_LOG}"
+    } > "${OUT}/midi-probe.txt" 2>&1
+}
 # MuseScore connects to the first MIDI input device by itself: Browser MIDI, the only one
 midi_subscribed() { as_app grep -E '\[seqd\] client [0-9]+ \(.*\) port [0-9]+ .*Browser MIDI' "${INSTANCE_LOG}" > /dev/null; }
-wait_for "MuseScore connected to Browser MIDI" 60 midi_subscribed \
-    || fail midi "MuseScore did not connect to seqd's Browser MIDI device (see the instance log in container.log)"
+if ! wait_for "MuseScore connected to Browser MIDI" 60 midi_subscribed; then
+    midi_probe
+    fail midi "MuseScore did not connect to seqd's Browser MIDI device (see midi-probe.txt and instance-logs/)"
+fi
 MSW_URL="${ORIGIN}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}" \
     MSW_EXPECT_ID="${SPARE}" node "${REPO}/tests/browser/midi-check.mjs" > "${OUT}/browser-midi.log" 2>&1 &
 BROWSER_PID=$!

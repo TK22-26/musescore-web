@@ -1,7 +1,7 @@
 // Analysis for av-sync.mjs: how far the sound a page plays is from the moment
 // the page shows the playback cursor reaching the note, bar by bar.
 //
-// Input is what av-sync-hooks.js recorded (window.__av), all on the page's
+// Input is what av-sync-hooks.mjs recorded (window.__av), all on the page's
 // clock. The fixture has one note per bar on the downbeat and one bar per
 // system, at exactly one bar per second:
 //   - audio: bar k's note leaves the page for the output device at
@@ -18,7 +18,10 @@
 //     cursor is on a new system, at that frame's expectedDisplayTime. The
 //     cursor reaches a new system when it moves back to the left: within a
 //     bar it only moves right, and how much of it shows varies, since staff
-//     lines and notes cut through it.
+//     lines and notes cut through it. A bar is measured only when the frame
+//     presented just before that one was analysed too and showed the cursor
+//     on the old system; a bar whose change falls next to a frame the
+//     analyser dropped is left out, and at least minValidBars must remain.
 // delta[k] = audio[k] - video[k]: positive means the sound comes late.
 //
 // Every precondition is a problem when it fails: the analysis never passes on
@@ -43,8 +46,7 @@ export const GATE = Object.freeze({
   detectableMaxMs: 125,
   maxDriftMs: 15, // fitted change of delta over the measured bars
   minValidBars: 50,
-  minJoinRate: 0.9, // presented frames matched to an analysed decoded frame
-  maxSkippedRate: 0.1, // decoded frames the analyser dropped unanalysed
+  minJoinRate: 0.9, // presented frames whose mediaTime is a decoded frame's timestamp
   skipBars: 3, // start-up transient
   maxClockErrorMsPerS: 1,
   // A misread note or system change puts a bar's sound and cursor a bar apart, or about half
@@ -171,16 +173,16 @@ export function analyse(raw, { bars, baselineEnd }) {
   metrics.video = {
     decoded: raw.decoded.length,
     analysed: analysed.length,
+    // dropped frames cost only the bars they border, which minValidBars bounds
     skippedRate: raw.decoded.length ? round(skipped / raw.decoded.length, 3) : null,
+    maxQueued: analysed.reduce((m, d) => Math.max(m, d.queued ?? 0), 0),
+    frame: raw.analyser?.frame ?? null,
   };
   if (analysed.length === 0) {
     fail('no decoded video frame reached the analyser: the page does not decode through VideoDecoder');
     return done();
   }
   metrics.video.size = `${analysed[analysed.length - 1].w}x${analysed[analysed.length - 1].h}`;
-  if (skipped / raw.decoded.length > GATE.maxSkippedRate) {
-    fail(`the analyser skipped ${skipped} of ${raw.decoded.length} decoded frames`);
-  }
   const width = analysed[analysed.length - 1].w;
   const baseline = analysed.filter((d) => d.decodedAt < baselineEnd).flatMap((d) => d.clusters);
   metrics.video.staticClusters = baseline.length;
@@ -195,7 +197,9 @@ export function analyse(raw, { bars, baselineEnd }) {
     fail(`the video element presented ${shown.length} frames during playback`);
     return done();
   }
-  const joined = shown.filter((s) => byTs.has(s.ts)).length;
+  // every decoded frame counts, analysed or not: this checks that mediaTime names the frame
+  const decodedTs = new Set(raw.decoded.map((d) => d.ts));
+  const joined = shown.filter((s) => decodedTs.has(s.ts)).length;
   metrics.video.presented = shown.length;
   metrics.video.frameRate = round(shown.length / ((shown[shown.length - 1].expected - shown[0].expected) / 1000));
   metrics.video.joinRate = round(joined / shown.length, 3);

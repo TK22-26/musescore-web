@@ -37,8 +37,10 @@ done
 # Everything the session prints goes to the container log, each line marked
 # with the instance, and to the instance's own log, where the manager reads why
 # a start failed. Not through the manager: the session must outlive a manager
-# restart, and a pipe to a restarted manager would be broken.
-exec > >(exec awk -v prefix="[msw ${ID:0:8}] " '{ print prefix $0; fflush() }' | tee -a "${DIR}/instance.log") 2>&1
+# restart, and a pipe to a restarted manager would be broken. Each line has to pass at once: GNU sed
+# -u reads and writes line by line (Debian's awk, mawk, reads a pipe in blocks of several kilobytes,
+# and would hold every line back until a block is full).
+exec > >(exec sed -u "s/^/[msw ${ID:0:8}] /" | tee -a "${DIR}/instance.log") 2>&1
 
 # The instance's MIDI sequencer: MuseScore's /dev/snd/seq (start-musescore preloads libseqemu.so),
 # fed by the pages through the session manager (sessiond/midi.py). It is up before the session
@@ -101,6 +103,7 @@ export CUPS_SERVER="${DIR}/xdg/selkies-cups/cups.sock"
 export SELKIES_PRINT_SPOOL_PATH="${DIR}/print"
 export SELKIES_WEB_ROOT=/usr/share/musescore-web/client
 
+echo "starting the session for /s/${ID}/"
 exec selkies session \
     --runtime-dir="${XDG_RUNTIME_DIR}" \
     --session="bash /defaults/startwm.sh" \

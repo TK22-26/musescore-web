@@ -135,11 +135,31 @@ test('fails when no frame shows the cursor', () => {
   assert.match(result.problems.join(' '), /no presented frame showed the playback cursor/);
 });
 
-test('fails when the analyser skipped too many frames', () => {
-  const { raw, baselineEnd } = recording({ skipEvery: 5 });
+test('leaves out only the bars next to a dropped frame', () => {
+  const { raw, baselineEnd } = recording({ deltaMs: 10, skipEvery: 37 });
+  const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.equal(result.passed, true, result.problems.join('; '));
+  assert.ok(result.metrics.validBars < BARS - GATE.skipBars, `${result.metrics.validBars} bars measured`);
+  assert.ok(result.metrics.validBars >= GATE.minValidBars);
+  assert.ok(Math.abs(result.metrics.deltaMs.median - 10) <= FRAME_MS, `median ${result.metrics.deltaMs.median}`);
+  assert.equal(result.metrics.video.joinRate, 1);
+});
+
+test('fails when dropped frames leave too few bars measured exactly', () => {
+  // every 7th frame: a bar is 60 frames, so the drops fall at every phase of a system change and
+  // take out the frame before it or the change itself in 2 bars of 7
+  const { raw, baselineEnd } = recording({ skipEvery: 7 });
   const result = analyse(raw, { bars: BARS, baselineEnd });
   assert.equal(result.passed, false);
-  assert.match(result.problems.join(' '), /skipped/);
+  assert.match(result.problems.join(' '), /bars were measured exactly/);
+});
+
+test('fails when the presented frames are not the decoded ones', () => {
+  const { raw, baselineEnd } = recording();
+  raw.shown = raw.shown.map((s) => ({ ...s, ts: s.ts + 1 }));
+  const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.equal(result.passed, false);
+  assert.match(result.problems.join(' '), /mediaTime is not the frame timestamp/);
 });
 
 test('fails when the audio clock does not run in real time', () => {

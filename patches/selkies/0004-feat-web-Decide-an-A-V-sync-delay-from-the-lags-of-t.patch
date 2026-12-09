@@ -1,0 +1,589 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:45:38 -0500
+Subject: [PATCH 04/10] feat(web): Decide an A/V sync delay from the lags of
+ the picture and the sound
+
+The opt-in sync (the server's av_sync) holds the sound back by just as much
+as the picture runs behind it. lib/av-sync.ts holds what the page needs for
+that, apart from the plumbing:
+
+- unwrapTimedMedia reads the server's timed media message,
+  [0x08][i64 capture ns, big-endian][message], into the bare message and its
+  capture in ms. A wrapper cut short, one without a message, one around a
+  message the server does not time (anything but 0x01, 0x03 and 0x04) or a
+  capture before the clock's origin is malformed, and says why. It references
+  nothing in module scope, as the socket worker embeds it.
+- AvSyncController compares the median lag of the picture with the median
+  own lag of the sound (less the delay held when it was measured) over 2 s,
+  on the page's 500 ms metrics tick. A skew past 20 ms raises the delay to
+  the one needed at once; one below -20 ms for a whole window lowers it.
+  The delay stays between 0 and 150 ms, and the reading says when the
+  ceiling binds.
+- OutputClock fits the audio device's playing position to the page's clock
+  through the last 20 output timestamps, on line-fit's least squares.
+
+The audit tools/av_sync_audit.ts drives all three: the framing and each way
+it breaks, the controller raising, holding through a refresh of jitter
+either way and a refresh's step, lowering after a window and never below 0,
+stopping at the ceiling and saying so, and the clock's fit through jittered
+stamps.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/av_sync_audit.ts        | 188 +++++++++++++++
+ web/selkies-web-core/lib/av-sync.ts | 350 ++++++++++++++++++++++++++++
+ 2 files changed, 538 insertions(+)
+ create mode 100644 tests/tools/av_sync_audit.ts
+ create mode 100644 web/selkies-web-core/lib/av-sync.ts
+
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+new file mode 100644
+index 00000000..ad021b50
+--- /dev/null
++++ b/tests/tools/av_sync_audit.ts
+@@ -0,0 +1,188 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++
++/**
++ * The A/V sync's wire framing, controller and audio clock, driven as plain
++ * logic (lib/av-sync.ts).
++ *
++ * A timed message unwraps to the message the server would have sent bare and
++ * its capture in ms, exact to the microsecond at any uptime, and every way the
++ * framing can break is refused with what broke it rather than guessed past. The
++ * controller raises the delay by the skew where the picture runs behind the
++ * sound, holds it while the picture's lag jitters by a refresh either way, and
++ * also while its median steps by one, lowers it only once the picture has
++ * stayed ahead by more than the deadband for a whole window, never below 0,
++ * holds at 0 with nothing to shed, decides nothing short of
++ * lags on both sides, stops at its ceiling and says so, and reads the sound's
++ * own lag, so a delay still being laid in is not counted twice. The output
++ * clock fits the device's playing position to the page's clock through
++ * jittered stamps, and skips or restarts on the stamps that say nothing.
++ *
++ * Prints one PASS/FAIL line per check and exits non-zero if any failed.
++ * @module
++ */
++import {
++  AvSyncController, OutputClock, SYNC_DEADBAND_MS, SYNC_LOWER_AFTER_MS, SYNC_MAX_DELAY_MS, SYNC_MIN_SAMPLES,
++  median, unwrapTimedMedia,
++} from '../../web/selkies-web-core/lib/av-sync.ts';
++import type { AvSyncReading } from '../../web/selkies-web-core/lib/av-sync.ts';
++
++let passed = 0;
++let failed = 0;
++
++/** Prints one check's line and counts it. */
++function check(label: string, ok: boolean, detail: unknown = ''): void {
++  if (ok) passed++;
++  else failed++;
++  console.log(`${ok ? 'PASS' : 'FAIL'}  [av-sync] ${label}  ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
++}
++
++/** `[0x08][capture ns][inner]`. */
++function timed(captureNs: bigint, inner: number[]): ArrayBuffer {
++  const out = new Uint8Array(9 + inner.length);
++  out[0] = 0x08;
++  new DataView(out.buffer).setBigInt64(1, captureNs, false);
++  out.set(inner, 9);
++  return out.buffer;
++}
++
++// The framing.
++const audio = unwrapTimedMedia(timed(5_000_000_123_456_789n, [0x01, 0x00, 0xfc, 0x01]));
++check('a timed audio message unwraps to the bare message', 'inner' in audio && Array.from(new Uint8Array(audio.inner)).join() === '1,0,252,1',
++  'inner' in audio ? Array.from(new Uint8Array(audio.inner)) : audio);
++check('its capture is in ms, exact to the microsecond past 2^53 ns', 'capture' in audio && audio.capture === 5_000_000_123.456,
++  'capture' in audio ? audio.capture : audio);
++const quiet = unwrapTimedMedia(timed(1_000_000n, [0x01, 0x80]));
++check('a timed quiet mark unwraps like any audio message', 'inner' in quiet && quiet.inner.byteLength === 2 && quiet.capture === 1,
++  'inner' in quiet ? quiet.capture : quiet);
++const frame = unwrapTimedMedia(timed(42_000_000n, [0x04, 0x01, 0x00, 0x07, 0, 0, 0x07, 0x80, 0x04, 0x38, 0, 0x07, 0xaa]));
++const stripe = unwrapTimedMedia(timed(42_000_000n, [0x03, 0x00, 0x00, 0x07, 0x00, 0x40, 0xff, 0xd8]));
++check('a video frame and a JPEG stripe unwrap with their opcodes first', 'inner' in frame && 'inner' in stripe
++  && new Uint8Array(frame.inner)[0] === 0x04 && new Uint8Array(stripe.inner)[0] === 0x03 && frame.capture === 42);
++const outer = timed(7_000_000n, [0x01, 0x00, 0x11]);
++const copied = unwrapTimedMedia(outer);
++new Uint8Array(outer)[11] = 0x22;
++check('the message is copied out of the wrapper', 'inner' in copied && new Uint8Array(copied.inner)[2] === 0x11);
++const refusals: [string, ArrayBuffer][] = [
++  ['a capture cut short', new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 1]).buffer],
++  ['a capture with no message behind it', timed(1n, [])],
++  ['padding', timed(1n, [0x07, 0])],
++  ['a gzipped control text', timed(1n, [0x05, 0x1f, 0x8b])],
++  ['a timed message inside a timed message', timed(1n, [0x08, 0, 0, 0, 0, 0, 0, 0, 1, 0x01, 0x00])],
++  ['a capture before the clock\'s origin', timed(-1n, [0x01, 0x00, 0xfc])],
++];
++for (const [what, bytes] of refusals) {
++  const got = unwrapTimedMedia(bytes);
++  check(`${what} is malformed, said and not guessed past`, 'malformed' in got && !('inner' in got), got);
++}
++
++check('the median of an odd count is its middle', median([5, 1, 3]) === 3);
++check('the median of an even count is the mean of its middle two', median([4, 1, 3, 2]) === 2.5);
++
++// The controller. Every lag carries the same unknown distance between the
++// server's clock and the page's, which only their difference cancels.
++const OFFSET = 1_700_000_000_000;
++const FRAME = 1000 / 60;
++let now = 0;
++/**
++ * Feeds `ms` of lags: a frame every 1/60 s whose lag `videoLag(i)` gives, and
++ * a 10 ms packet whose own lag is `audioLag`, and updates on the page's
++ * 500 ms tick.
++ */
++function run(c: AvSyncController, ms: number, videoLag: (i: number) => number, audioLag: number): AvSyncReading[] {
++  const readings: AvSyncReading[] = [];
++  const end = now + ms;
++  let i = 0;
++  for (; now < end; now += 10) {
++    c.noteAudio(now, OFFSET + audioLag);
++    if (now % 50 < 10) for (let k = 0; k < 3; k++) c.noteVideo(now, OFFSET + videoLag(i++));
++    if (now % 500 === 0) readings.push(c.update(now));
++  }
++  return readings;
++}
++const last = (r: AvSyncReading[]): AvSyncReading => r[r.length - 1];
++
++const c = new AvSyncController();
++let r = run(c, 300, () => 80, 20);
++check('short of lags on a side, nothing is decided', last(r).neededMs === null && c.delayMs === 0, last(r));
++r = run(c, 2000, () => 80, 20);
++check('a picture 60 ms behind its sound raises the delay by the skew', Math.abs(c.delayMs - 60) < 1e-9 && last(r).capped === false, last(r));
++check('the reading says the picture caught up', Math.abs(last(r).skewMs ?? NaN) < 1e-9, last(r));
++
++// The picture's lag jitters by a refresh either way of 110 ms, and its median
++// steps by one: the delay stays.
++const jittered = (centre: number) => (i: number): number => centre + [-FRAME, 0, FRAME, 0, FRAME, -FRAME, 0][i % 7];
++run(c, 10_000, jittered(80 + 30), 20);
++const raised = c.delayMs;
++r = run(c, 10_000, jittered(80 + 30), 20);
++check('a picture jittering by a refresh either way holds the delay', c.delayMs === raised && r.every((x) => x.delayMs === raised),
++  r.map((x) => x.delayMs));
++r = run(c, 6000, jittered(80 + 30 + FRAME), 20);
++check('a median that steps by one refresh holds the delay', c.delayMs === raised, { raised, now: c.delayMs, skew: last(r).skewMs });
++
++// The picture speeds up: nothing moves for a window, then the delay comes down.
++r = run(c, 2000, () => 30, 20);
++const early = r.filter((x) => x.delayMs !== raised).length;
++check(`a picture ahead of its sound lowers nothing within ${SYNC_LOWER_AFTER_MS} ms`, early === 0, r.map((x) => x.delayMs));
++r = run(c, 3000, () => 30, 20);
++check('it lowers the delay once the picture has stayed ahead a window', Math.abs(c.delayMs - 10) < 1e-9, last(r));
++r = run(c, 5000, () => 0, 20);
++check('a picture ahead by more than the deadband sheds what is left, never going below 0, and says the sound is behind',
++  c.delayMs === 0 && Math.abs((last(r).skewMs ?? NaN) + 20) < 1e-9, last(r));
++r = run(c, 5000, () => 5, 20);
++check('with no delay held a picture ahead holds at 0', c.delayMs === 0 && r.every((x) => x.delayMs === 0), last(r));
++
++// The ceiling.
++r = run(c, 3000, () => 300, 20);
++check(`a picture past the ceiling holds the delay at ${SYNC_MAX_DELAY_MS} ms and says so`,
++  c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped && (last(r).skewMs ?? 0) > 0, last(r));
++r = run(c, 3000, () => 160, 20);
++check('within the deadband below the ceiling it holds there, the ceiling no longer binding',
++  c.delayMs === SYNC_MAX_DELAY_MS && !last(r).capped && Math.abs((last(r).skewMs ?? NaN) + 10) < 1e-9, last(r));
++
++// The sound's own lag decides: a packet measured while 40 ms of delay was held
++// is handed over without it, so the delay settles once rather than climbing.
++const d = new AvSyncController();
++const end = now + 6000;
++for (; now < end; now += 10) {
++  d.noteAudio(now, OFFSET + 20);
++  if (now % 50 < 10) for (let k = 0; k < 3; k++) d.noteVideo(now, OFFSET + 60);
++  if (now % 500 === 0) d.update(now);
++}
++check('a held delay is not counted twice', Math.abs(d.delayMs - 40) < 1e-9, d.reading);
++
++// The window: lags older than it are gone, so stale ones never decide.
++const w = new AvSyncController();
++for (let i = 0; i < SYNC_MIN_SAMPLES * 4; i++) { w.noteVideo(now, OFFSET + 90); w.noteAudio(now, OFFSET + 10); }
++const stale = w.update(now + 2500);
++check('lags older than the window decide nothing', stale.neededMs === null && w.delayMs === 0 && stale.videoSamples === 0, stale);
++check(`the deadband is past one refresh at 60 Hz (${SYNC_DEADBAND_MS} ms)`, SYNC_DEADBAND_MS > FRAME);
++w.reset();
++check('a reset forgets the delay', w.delayMs === 0 && w.reading.neededMs === null);
++
++// The output clock: the device plays context time t at page time
++// 1234.5 + 1000.03 t (a device 30 ppm fast), each stamp off by up to 1 ms.
++const clock = new OutputClock();
++check('no clock before two stamps', Number.isNaN(clock.playedAt(1)));
++const truth = (t: number): number => 1234.5 + 1000.03 * t;
++for (let k = 0; k < 40; k++) {
++  const t = 5 + k * 0.1;
++  clock.note(t, truth(t) + [0.9, -0.7, 0.2, -1, 0.5][k % 5]);
++}
++check('the fit maps the device position to the page within half a millisecond', Math.abs(clock.playedAt(9.2) - truth(9.2)) < 0.5,
++  clock.playedAt(9.2) - truth(9.2));
++const before = clock.playedAt(9.2);
++clock.note(8.9, truth(8.9) + 500);
++check('a stamp whose position has not moved is skipped', clock.playedAt(9.2) === before);
++clock.note(0.5, 7000);
++check('a position that went backwards starts the fit over', Number.isNaN(clock.playedAt(1)));
++clock.note(0.6, 7100);
++check('two stamps fit a line again', Math.abs(clock.playedAt(0.7) - 7200) < 1e-6, clock.playedAt(0.7));
++clock.reset();
++check('a reset forgets the stamps', Number.isNaN(clock.playedAt(0.7)));
++
++console.log(`[av-sync] ${passed} passed, ${failed} failed`);
++process.exit(failed ? 1 : 0);
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+new file mode 100644
+index 00000000..92bdd20b
+--- /dev/null
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -0,0 +1,350 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++
++/**
++ * Opt-in audio and video sync for the WebSockets transport: the sound is held
++ * back just enough to leave the page together with the picture it belongs to.
++ *
++ * Selkies plays each stream the moment it can, and neither waits on the other.
++ * Where the server's video encode falls behind, the picture then reaches the
++ * screen after the sound it was captured with; a deployment whose sound has to
++ * keep time with the picture (a score's playback cursor against its notes)
++ * turns the server's `av_sync` setting on and trades up to
++ * `SYNC_MAX_DELAY_MS` of audio latency for it. With the setting off, nothing
++ * here runs and the wire is unchanged.
++ *
++ * The wire. A page that plays audio (the primary display's, where workers
++ * run) sends `_avsync,1` on the first `server_settings` of a connection that
++ * names `av_sync` true. The server then wraps every `0x01`, `0x03` and `0x04`
++ * message to that page as `[0x08][i64 capture ns, big-endian][the message,
++ * its own opcode first]`: the instant, on the server's CLOCK_MONOTONIC, a
++ * video frame was captured (every stripe of a frame carries the frame's), or
++ * an audio frame's first sample was, or a quiet mark's silence began. The
++ * message is unwrapped where it is first read (`unwrapTimedMedia`, in the
++ * socket's worker or on the page) and handled as before, its capture
++ * travelling beside it, in ms, to wherever its picture or sound leaves the
++ * page. A malformed one is a protocol error, logged and dropped; nothing is
++ * guessed in its place. The server's clock is not the page's, so every lag
++ * below is page time less capture time, offset by the same unknown distance
++ * between the two clocks, which cancels where a video lag is compared with an
++ * audio lag. Only that difference is ever acted on.
++ *
++ * Video lag: the epoch time a frame leaves the page for the screen, less its
++ * capture. A `<video>` sink reports when the frame is expected to be visible
++ * (requestVideoFrameCallback's `expectedDisplayTime`, the refresh that takes
++ * it), and the frame is found by its media time, which a track generator keeps
++ * from the frame's timestamp. A canvas reports nothing, so a draw counts at the
++ * next animation frame of the thread that drew it, the moment
++ * lib/present-meter.ts counts it handed on for the stats. A composite of JPEG
++ * stripes carries the capture of its newest stripe.
++ *
++ * Audio lag: the epoch time a packet's first sample is handed to the output
++ * device, less its capture. The playback worklet notes the context frame at
++ * which it starts each packet. AudioContext.getOutputTimestamp pairs a context
++ * time with the page time the device plays it at, fitted by least squares
++ * over the recent stamps (`OutputClock`); less `outputLatency`, the time
++ * between the graph handing audio to the system and the device playing it,
++ * that is when the frame left the page. Both lags thus end where the page
++ * hands its output on, and neither device's own delay is counted. Chromium
++ * rounds `outputLatency` to 8 ms unless the page holds microphone permission:
++ * the handoff time is as fine as the engine reports it, and an engine that
++ * reports no `outputLatency` or no output timestamp measures no audio lag at
++ * all. A frame recovered from RED redundancy has no capture of its own and
++ * is not measured, nor is a quiet mark, which carries no sound. Each start
++ * also carries the delay the worklet held for the sync at that moment, which
++ * the page takes off, so the controller sees the sound's own lag whatever
++ * delay was in force when it was measured.
++ *
++ * The controller (`AvSyncController`) compares the medians of the two lags
++ * over `SYNC_WINDOW_MS` and decides the delay the worklet holds; the worklet
++ * lays it into its queue at a quiet moment (the playback worklet's docblock in
++ * the WebSockets core).
++ * @module
++ */
++import { fitLine } from './line-fit.ts';
++import type { Line } from './line-fit.ts';
++
++/** A timed media message, unwrapped: the message as the server would have sent it bare, and its capture. */
++export interface TimedMedia {
++  /** The message, its own opcode first. */
++  inner: ArrayBuffer;
++  /** The capture instant on the server's monotonic clock, in ms. */
++  capture: number;
++}
++
++/** A timed media message that broke the framing, with what was wrong with it. */
++export interface MalformedMedia {
++  malformed: string;
++}
++
++/**
++ * Unwraps a `0x08` message: `[0x08][i64 capture ns, big-endian][message]`,
++ * the message one of audio (`0x01`), a JPEG stripe (`0x03`) or a video frame
++ * (`0x04`). The message is copied out once here, so every reader after this
++ * one takes a message at offset 0 exactly as it took a bare one; the
++ * nanoseconds are converted to milliseconds through whole microseconds, which
++ * a double holds exactly for any uptime. Self-contained by design: the socket
++ * worker embeds this function by `toString()`, so it references nothing in
++ * module scope.
++ * @param buffer The whole binary message, its `0x08` opcode included.
++ * @returns The message and its capture, or what makes it malformed: a capture
++ *     cut short, no message behind it, a message of a kind the server does not
++ *     time, or a capture before the clock's origin.
++ */
++export function unwrapTimedMedia(buffer: ArrayBuffer): TimedMedia | MalformedMedia {
++  // 1 opcode byte and 8 capture bytes, then at least the message's own opcode.
++  if (buffer.byteLength < 10) return { malformed: `timed media message of ${buffer.byteLength} bytes, short of a capture and a message` };
++  const view = new DataView(buffer);
++  const kind = view.getUint8(9);
++  if (kind !== 0x01 && kind !== 0x03 && kind !== 0x04) return { malformed: `timed media message wraps opcode 0x${kind.toString(16).padStart(2, '0')}` };
++  const ns = view.getBigInt64(1, false);
++  if (ns < 0n) return { malformed: `timed media message captured at ${ns} ns, before the clock's origin` };
++  return { inner: buffer.slice(9), capture: Number(ns / 1000n) / 1000 };
++}
++
++/**
++ * The median of a list of numbers, the mean of the two middle ones for an even count.
++ * @param values At least one number.
++ * @returns The median.
++ */
++export function median(values: readonly number[]): number {
++  const sorted = values.slice().sort((a, b) => a - b);
++  const mid = sorted.length >> 1;
++  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
++}
++
++/**
++ * How far back the controller's medians reach, in ms. Two seconds hold over a
++ * hundred frames at 60 fps (about twenty where a `<video>` is sampled every
++ * `DELAY_SAMPLE_MS`) and two hundred audio packets at the default 10 ms
++ * frame, so no single late frame moves a median, while a change in the
++ * encoder's pace moves it within a second, once half the window postdates it.
++ */
++export const SYNC_WINDOW_MS = 2000;
++
++/**
++ * The fewest lags on each side a decision stands on: a median of ten stands
++ * against four outliers. A still screen sends no frames, so the delay holds
++ * where it is until the picture moves again rather than following the sound
++ * alone.
++ */
++export const SYNC_MIN_SAMPLES = 10;
++
++/**
++ * How far, in ms, the needed delay may stray from the one held before the
++ * held one follows it. A frame reaches the screen only at a refresh, so a
++ * picture's lag moves in steps of one (16.7 ms at 60 Hz) with no change in the
++ * stream; twenty is past one such step, so a median that shifts by a refresh
++ * does not move the delay back and forth, and below the 40 ms by which a sound
++ * may lead its picture before viewers notice (EBU R37's tolerance, ITU-R
++ * BT.1359's threshold of detectability is 45 ms).
++ */
++export const SYNC_DEADBAND_MS = 20;
++
++/**
++ * The most delay, in ms, the sync adds to the sound. A picture further behind
++ * than this has an encoder that is not keeping up, which the stream's own pace
++ * control answers; holding the sound further back would make every key press
++ * sound late to the player. About twice the largest skew measured on a host
++ * whose encoder fell behind (70 ms), it leaves room for slower hosts. Where the needed
++ * delay is past it, the delay holds at it and the reading says so (`capped`).
++ */
++export const SYNC_MAX_DELAY_MS = 150;
++
++/**
++ * How long, in ms, the picture must stay ahead of the sound by more than the
++ * deadband before the delay comes down: one window, so that every lag the
++ * decision reads postdates the change. A delay is raised at once, since a
++ * sound ahead of its picture is what viewers notice first, and shed only once
++ * the picture has proved faster, since a sound behind its picture by less
++ * than the deadband plus this wait is within the 60 ms EBU R37 allows.
++ */
++export const SYNC_LOWER_AFTER_MS = SYNC_WINDOW_MS;
++
++/** What the controller read and decided, for the diagnostics. */
++export interface AvSyncReading {
++  /** The delay the worklet is asked to add to the sound, in ms. */
++  delayMs: number;
++  /** The delay the lags call for, the picture's median lag less the sound's own; null short of `SYNC_MIN_SAMPLES` on either side. */
++  neededMs: number | null;
++  /** How far the picture is behind the sound as the sound now plays, `neededMs - delayMs`: positive where the picture is later. */
++  skewMs: number | null;
++  /** The picture's median lag in the window, in ms, offset by the unknown distance between the two clocks. */
++  videoLagMs: number | null;
++  /** The sound's own median lag in the window, without the delay, offset the same way. */
++  audioLagMs: number | null;
++  videoSamples: number;
++  audioSamples: number;
++  /** Whether the ceiling binds: the delay is held at `SYNC_MAX_DELAY_MS` and the needed one is past it, so the picture stays behind by the rest. */
++  capped: boolean;
++}
++
++/** One lag and the epoch time it was measured at. */
++type Lag = [at: number, lag: number];
++
++/**
++ * Decides the delay the sound is held back by, from the lags of the two
++ * streams. A pure state machine: the page feeds it lags and asks it to update
++ * on its metrics tick, and reads the delay back.
++ *
++ * The decision compares the medians of the window's lags: the picture's, and
++ * the sound's own (its measured lag less the delay held when it was
++ * measured). Their difference is the delay the sound needs; less the delay
++ * held, it is the skew, how far the picture is behind the sound as the sound
++ * now plays. A skew past `SYNC_DEADBAND_MS` raises the delay to the needed
++ * one at once; a skew below `-SYNC_DEADBAND_MS` for `SYNC_LOWER_AFTER_MS`
++ * lowers it to the needed one. Either way the delay stays between 0 and
++ * `SYNC_MAX_DELAY_MS`, so a picture ahead of the sound with no delay held
++ * leaves it at 0, and one behind by more than the ceiling holds it at the
++ * ceiling, which the reading reports as `capped`. Reading the
++ * sound's own lag, rather than the lag it plays at, decides on what the
++ * streams do and not on how far the worklet has got with the last delay it
++ * was handed, so a change still being laid in is never counted twice.
++ */
++export class AvSyncController {
++  _video: Lag[] = [];
++  _audio: Lag[] = [];
++  _delay = 0;
++  _lowerSince: number | null = null;
++  _reading: AvSyncReading = AvSyncController._idle(0);
++
++  /**
++   * A reading with no lags to stand on.
++   * @param delayMs The delay held.
++   * @returns
++   */
++  static _idle(delayMs: number): AvSyncReading {
++    return { delayMs, neededMs: null, skewMs: null, videoLagMs: null, audioLagMs: null, videoSamples: 0, audioSamples: 0, capped: false };
++  }
++
++  /** The delay the sound is held back by, in ms. */
++  get delayMs(): number { return this._delay; }
++
++  /** What the last update read and decided. */
++  get reading(): AvSyncReading { return this._reading; }
++
++  /**
++   * Takes a frame's lag.
++   * @param at Epoch ms it was measured at.
++   * @param lag Its presentation less its capture, in ms.
++   */
++  noteVideo(at: number, lag: number): void {
++    this._video.push([at, lag]);
++  }
++
++  /**
++   * Takes a packet's own lag.
++   * @param at Epoch ms its first sample left for the device.
++   * @param lag That time less its capture and less the delay the worklet held for the sync, in ms.
++   */
++  noteAudio(at: number, lag: number): void {
++    this._audio.push([at, lag]);
++  }
++
++  /**
++   * Drops the lags older than the window and decides the delay.
++   * @param now Epoch ms.
++   * @returns What it read and decided.
++   */
++  update(now: number): AvSyncReading {
++    const since = now - SYNC_WINDOW_MS;
++    this._video = this._video.filter(([at]) => at >= since);
++    this._audio = this._audio.filter(([at]) => at >= since);
++    if (this._video.length < SYNC_MIN_SAMPLES || this._audio.length < SYNC_MIN_SAMPLES) {
++      this._lowerSince = null;
++      this._reading = { ...AvSyncController._idle(this._delay), videoSamples: this._video.length, audioSamples: this._audio.length };
++      return this._reading;
++    }
++    const videoLag = median(this._video.map(([, lag]) => lag));
++    const audioLag = median(this._audio.map(([, lag]) => lag));
++    const needed = videoLag - audioLag;
++    const skew = needed - this._delay;
++    const wanted = Math.min(SYNC_MAX_DELAY_MS, Math.max(0, needed));
++    if (skew > SYNC_DEADBAND_MS) {
++      this._delay = wanted;
++      this._lowerSince = null;
++    } else if (skew < -SYNC_DEADBAND_MS) {
++      if (this._lowerSince === null) this._lowerSince = now;
++      if (now - this._lowerSince >= SYNC_LOWER_AFTER_MS) {
++        this._delay = wanted;
++        this._lowerSince = null;
++      }
++    } else {
++      this._lowerSince = null;
++    }
++    this._reading = {
++      delayMs: this._delay, neededMs: needed, skewMs: needed - this._delay, videoLagMs: videoLag, audioLagMs: audioLag,
++      videoSamples: this._video.length, audioSamples: this._audio.length,
++      capped: this._delay === SYNC_MAX_DELAY_MS && needed > SYNC_MAX_DELAY_MS,
++    };
++    return this._reading;
++  }
++
++  /** Forgets every lag and the delay, for a new connection, whose stream starts with none. */
++  reset(): void {
++    this._video = [];
++    this._audio = [];
++    this._delay = 0;
++    this._lowerSince = null;
++    this._reading = AvSyncController._idle(0);
++  }
++}
++
++/**
++ * How many output timestamps the fit takes, the newest; with the page taking
++ * one every `OUTPUT_STAMP_MS`, they span the controller's window. Each stamp
++ * is as coarse as the device callback it was taken in (10 ms or so); twenty
++ * average that down, and over two seconds the drift between the device's
++ * clock and the page's, tens of parts per million, is far below it.
++ */
++export const OUTPUT_FIT_STAMPS = 20;
++
++/** How often the page takes an output timestamp, in ms. */
++export const OUTPUT_STAMP_MS = 100;
++
++/**
++ * The page time at which the audio device plays a frame of the context's
++ * timeline, from a least-squares line through the recent pairs
++ * AudioContext.getOutputTimestamp gave. A stamp whose context time has not
++ * moved since the last one (a suspended context, or no device callback in
++ * between) adds nothing and is skipped, and one that moved backwards starts
++ * the fit over. A jump in the device's mapping (a glitch, another output
++ * device) is fitted across until the window has passed it, and the page starts
++ * the clock over whenever the context stops running.
++ */
++export class OutputClock {
++  _stamps: [number, number][] = [];
++  _line: Line | null = null;
++
++  /**
++   * Takes one output timestamp.
++   * @param contextTime The context time the device is playing, in seconds.
++   * @param performanceTime The page time it plays at, in ms, on `performance.now()`'s timeline.
++   */
++  note(contextTime: number, performanceTime: number): void {
++    const last = this._stamps[this._stamps.length - 1];
++    if (last && contextTime === last[0]) return;
++    if (last && contextTime < last[0]) this._stamps = [];
++    this._stamps.push([contextTime, performanceTime]);
++    if (this._stamps.length > OUTPUT_FIT_STAMPS) this._stamps.shift();
++    this._line = fitLine(this._stamps);
++  }
++
++  /**
++   * The page time the device plays a context time at.
++   * @param contextTime Seconds on the context's timeline.
++   * @returns ms on `performance.now()`'s timeline, NaN until two stamps fit a line.
++   */
++  playedAt(contextTime: number): number {
++    return this._line ? this._line.intercept + this._line.slope * contextTime : NaN;
++  }
++
++  /** Forgets the stamps, for a context that stopped running or was replaced. */
++  reset(): void {
++    this._stamps = [];
++    this._line = null;
++  }
++}

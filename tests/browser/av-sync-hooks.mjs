@@ -1,11 +1,17 @@
-// Instrumentation for av-sync.mjs. Playwright injects it into the page before
-// the Selkies client runs (BrowserContext.addInitScript). Everything is
+// Instrumentation for av-sync.mjs, which installs it in the page before the
+// Selkies client runs: BrowserContext.addInitScript(installAvSyncHooks,
+// source of cursorClusters in av-sync-frame.mjs). Playwright sends the function
+// as source text, so it uses nothing from outside itself. Everything is
 // recorded on the page's clock, performance.now(), in window.__av:
 //
 //   decoded   the playback cursor in every decoded video frame, found by a
 //             worker: {ts, decodedAt, w, h, clusters: [{x0, x1, top, bottom,
-//             run}]} in frame pixels, or {ts, skipped: true} when the worker
-//             fell behind and dropped the frame unanalysed
+//             run}], more, queued} in frame pixels, where queued is how many
+//             frames were waiting before it; {ts, skipped: true} when the
+//             worker's backlog was full and the frame was dropped unanalysed;
+//             or {ts, error}
+//   analyser  {backlog: the most frames the worker holds, frame: the first
+//             decoded frame's format, colour space and sizes}
 //   shown     every frame the <video> element presents
 //             (requestVideoFrameCallback): {ts, expected, n, dropped}
 //   contexts  per AudioContext the page creates: {sampleRate, onsets: [{frame,
@@ -17,85 +23,86 @@
 //
 // The hooks change nothing the client sees: the probe's output is muted, and
 // decoded frames are cloned before the client gets them.
-(() => {
+export function installAvSyncHooks(cursorClustersSource) {
   if (window.top !== window || window.__av) return;
-  const av = (window.__av = { decoded: [], shown: [], contexts: [], errors: [] });
+  // the frames the analyser holds at most: half a second at 60 fps, 6.4 MB each at 1600 x 1000
+  const BACKLOG = 30;
+  const av = (window.__av = {
+    decoded: [], shown: [], contexts: [], errors: [], analyser: { backlog: BACKLOG, frame: null },
+  });
   const blobUrl = (source) => URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
 
   // ---- video: find the playback cursor in every decoded frame -----------------
-  // MuseScore's playback cursor is a tall, thin, translucent blue bar over the
-  // score. Frames are scaled to half width and a quarter height (area
-  // averaged), then every column's longest vertical run of cursor-blue pixels
-  // is measured. Columns with a run of at least MIN_RUN rows form clusters.
-  const ANALYSER = `
-    const MIN_RUN = 4;
-    const MAX_CLUSTERS = 8;
-    const queue = [];
-    let busy = false;
-    let canvas = null;
-    let ctx = null;
-    const isCursorBlue = (r, g, b) => b > 170 && b - r > 60 && b - g > 25;
-    function analyse({ frame, ts, decodedAt }) {
-      const W = frame.displayWidth;
-      const H = frame.displayHeight;
-      const w = Math.max(1, Math.round(W / 2));
-      const h = Math.max(1, Math.round(H / 4));
-      if (!canvas || canvas.width !== w || canvas.height !== h) {
-        canvas = new OffscreenCanvas(w, h);
-        ctx = canvas.getContext('2d', { willReadFrequently: true });
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
+  // The worker converts each frame as it arrives, into a buffer of its own, and gives the frame
+  // back at once, so the decoder never waits for the analysis. Frames are analysed in decoding
+  // order (cursorClusters); one is dropped only when BACKLOG frames are already waiting, so a
+  // frame that takes longer than its interval does not cost the next one.
+  const ANALYSER = `${cursorClustersSource}
+    const BACKLOG = ${BACKLOG};
+    const RGBX = { format: 'RGBX' };
+    const queue = []; // {ts, decodedAt, w, h, queued, buffer, offset, stride, ready, error}
+    const spare = []; // buffers of analysed frames, for the next ones
+    let scheduled = false;
+    let described = false;
+    function schedule() {
+      if (!scheduled && queue.length && queue[0].ready) {
+        scheduled = true;
+        setTimeout(drain, 0);
       }
-      ctx.drawImage(frame, 0, 0, w, h);
-      frame.close();
-      const data = ctx.getImageData(0, 0, w, h).data;
-      const clusters = [];
-      let current = null;
-      for (let x = 0; x < w; x++) {
-        let best = 0;
-        let bestTop = -1;
-        let run = 0;
-        for (let y = 0; y < h; y++) {
-          const i = (y * w + x) * 4;
-          if (isCursorBlue(data[i], data[i + 1], data[i + 2])) {
-            run += 1;
-            if (run > best) { best = run; bestTop = y - run + 1; }
-          } else {
-            run = 0;
-          }
-        }
-        if (best >= MIN_RUN) {
-          if (current && x - current.x1 <= 2) {
-            current.x1 = x;
-            current.top = Math.min(current.top, bestTop);
-            current.bottom = Math.max(current.bottom, bestTop + best);
-            current.run = Math.max(current.run, best);
-          } else {
-            current = { x0: x, x1: x, top: bestTop, bottom: bestTop + best, run: best };
-            clusters.push(current);
-          }
-        }
-      }
-      const scaled = clusters.slice(0, MAX_CLUSTERS).map((c) => ({
-        x0: c.x0 * 2, x1: c.x1 * 2 + 1, top: c.top * 4, bottom: c.bottom * 4, run: c.run * 4,
-      }));
-      postMessage({ ts, decodedAt, w: W, h: H, clusters: scaled, more: clusters.length > MAX_CLUSTERS });
     }
+    // one frame per turn, so that new frames are taken in between
     function drain() {
-      while (queue.length > 1) {
-        const old = queue.shift();
-        old.frame.close();
-        postMessage({ ts: old.ts, skipped: true });
-      }
+      scheduled = false;
       const item = queue.shift();
-      if (item) {
-        try { analyse(item); } catch (e) { postMessage({ ts: item.ts, error: String(e) }); }
+      if (item.error) {
+        postMessage({ ts: item.ts, error: item.error });
+      } else {
+        try {
+          const { clusters, more } = cursorClusters(item.buffer, item.offset, item.stride, item.w, item.h);
+          postMessage({ ts: item.ts, decodedAt: item.decodedAt, w: item.w, h: item.h, clusters, more, queued: item.queued });
+        } catch (e) {
+          postMessage({ ts: item.ts, error: String(e) });
+        }
       }
-      if (queue.length) setTimeout(drain, 0); else busy = false;
+      if (item.buffer) spare.push(item.buffer);
+      schedule();
     }
-    onmessage = ({ data }) => {
-      queue.push(data);
-      if (!busy) { busy = true; setTimeout(drain, 0); }
+    onmessage = ({ data: { frame, ts, decodedAt } }) => {
+      if (queue.length >= BACKLOG) {
+        frame.close();
+        postMessage({ ts, skipped: true });
+        return;
+      }
+      const rect = frame.visibleRect;
+      const item = { ts, decodedAt, w: rect.width, h: rect.height, queued: queue.length, buffer: null,
+        offset: 0, stride: 0, ready: false, error: null };
+      queue.push(item);
+      if (!described) {
+        described = true;
+        postMessage({ frame: { format: frame.format, colorSpace: frame.colorSpace.toJSON(),
+          coded: [frame.codedWidth, frame.codedHeight], visible: [rect.x, rect.y, rect.width, rect.height],
+          display: [frame.displayWidth, frame.displayHeight] } });
+      }
+      let copied;
+      try {
+        const size = frame.allocationSize(RGBX);
+        let buffer = spare.pop();
+        if (!buffer || buffer.byteLength < size) buffer = new Uint8Array(size);
+        item.buffer = buffer;
+        copied = frame.copyTo(buffer, RGBX);
+      } catch (e) {
+        copied = Promise.reject(e);
+      }
+      copied.then(([plane]) => {
+        item.offset = plane.offset;
+        item.stride = plane.stride;
+      }, (e) => {
+        item.error = String(e);
+      }).finally(() => {
+        frame.close();
+        item.ready = true;
+        schedule();
+      });
     };
   `;
   let analyser = null;
@@ -103,6 +110,10 @@
     if (!analyser) {
       analyser = new Worker(blobUrl(ANALYSER));
       analyser.onmessage = ({ data }) => {
+        if (data.frame) {
+          av.analyser.frame = data.frame;
+          return;
+        }
         if (data.error) av.errors.push(`analyser: ${data.error}`);
         av.decoded.push(data);
       };
@@ -223,4 +234,4 @@
       }, 10);
     }
   };
-})();
+}
