@@ -694,11 +694,9 @@ INSTANCE_LOG="/run/musescore-web/instances/${SPARE}/instance.log"
 export_score /scores/smoke/midi-input.musicxml /scores/smoke/out/midi-input.mscz
 as_app /usr/local/bin/musescore-web-instance-close "${SPARE}" 30 > "${OUT}/close-midi.log" 2>&1 \
     || fail midi "MuseScore in ${SPARE:0:8} did not close on request (see close-midi.log)"
-# this MuseScore's own output (alsa-lib's and libseqemu's messages go to its stderr) is kept for the diagnostics
-readonly MIDI_MUSESCORE_LOG="/run/musescore-web/instances/${SPARE}/tmp/musescore-midi.log"
-# shellcheck disable=SC2016 # $1 and $2 are the inner shell's
-in_instance_detached "${SPARE}" bash -c 'exec /usr/local/bin/start-musescore "$1" > "$2" 2>&1' start-musescore \
-    /scores/smoke/out/midi-input.mscz "${MIDI_MUSESCORE_LOG}"
+# this MuseScore's own output (alsa-lib's and libseqemu's messages go to its stderr) goes to
+# app-logs/musescore-midi.log in the diagnostics
+in_instance_detached "${SPARE}" musescore-midi /usr/local/bin/start-musescore /scores/smoke/out/midi-input.mscz
 midi_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input'; }
 wait_for "MIDI input score open in ${SPARE:0:8}" 120 midi_window \
     || fail midi "MuseScore in ${SPARE:0:8} shows no window for the MIDI input score"
@@ -714,7 +712,7 @@ midi_probe() {
         echo "== MuseScore's mapped seqemu and ALSA libraries"
         as_app grep -E 'libseqemu|libasound' "/proc/${pid}/maps" | awk '{ print $6 }' | sort -u
         echo "== MuseScore's MIDI settings"; as_app grep -E '^\[|inputDeviceId|enableInput' /config/.config/MuseScore/MuseScore4.ini
-        echo "== MuseScore's output"; as_app cat "${MIDI_MUSESCORE_LOG}"
+        echo "== MuseScore's output"; as_app cat "${APP_LOGS}/musescore-midi.log"
     } > "${OUT}/midi-probe.txt" 2>&1
 }
 # MuseScore connects to the first MIDI input device by itself: Browser MIDI, the only one
