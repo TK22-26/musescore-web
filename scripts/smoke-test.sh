@@ -109,11 +109,15 @@ second_compose() {
 as_app() { docker exec -u abc -e HOME=/config "${CONTAINER}" "$@"; }
 as_root() { docker exec "${CONTAINER}" "$@"; }
 # in_instance ID CMD... : as the application user with the environment of instance ID's session
-# (in_instance_detached starts it in the background)
 in_instance() { local id="$1"; shift; as_app python3 -I "${TOOL}" exec "${id}" "$@"; }
+# in_instance_detached ID NAME CMD... : the same in the background. What CMD prints, and what the
+# tool prints when the instance has no session to run it in, goes to NAME.log in APP_LOGS, a folder
+# of the mounted scores that the diagnostics keep (app-logs/).
+readonly APP_LOGS=/scores/smoke/out/logs
 in_instance_detached() {
-    local id="$1"; shift
-    docker exec -d -u abc "${CONTAINER}" python3 -I "${TOOL}" exec "${id}" "$@"
+    local id="$1" name="$2"; shift 2
+    # shellcheck disable=SC2016 # $1 and $@ are the inner shell's
+    docker exec -d -u abc "${CONTAINER}" sh -c 'log="$1"; shift; exec "$@" >> "${log}" 2>&1' sh         "${APP_LOGS}/${name}.log" python3 -I "${TOOL}" exec "${id}" "$@"
 }
 # the MuseScore process of instance ID (fails while there is none)
 musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_BIN}" | tail -1 | grep -E '^[0-9]+$'; }
@@ -166,6 +170,16 @@ collect_diagnostics() {
         fi
     done
     sudo find "${WORK}/scores" -maxdepth 3 -printf '%u:%g %m %s %p\n' 2>&1 | tee "${OUT}/scores-listing.txt" > /dev/null
+    # what the detached starts printed, and MuseScore's own log of every start, by instance
+    if sudo test -d "${WORK}/scores/smoke/out/logs"; then
+        sudo cp -r "${WORK}/scores/smoke/out/logs" "${OUT}/app-logs"
+    fi
+    local log rel
+    while IFS= read -r -d '' log; do
+        rel="${log#"${WORK}/config/.local/state/musescore-web/"}"
+        sudo install -D -m 644 "${log}" "${OUT}/musescore-logs/${rel//\//_}"
+    done < <(sudo find "${WORK}/config/.local/state/musescore-web" -name 'MuseScore_*.log' -print0 2>/dev/null)
+    sudo chown -R "$(id -u):$(id -g)" "${OUT}"
     sudo find "${WORK}/config/.local/state" -maxdepth 6 -printf '%u:%g %m %s %p\n' 2>&1 \
         | tee "${OUT}/state-listing.txt" > /dev/null
     python3 - "${RESULTS}" "${OUT}/results.json" <<'EOF'
@@ -339,7 +353,7 @@ pass architecture "${expected_arch}"
 # ---- phase 1: deploy with the published compose file and default settings ---
 cp "${REPO}/compose.yaml" "${WORK}/compose.yaml"
 write_env
-mkdir -p "${WORK}/config" "${WORK}/scores/smoke/out"
+mkdir -p "${WORK}/config" "${WORK}/scores/smoke/out/logs"
 cp "${REPO}/tests/fixtures/"*.musicxml "${WORK}/scores/smoke/"
 sudo chown -R "${TEST_UID}:${TEST_GID}" "${WORK}/config" "${WORK}/scores"
 
@@ -450,7 +464,7 @@ fi
 oauth_port=47613
 oauth_state="smoke$(openssl rand -hex 8)"
 oauth_url="https://musescore.com/oauth/authorize?response_type=code&client_id=smoke&redirect_uri=http%3A%2F%2F127.0.0.1%3A${oauth_port}%2F&state=${oauth_state}"
-in_instance_detached "${SPARE}" python3 -I -c '
+in_instance_detached "${SPARE}" oauth-listener python3 -I -c '
 import http.server, sys
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -463,7 +477,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).handle_request()
 ' "${oauth_port}"
-in_instance_detached "${SPARE}" "${LINK_HANDLER}" "${oauth_url}"
+in_instance_detached "${SPARE}" link-handler "${LINK_HANDLER}" "${oauth_url}"
 link_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name "${LINK_WINDOW}"; }
 wait_for "link window shown" 30 link_window || fail links "the handler showed no window for a sign-in link"
 in_instance "${SPARE}" xdotool search --onlyvisible --name "${LINK_WINDOW}" windowactivate --sync
@@ -613,7 +627,7 @@ print(len(ET.parse(sys.argv[1]).getroot().find("part").findall("measure")))
 export_score /scores/smoke/avsync.musicxml /scores/smoke/out/avsync.mscz
 as_app /usr/local/bin/musescore-web-instance-close "${SPARE}" 30 > "${OUT}/close-avsync.log" 2>&1 \
     || fail av-sync "MuseScore in ${SPARE:0:8} did not close on request (see close-avsync.log)"
-in_instance_detached "${SPARE}" /usr/local/bin/start-musescore /scores/smoke/out/avsync.mscz
+in_instance_detached "${SPARE}" musescore-avsync /usr/local/bin/start-musescore /scores/smoke/out/avsync.mscz
 avsync_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name 'avsync'; }
 wait_for "timing score open in ${SPARE:0:8}" 120 avsync_window \
     || fail av-sync "MuseScore in ${SPARE:0:8} shows no window for the timing score"
@@ -717,10 +731,10 @@ pass app-close "quitting MuseScore in one tab leaves the other tabs' MuseScore a
 
 # the same score in two tabs: both open it, and the manager tells both tabs
 SHARED=/scores/smoke/out/simple.mscz
-in_instance_detached "${A}" /usr/local/bin/start-musescore "${SHARED}"
+in_instance_detached "${A}" musescore-shared-a /usr/local/bin/start-musescore "${SHARED}"
 as_app /usr/local/bin/musescore-web-instance-close "${C}" 30 > "${OUT}/close-c.log" 2>&1 \
     || fail shared-score "MuseScore in ${C:0:8} did not close on request (see close-c.log)"
-in_instance_detached "${C}" /usr/local/bin/start-musescore "${SHARED}"
+in_instance_detached "${C}" musescore-shared-c /usr/local/bin/start-musescore "${SHARED}"
 shared_both() { api_get /msw/api/instances | jq -e --arg a "${A}" --arg c "${C}" --arg p "${SHARED}" \
     '[.instances[] | select((.id == $a or .id == $c) and (.shared_scores | index($p) != null))] | length == 2'; }
 wait_for "score reported open in A and C" 120 shared_both \
