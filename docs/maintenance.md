@@ -67,6 +67,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Settings | The seeded scores folder, disabled in-app update check, output buffer, 2-minute autosave, completed first-launch setup and welcome dialog (off, counted as shown for this MuseScore version) and autostart persist in `/config` |
 | Hand-over | Headless Chrome opens the address and is given the ready spare, renders it, and a new spare is started |
 | A/V sync | MuseScore plays a 64-bar fixture with one note per bar and one bar per system. In the page, a probe on the audio output and the presented video frames time, bar by bar, the note against the first frame showing the cursor on its system. Both are timed where they leave the browser: the output device's own latency, which the browser reports, is left out like the screen's (CI's device is a stand-in). The middle 80 % of the measured bars must be within ATSC IS-191's limits (sound at most 15 ms early or 45 ms late), no bar beyond what ITU-R BT.1359 finds detectable (45 ms early, 125 ms late), and the offset may change by at most 15 ms over the at least 50 bars measured. The run records it in `av-sync.json` |
+| Browser MIDI | MuseScore opens an empty two-bar score and connects by itself to `Browser MIDI`, the input device of the instance's seqd. In Chrome, a stand-in Web MIDI keyboard is connected through the page's control (the page must not ask for MIDI access before). With MuseScore in note input mode, it plays C4, E4, G4 and C5 with active sensing and 1500-message pitch-bend bursts between them. The saved score must hold exactly those four quarter notes; seqd must have taken between 8 and 200 messages, so system messages were left out and pitch bend thinned; and it must have emulated every sequencer call MuseScore made |
 | Shutdown | `docker compose stop` ends every instance through the manager within the 45-second grace period |
 | Persistence | Settings and scores survive container recreation, with the configured ownership; the address of an instance from before the restart shows the ended page |
 | Tabs | Two tabs get instances of their own; a reload keeps its instance; a duplicated tab gets a new one and leaves the original connected; at the limit a tab gets the instance list and the API refuses with 503 |
@@ -83,7 +84,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Deployments | A second deployment from its own directory and port runs beside the first |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 
-**Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
+**Not automated** (residual risk, check by hand after major upgrades): a real MIDI keyboard, Web MIDI's permission prompts in Chrome, Edge and Firefox, audible sound in a real browser,
 the delay from pressing play to hearing it, keyboard shortcuts across browsers, the clipboard between the session and a
 real browser, file-dialog workflows, sign-in with a real MuseScore.com account (only the handler's relay
 is tested), MuseScore actually invoking the handler (the tests check the environment Qt reads), tab

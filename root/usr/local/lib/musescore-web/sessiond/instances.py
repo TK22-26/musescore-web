@@ -371,6 +371,14 @@ class Manager:
             tombstone = self._ended.get(instance_id)
             return None if tombstone is None else tombstone.view()
 
+    def midi_feeder(self, instance_id: str) -> Path | None:
+        """Where a page's MIDI goes while the instance runs; None when it does not run."""
+        with self._cond:
+            instance = self._live.get(instance_id)
+            if instance is None or instance.state not in RUNNING:
+                return None
+            return self._layout.midi_feeder_socket(instance_id)
+
     # the ticker
 
     def run_ticker(self, stop: threading.Event, interval: float) -> None:

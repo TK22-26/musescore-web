@@ -1,4 +1,9 @@
-"""HTTP/1.1 on the manager's Unix socket, one thread per connection, answered by http_api.Api."""
+"""HTTP/1.1 on the manager's Unix socket, one thread per connection, answered by http_api.Api.
+
+A request the Api answers with an Upgrade switches its connection to WebSocket: the thread answers
+101 and runs the upgrade's session until the connection ends. Such a connection may stay idle for
+as long as nginx lets it (its proxy_read_timeout for the MIDI route), so it has no timeout here.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import log
-from .http_api import Api, Request, json_response
+from .http_api import Api, Request, Response, Upgrade, json_response
 
 COMMON_HEADERS = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"))
 REQUEST_TIMEOUT_SECONDS = 120  # an idle keep-alive connection is closed after this
@@ -30,10 +35,13 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         has_body = "Transfer-Encoding" in self.headers or self.headers.get("Content-Length", "0").strip() != "0"
         request = Request(method=self.command, target=self.path, headers=headers, has_body=has_body)
         try:
-            response = self.server.api.handle(request)
+            response: Response | Upgrade = self.server.api.handle(request)
         except Exception:
             log.exception(None, f"internal error answering {self.command} {urlsplit(self.path).path}")
             response = json_response(500, {"reason": "internal-error"})
+        if isinstance(response, Upgrade):
+            self._switch(response)
+            return
         if has_body:
             self.close_connection = True  # the body is not read, so the connection is out of step
         self.send_response(response.status)
@@ -45,6 +53,24 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(response.body)
+
+    def _switch(self, upgrade: Upgrade) -> None:
+        """The opening handshake's answer (RFC 6455 §4.2.2), then the session, to the connection's end."""
+        self.close_connection = True
+        try:
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", upgrade.accept)
+            self.end_headers()
+            self.connection.settimeout(None)
+            upgrade.session.run(self.rfile, self.wfile)
+        except OSError as error:
+            log.warning(None, f"http: a WebSocket ended before its session ran: {error}")
+        except Exception:
+            log.exception(None, f"internal error in the WebSocket at {urlsplit(self.path).path}")
+        finally:
+            upgrade.session.close()
 
     # HEAD is left to the base class (501): its answer must not carry the body _serve writes
     do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = do_OPTIONS = _serve

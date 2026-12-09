@@ -626,6 +626,73 @@ BROWSER_PID=""
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
 pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
 
+# ---- browser MIDI: a keyboard on the user's computer plays into MuseScore ----------
+# The browser plays C4, E4, G4 and C5 on a stand-in Web MIDI keyboard (tests/browser/midi-hooks.js)
+# into the first bar of an empty score, with MuseScore in note input mode. The notes go through
+# the page's bridge, the session manager and the instance's seqd, which MuseScore reads as its ALSA
+# sequencer; the saved score must hold exactly those four quarter notes.
+INSTANCE_LOG="/run/musescore-web/instances/${SPARE}/instance.log"
+export_score /scores/smoke/midi-input.musicxml /scores/smoke/out/midi-input.mscz
+as_app /usr/local/bin/musescore-web-instance-close "${SPARE}" 30 > "${OUT}/close-midi.log" 2>&1 \
+    || fail midi "MuseScore in ${SPARE:0:8} did not close on request (see close-midi.log)"
+in_instance_detached "${SPARE}" /usr/local/bin/start-musescore /scores/smoke/out/midi-input.mscz
+midi_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input'; }
+wait_for "MIDI input score open in ${SPARE:0:8}" 120 midi_window \
+    || fail midi "MuseScore in ${SPARE:0:8} shows no window for the MIDI input score"
+# MuseScore connects to the first MIDI input device by itself: Browser MIDI, the only one
+midi_subscribed() { as_app grep -E '\[seqd\] client [0-9]+ \(.*\) port [0-9]+ .*Browser MIDI' "${INSTANCE_LOG}" > /dev/null; }
+wait_for "MuseScore connected to Browser MIDI" 60 midi_subscribed \
+    || fail midi "MuseScore did not connect to seqd's Browser MIDI device (see the instance log in container.log)"
+MSW_URL="${ORIGIN}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}" \
+    MSW_EXPECT_ID="${SPARE}" node "${REPO}/tests/browser/midi-check.mjs" > "${OUT}/browser-midi.log" 2>&1 &
+BROWSER_PID=$!
+midi_ready() { [[ -s "${OUT}/midi-ready.json" ]] || ! kill -0 "${BROWSER_PID}"; }
+wait_for "the page's MIDI bridge connected" 300 midi_ready || fail midi "the browser's MIDI bridge did not connect within 300s"
+[[ -s "${OUT}/midi-ready.json" ]] \
+    || fail midi "$(jq -r '.error // "the browser check stopped early"' "${OUT}/browser-result-midi.json" 2>/dev/null) (see browser-midi.log)"
+# nothing selected, then the first element, then note input mode there
+in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input' windowactivate --sync key --clearmodifiers Escape ctrl+Home n
+sleep 1
+echo '{}' > "${OUT}/midi-play.json"
+browser_status=0
+wait "${BROWSER_PID}" || browser_status=$?
+BROWSER_PID=""
+(( browser_status == 0 )) \
+    || fail midi "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-midi.json" 2>/dev/null) (see browser-midi.log)"
+saved_before="$(as_app stat -c %Y /scores/smoke/out/midi-input.mscz)"
+sleep 1
+in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input' windowactivate --sync key --clearmodifiers Escape ctrl+s
+midi_saved() { [[ "$(as_app stat -c %Y /scores/smoke/out/midi-input.mscz)" != "${saved_before}" ]]; }
+wait_for "the played score saved" 60 midi_saved || fail midi "MuseScore did not save the score on Ctrl+S"
+export_score /scores/smoke/out/midi-input.mscz /scores/smoke/out/midi-input-played.musicxml
+played="$(sudo python3 -I -c '
+import sys, xml.etree.ElementTree as ET
+measure = ET.parse(sys.argv[1]).getroot().find("part").find("measure")
+notes = []
+for note in measure.findall("note"):
+    pitch = note.find("pitch")
+    kind = note.findtext("type", "")
+    if pitch is None:
+        notes.append(f"rest/{kind}")
+    else:
+        alter = {"-1": "b", "1": "#"}.get(pitch.findtext("alter", "0"), "?")
+        notes.append(pitch.findtext("step") + (alter if pitch.find("alter") is not None else "") + pitch.findtext("octave") + "/" + kind)
+print(" ".join(notes))
+' "${WORK}/scores/smoke/out/midi-input-played.musicxml")"
+[[ "${played}" == "C4/quarter E4/quarter G4/quarter C5/quarter" ]] \
+    || fail midi "the first bar holds '${played}', expected C4 E4 G4 C5 as quarter notes"
+# the page's connection ended with the browser: seqd says how many messages it took
+feeder_closed() { as_app grep -E '\[seqd\] feeder [0-9]+ \(pid [0-9]+\) closed after [0-9]+ messages' "${INSTANCE_LOG}" > /dev/null; }
+wait_for "seqd's feeder closed" 30 feeder_closed || fail midi "seqd did not log the end of the page's MIDI connection"
+taken="$(as_app grep -oE 'closed after [0-9]+ messages' "${INSTANCE_LOG}" | tail -1 | grep -oE '[0-9]+')"
+(( taken >= 8 && taken < 200 )) \
+    || fail midi "seqd took ${taken} messages for 4 notes: the bridge sent system messages or did not thin pitch bend"
+# seqd emulates every sequencer call MuseScore made
+if as_app grep -E '\[seqd\] .*(is not implemented by seqd|is not a sequencer ioctl|internal error)' "${INSTANCE_LOG}" > "${OUT}/seqd-unimplemented.log"; then
+    fail midi "MuseScore made sequencer calls seqd does not emulate (see seqd-unimplemented.log)"
+fi
+pass midi "C4 E4 G4 C5 played on a Web MIDI keyboard entered as quarter notes; seqd took ${taken} messages and emulated every call MuseScore made"
+
 # ---- stopping the container closes every instance in time ----------------------
 stop_started="${SECONDS}"
 compose stop
