@@ -355,7 +355,14 @@ wait_for "MuseScore running in the spare" 180 musescore_running "${SPARE}" \
     || fail startup "MuseScore did not start in the spare instance within 180s"
 wait_for "MuseScore window mapped in the spare" 180 musescore_window "${SPARE}" \
     || fail startup "no visible MuseScore window in the spare instance within 180s"
-pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore"
+# the launcher's output reaches the container log and the instance's log as it is written, each
+# line marked with the instance
+launcher_line="[msw ${SPARE:0:8}] starting the session for /s/${SPARE}/"
+docker logs "${CONTAINER}" 2>&1 | grep -qxF "${launcher_line}" \
+    || fail startup "the spare's launcher output is not in the container log (expected the line '${launcher_line}')"
+as_app grep -qxF "${launcher_line}" "/run/musescore-web/instances/${SPARE}/instance.log" \
+    || fail startup "the spare's launcher output is not in its instance.log (expected the line '${launcher_line}')"
+pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore; its launcher's output in the container log and instance.log"
 
 # ---- network exposure, authentication and request origin --------------------
 published="$(docker port "${CONTAINER}")"
