@@ -124,6 +124,15 @@ in_instance_detached() {
 musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_BIN}" | tail -1 | grep -E '^[0-9]+$'; }
 musescore_running() { musescore_pid "$1" > /dev/null; }
 musescore_window() { in_instance "$1" xdotool search --onlyvisible --name 'MuseScore'; }
+# log_held_keys ID WHEN: log, and keep in held-keys-ID-WHEN.txt, the keys instance ID's X server holds down
+log_held_keys() {
+    local file="${OUT}/held-keys-${1:0:8}-$2.txt"
+    if in_instance "$1" python3 -I "${TOOL}" held-keys > "${file}" 2>&1; then
+        log "keys the X server of ${1:0:8} holds ($2): $(tr '\n' ' ' < "${file}")"
+    else
+        log "cannot read the keys the X server of ${1:0:8} holds ($2): $(tr '\n' ' ' < "${file}")"
+    fi
+}
 instance_env() {
     # instance_env ID VAR -> the value of VAR in instance ID's MuseScore environment
     local pid
@@ -731,6 +740,8 @@ pass tab-isolation "each tab's MuseScore has its own display, runtime, temporary
 in_instance "${A}" xdotool search --onlyvisible --name 'MuseScore' windowactivate --sync key --clearmodifiers ctrl+q
 a_quit() { ! musescore_running "${A}"; }
 wait_for "MuseScore in A quit" 60 a_quit || fail app-close "File > Quit did not end the MuseScore of instance ${A:0:8}"
+# a key the X server still holds down would reach the next window to take the focus, MuseScore's own
+log_held_keys "${A}" after-quit
 sleep 10
 for id in "${B}" "${C}"; do
     musescore_running "${id}" || fail app-close "quitting MuseScore in ${A:0:8} also ended the one in ${id:0:8}"
@@ -750,8 +761,12 @@ as_app /usr/local/bin/musescore-web-instance-close "${C}" 30 > "${OUT}/close-c.l
 in_instance_detached "${C}" musescore-shared-c /usr/local/bin/start-musescore "${SHARED}"
 shared_both() { api_get /msw/api/instances | jq -e --arg a "${A}" --arg c "${C}" --arg p "${SHARED}" \
     '[.instances[] | select((.id == $a or .id == $c) and (.shared_scores | index($p) != null))] | length == 2'; }
-wait_for "score reported open in A and C" 120 shared_both \
-    || fail shared-score "the manager does not report ${SHARED} open in both ${A:0:8} and ${C:0:8}: $(api_get /msw/api/instances)"
+if ! wait_for "score reported open in A and C" 120 shared_both; then
+    for id in "${A}" "${C}"; do
+        log_held_keys "${id}" shared-score
+    done
+    fail shared-score "the manager does not report ${SHARED} open in both ${A:0:8} and ${C:0:8}: $(api_get /msw/api/instances)"
+fi
 score_window() { in_instance "$1" xdotool search --onlyvisible --name 'simple'; }
 for id in "${A}" "${C}"; do
     wait_for "score window in ${id:0:8}" 60 score_window "${id}" \

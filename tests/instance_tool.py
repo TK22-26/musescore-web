@@ -20,6 +20,9 @@ sets it, and the Selkies session passes it to everything it starts).
                         user and capabilities (from /proc/PID/status, readable
                         for every process), and, where its environment can be
                         read, MSW_INSTANCE_ID, DISPLAY and XDG_RUNTIME_DIR
+  held-keys             the keys the X server on DISPLAY holds down
+                        (XQueryKeymap): keycode:keysym, one per line, or
+                        nothing; run it in a session with exec
 """
 
 from __future__ import annotations
@@ -150,6 +153,36 @@ def survey() -> None:
                          status.get("CapEff", "?")] + marks))
 
 
+def held_keys() -> int:
+    """Print the keys the X server on DISPLAY holds down, as keycode:keysym."""
+    import ctypes
+
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char * 32]
+    x11.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+    x11.XkbKeycodeToKeysym.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_int, ctypes.c_int]
+    x11.XKeysymToString.restype = ctypes.c_char_p
+    x11.XKeysymToString.argtypes = [ctypes.c_ulong]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        print(f"instance_tool: cannot open the X display {os.environ.get('DISPLAY', '(DISPLAY unset)')}",
+              file=sys.stderr)
+        return 1
+    keymap = (ctypes.c_char * 32)()
+    x11.XQueryKeymap(display, keymap)
+    for index, byte in enumerate(keymap.raw):
+        for bit in range(8):
+            if byte & (1 << bit):
+                keycode = 8 * index + bit
+                name = x11.XKeysymToString(x11.XkbKeycodeToKeysym(display, keycode, 0, 0))
+                print(f"{keycode}:{name.decode() if name else '?'}")
+    x11.XCloseDisplay(display)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "exec" and INSTANCE_ID.match(argv[1]):
         runtime_dir = f"{INSTANCES_DIR}/{argv[1]}/xdg"
@@ -172,6 +205,8 @@ def main(argv: list[str]) -> int:
     if argv == ["survey"]:
         survey()
         return 0
+    if argv == ["held-keys"]:
+        return held_keys()
     if len(argv) == 2 and argv[0] == "environ" and argv[1].isdigit():
         env = environ(int(argv[1]))
         if env is None:
