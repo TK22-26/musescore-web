@@ -11,7 +11,9 @@ These are estimates, not vendor requirements. Memory grows with the number of Mu
 (open tabs) the deployment allows: plan about 1.5 GB for each, plus 1 GB for the rest of the container.
 With the default limit of 4 that is 7 GB; start with 4 CPU cores, 8 GB RAM and 20–30 GB of free disk for
 images, configuration and scores. Allow more for large orchestral scores. No GPU is needed: each session
-renders and encodes on the CPU.
+renders and encodes on the CPU. MuseScore draws with Qt's software renderer, which repaints only what
+changed; the default OpenGL would run on a CPU rasteriser and repaint the whole window for every frame of
+the playback cursor, which in the release tests took five to ten times the CPU.
 
 ## 1. Install Docker
 

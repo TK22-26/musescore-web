@@ -53,7 +53,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | --- | --- |
 | Labels, notices | OCI labels, upstream version, every license file and the checksummed notice index are in the image |
 | Architecture, version | `file` on the MuseScore binary; `--long-version` reports the expected release |
-| Startup | Init completes, HTTPS answers, the session manager answers, and exactly one spare instance is ready with a visible MuseScore window; its launcher's output is in the container log and its `instance.log` |
+| Startup | Init completes, HTTPS answers, the session manager answers, and exactly one spare instance is ready with a visible MuseScore window; its launcher's output is in the container log and its `instance.log`; MuseScore's log says it renders with software, as the record the manager writes for its version requires |
 | Version, app window | MuseScore reports the expected version; its main window is at least 800 px wide and is the only window it shows: no startup dialog |
 | Exposure | Only `127.0.0.1:3001` is published; inside the container only port 3001 listens on TCP (every Selkies session is on a Unix socket) |
 | Auth | `/`, the instance API and an instance's page answer 401 without or with a wrong password, 200 with the right one |
@@ -72,7 +72,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Persistence | Settings and scores survive container recreation, with the configured ownership; the address of an instance from before the restart shows the ended page |
 | Tabs | Two tabs get instances of their own; a reload keeps its instance; a duplicated tab gets a new one and leaves the original connected; at the limit a tab gets the instance list and the API refuses with 503 |
 | Tab isolation | The three MuseScore processes have different displays, runtime, temporary and data directories |
-| App close | Quitting MuseScore in one tab ends only that MuseScore; the others keep running, the instance and container stay up, and the desktop menu can relaunch it |
+| App close | Ctrl+Q in one tab's MuseScore ends only that MuseScore, and its X server holds no key down afterwards; the others keep running, the instance and container stay up, and the desktop menu can relaunch it |
 | Shared score | The same score opened in two tabs is reported open in both by the manager, and both tabs show the warning naming it |
 | Manager restart | After SIGKILL, s6 restarts the session manager, which adopts all running instances; no MuseScore restarts, and a tab still renders |
 | Browser | A second browser context reconnects to a tab's instance, and the first page shows that it was taken over; a closed tab's instance ends as idle after the grace period, and its address shows the ended page |

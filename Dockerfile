@@ -340,6 +340,9 @@ RUN \
   test "$(grep -o -F "${scripts}" "${index}" | wc -l)" -eq 1
 
 # What depends on the MuseScore version installed:
+#   - the record that has MuseScore render with software rather than OpenGL,
+#     which the session manager writes into every instance's data directory:
+#     MuseScore takes it only when it names its own version (sessiond/profile.py);
 #   - the name of MuseScore's IPC server, musescore-app-ipc-<major version>
 #     (src/framework/multiwindows/internal/multiprocess/ipc/ipc.h), through
 #     which musescore-web-instance-close asks an instance's MuseScore to quit;
@@ -354,6 +357,7 @@ RUN \
   major="${MUSESCORE_VERSION%%.*}" && \
   case "${major}" in ''|*[!0-9]*) echo "cannot take a major version from '${MUSESCORE_VERSION}'" >&2; exit 1 ;; esac && \
   printf 'musescore-app-ipc-%s\n' "${major}" > /usr/share/musescore-web/musescore-ipc-server && \
+  printf '%s\n' "${MUSESCORE_VERSION}" > /usr/share/musescore-web/musescore-version && \
   settings=/defaults/MuseScore4.ini && \
   test "$(grep -c -x '\[application\]' "${settings}")" -eq 1 && \
   ! grep -q '^welcomeDialogLastShownVersion=' "${settings}" && \

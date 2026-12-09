@@ -11,7 +11,8 @@ carry    copied in from the persistent profile at the start; at the end each cha
          profile's copy is still what the instance started with.
 rescue   new_project.mscz, the autosave of an unsaved new score: moved to the rescue folder.
 archive  logs/: moved to the log archive, where it is kept for 7 days.
-discard  per-run state: deleted.
+discard  per-run state: deleted. This includes required_graphicsapi.dat, which the manager writes at
+         every start (see graphics_api_record).
 unknown  anything else: kept in place and reported, never deleted, so that a MuseScore upgrade that
          adds a file gets classified deliberately.
 
@@ -27,6 +28,7 @@ import enum
 import fnmatch
 import json
 import os
+import re
 import shutil
 import threading
 from collections import Counter
@@ -36,10 +38,24 @@ from pathlib import Path, PurePosixPath
 
 from . import log
 from .clock import Clock
-from .files import copy_atomically, copy_new_file, sha256_file, write_json_atomically
+from .files import copy_atomically, copy_new_file, sha256_file, write_atomically, write_json_atomically
 from .layout import Layout, is_instance_id
 
 LOG_RETENTION_SECONDS = 7 * 24 * 3600  # MuseScore's own retention for its logs
+
+# The graphics API MuseScore must render with, in the file MuseScore reads it from at its start
+# (src/framework/ui/graphicsapiprovider.cpp, GraphicsApiProvider::readData and requiredGraphicsApi):
+# "<app version>|<api name>|<status>". MuseScore takes the API when the version is its own and the
+# status is Checked (3, GraphicsApiProvider::Status); with any other version it starts over from
+# its default API. MuseScore writes the file itself only to step down from an API that failed, and
+# its last fallback is software, the one used here. The container has no GPU, so OpenGL would run on
+# a CPU rasteriser that repaints the whole window at every frame of the playback cursor: in the
+# release tests MuseScore took 117 % of a CPU (amd64) and 193 % (arm64) while playing, and 22 % and
+# 20 % with software rendering, which repaints only what changed.
+GRAPHICS_API_FILE = "required_graphicsapi.dat"
+GRAPHICS_API = "software"
+GRAPHICS_API_CHECKED = 3
+MUSESCORE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 
 
 class Kind(enum.Enum):
@@ -55,7 +71,8 @@ _CLASSES: tuple[tuple[Kind, tuple[str, ...]], ...] = (
                   "timesigs", "locale", "known_audio_plugins.json")),
     (Kind.RESCUE, ("new_project.mscz",)),
     (Kind.ARCHIVE, ("logs",)),
-    (Kind.DISCARD, ("session", "update", "update_request_history.json", "cloud_scores", "audioFile_*")),
+    (Kind.DISCARD, ("session", "update", "update_request_history.json", "cloud_scores", "audioFile_*",
+                    GRAPHICS_API_FILE)),
 )
 
 
@@ -93,6 +110,26 @@ class ProfileError(Exception):
     """The profile or an instance's data holds something that cannot be handled safely."""
 
 
+def read_musescore_version(path: Path) -> str:
+    """The version of the installed MuseScore, as the image build recorded it: major.minor.patch, the
+    form in which MuseScore compares it (Version::toString for a release)."""
+    try:
+        text = path.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError) as error:
+        raise ProfileError(f"cannot read the installed MuseScore's version from {path}: {error}") from error
+    version = text.removesuffix("\n")
+    if not MUSESCORE_VERSION.fullmatch(version):
+        raise ProfileError(f"{path} holds {text!r}, not a MuseScore release version (major.minor.patch)")
+    return version
+
+
+def graphics_api_record(musescore_version: str) -> bytes:
+    """The content of GRAPHICS_API_FILE that has MuseScore musescore_version render with GRAPHICS_API."""
+    if not MUSESCORE_VERSION.fullmatch(musescore_version):
+        raise ValueError(f"{musescore_version!r} is not a MuseScore release version (major.minor.patch)")
+    return f"{musescore_version}|{GRAPHICS_API}|{GRAPHICS_API_CHECKED}".encode("ascii")
+
+
 @dataclass
 class EndReport:
     rescued: list[str] = field(default_factory=list)
@@ -108,16 +145,18 @@ class _Manifest:
 
 
 class Profile:
-    def __init__(self, layout: Layout, clock: Clock, rescue_dir: Path) -> None:
+    def __init__(self, layout: Layout, clock: Clock, rescue_dir: Path, musescore_version: str) -> None:
         self._layout = layout
         self._clock = clock
         self._rescue_dir = rescue_dir
+        self._graphics_api_record = graphics_api_record(musescore_version)
         # seeding reads the profile and write-back reads and changes it: one instance at a time
         self._lock = threading.Lock()
 
     def seed(self, instance_id: str) -> None:
         """Create the instance's state and MuseScore data directories, holding the profile's carry
-        entries, and record what they are. On failure nothing is left behind."""
+        entries and the graphics API MuseScore is to use, and record the carry entries. On failure
+        nothing is left behind."""
         state_dir = self._layout.state_dir(instance_id)
         app_data = self._layout.user_app_data(instance_id)
         try:
@@ -133,6 +172,7 @@ class Profile:
                         target = app_data / relative
                         target.parent.mkdir(parents=True, exist_ok=True)
                         seeded[relative] = copy_new_file(source, target)
+                write_atomically(app_data / GRAPHICS_API_FILE, self._graphics_api_record)
                 # written last: an instance without a record never ran, see _write_back
                 _write_manifest(self._layout.seed_manifest(instance_id), _Manifest(seeded, []))
         except (OSError, ProfileError) as error:

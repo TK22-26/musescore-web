@@ -4,7 +4,8 @@
 // installed, waits until the stream renders and the page's audio runs, then
 // writes avsync-ready.json and waits for playback: the smoke test, which has
 // opened tests/fixtures/avsync.musicxml in that instance, starts it in
-// MuseScore. After the last bar the recording is analysed
+// MuseScore. After the last bar it writes avsync-played.json and waits for the
+// smoke test's avsync-measured.json. Then the recording is analysed
 // (av-sync-analysis.mjs) and written to av-sync.json, with the raw recording in
 // av-sync-raw.json, which holds what analyse() takes, so a run can be analysed
 // again. Fails unless every gate in GATE holds.
@@ -78,6 +79,11 @@ await run.run(async (browser) => {
   await sleep(8_000);
   await run.screenshot(page, 'avsync-playing');
   await sleep((bars - 8) * GATE.barMs + 2_000);
+  // the smoke test measures the CPU time every process used over the playback, this browser's
+  // included, so it takes its second snapshot while the browser still runs: now, before it
+  // writes avsync-measured.json
+  run.writeJson('avsync-played.json', { at: Date.now() });
+  await run.waitForFile('avsync-measured.json', 60_000);
 
   const raw = await page.evaluate(async () => ({
     ...window.__av,

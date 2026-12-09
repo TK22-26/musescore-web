@@ -176,7 +176,8 @@ export function analyse(raw, { bars, baselineEnd }) {
     // dropped frames cost only the bars they border, which minValidBars bounds
     skippedRate: raw.decoded.length ? round(skipped / raw.decoded.length, 3) : null,
     maxQueued: analysed.reduce((m, d) => Math.max(m, d.queued ?? 0), 0),
-    frame: raw.analyser?.frame ?? null,
+    // every format the decoder gave, with its frame count: the stream's size, and any other
+    formats: (raw.analyser?.formats ?? []).map(({ key, ...format }) => format),
   };
   if (analysed.length === 0) {
     fail('no decoded video frame reached the analyser: the page does not decode through VideoDecoder');
