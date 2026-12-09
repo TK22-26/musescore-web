@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import http.server
+import socket
 import socketserver
 import stat
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +15,9 @@ from .http_api import Api, Request, json_response
 
 COMMON_HEADERS = (("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"))
 REQUEST_TIMEOUT_SECONDS = 120  # an idle keep-alive connection is closed after this
+# A request body the API takes none of is drained after the answer, for at most this long and this much
+LINGER_SECONDS = 2.0
+LINGER_BYTES = 1 << 20
 
 
 class RequestHandler(http.server.BaseHTTPRequestHandler):
@@ -45,6 +50,32 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(response.body)
+        if has_body:
+            self._drain_unread_body()
+
+    def _drain_unread_body(self) -> None:
+        """Ends the connection after an answer to a request whose body is not read: a lingering
+        close (RFC 9112, section 9.6). Closed with the body unread, the socket would be reset, and
+        a client still sending its body would get the reset instead of the answer. So the write
+        side is shut, which the client reads as the answer's end, and what the client still sends
+        is read and discarded until it ends or the limits are reached."""
+        self.wfile.flush()
+        deadline = time.monotonic() + LINGER_SECONDS
+        drained = 0
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            while drained < LINGER_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(65536)
+                if not chunk:
+                    return
+                drained += len(chunk)
+        except OSError:
+            # a timeout, or the client reset or went away: either way nothing is left to protect
+            return
 
     # HEAD is left to the base class (501): its answer must not carry the body _serve writes
     do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = do_OPTIONS = _serve
