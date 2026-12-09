@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:11:00 -0500
+Subject: [PATCH 11/14] fix(web): Follow a picture whose lag steps by one
+ refresh, with a 10 ms A/V sync deadband
+
+The release tests found the picture's lag stepping down by one display
+refresh, 18 to 22 ms, at some moment 10 to 30 s into playback and staying
+there. Chrome expects a <video> frame on the screen a moving average of its
+compositor's receive-to-present time after the frame is submitted, and that
+average dropped by a refresh, all of it between the decoder's output and
+the expected display time. The controller's medians, meanwhile, varied by
+about 3 ms either way from one reading to the next: about -2 ms of skew
+before the step, about -22 ms after it. A deadband of 20 ms, chosen to sit
+past one refresh, answered such a step only where a reading happened to
+fall past it, and a reading back inside it started the wait to lower over.
+
+The deadband is 10 ms: past the medians' own variation and below one
+refresh, so a step is followed, the delay rising at once where the picture
+fell behind and coming down after a window where it got ahead, while the
+variation moves nothing. It stays well inside EBU R37's tolerance and
+ITU-R BT.1359's threshold of detectability.
+
+The audit drives a median moving by 3 ms either way, which holds the delay,
+and one stepping up by a refresh, which the delay follows.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/av_sync_audit.ts        | 29 ++++++++++++++++++++---------
+ web/selkies-web-core/lib/av-sync.ts | 22 +++++++++++++++-------
+ 2 files changed, 35 insertions(+), 16 deletions(-)
+
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+index 7634381d..23870685 100644
+--- a/tests/tools/av_sync_audit.ts
++++ b/tests/tools/av_sync_audit.ts
+@@ -14,8 +14,10 @@
+  * while a capture at or before the clock's origin hands the whole message back
+  * with the fault named and no capture. The
+  * controller raises the delay by the skew where the picture runs behind the
+- * sound, holds it while the picture's lag jitters by a refresh either way, and
+- * also while its median steps by one, lowers it only once the picture has
++ * sound, holds it while the picture's lag jitters by a refresh either way and
++ * while its median moves by 3 ms either way, as the medians did between
++ * readings in the release tests, follows a median that steps by one refresh
++ * and stays there, lowers it only once the picture has
+  * stayed ahead by more than the deadband for a whole window, never below 0,
+  * holds at 0 with nothing to shed, decides nothing short of
+  * lags on both sides, stops at its ceiling and says so, and reads the sound's
+@@ -123,15 +125,23 @@ check('a picture 60 ms behind its sound raises the delay by the skew', Math.abs(
+ check('the reading says the picture caught up', Math.abs(last(r).skewMs ?? NaN) < 1e-9, last(r));
+ 
+ // The picture's lag jitters by a refresh either way of 110 ms, and its median
+-// steps by one: the delay stays.
++// moves by 3 ms either way: the delay stays. Its median then steps by one
++// refresh and stays there: the delay follows.
+ const jittered = (centre: number) => (i: number): number => centre + [-FRAME, 0, FRAME, 0, FRAME, -FRAME, 0][i % 7];
+ run(c, 10_000, jittered(80 + 30), 20);
+-const raised = c.delayMs;
++let raised = c.delayMs;
+ r = run(c, 10_000, jittered(80 + 30), 20);
+ check('a picture jittering by a refresh either way holds the delay', c.delayMs === raised && r.every((x) => x.delayMs === raised),
+   r.map((x) => x.delayMs));
+-r = run(c, 6000, jittered(80 + 30 + FRAME), 20);
+-check('a median that steps by one refresh holds the delay', c.delayMs === raised, { raised, now: c.delayMs, skew: last(r).skewMs });
++r = [...run(c, 3000, jittered(80 + 30 + 3), 20), ...run(c, 3000, jittered(80 + 30 - 3), 20), ...run(c, 3000, jittered(80 + 30), 20)];
++check('a median that moves by 3 ms either way holds the delay', r.every((x) => x.delayMs === raised),
++  r.map((x) => [x.delayMs, x.skewMs]));
++r = run(c, 3000, jittered(80 + 30 + FRAME), 20);
++// Within a microsecond: the lags sit on the clocks' offset, where a double
++// keeps a quarter of one.
++check('a median that steps up by one refresh raises the delay with it, once it moves',
++  Math.abs(c.delayMs - (raised + FRAME)) < 1e-3 && r.filter((x) => x.delayMs !== c.delayMs).length <= 2, r.map((x) => x.delayMs));
++raised = c.delayMs;
+ 
+ // The picture speeds up: nothing moves for a window, then the delay comes down.
+ r = run(c, 2000, () => 30, 20);
+@@ -149,9 +159,9 @@ check('with no delay held a picture ahead holds at 0', c.delayMs === 0 && r.ever
+ r = run(c, 3000, () => 300, 20);
+ check(`a picture past the ceiling holds the delay at ${SYNC_MAX_DELAY_MS} ms and says so`,
+   c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped && (last(r).skewMs ?? 0) > 0, last(r));
+-r = run(c, 3000, () => 160, 20);
++r = run(c, 3000, () => 165, 20);
+ check('within the deadband below the ceiling it holds there, the ceiling no longer binding',
+-  c.delayMs === SYNC_MAX_DELAY_MS && !last(r).capped && Math.abs((last(r).skewMs ?? NaN) + 10) < 1e-9, last(r));
++  c.delayMs === SYNC_MAX_DELAY_MS && !last(r).capped && Math.abs((last(r).skewMs ?? NaN) + 5) < 1e-9, last(r));
+ 
+ // The sound's own lag decides: a packet measured while 40 ms of delay was held
+ // is handed over without it, so the delay settles once rather than climbing.
+@@ -169,7 +179,8 @@ const w = new AvSyncController();
+ for (let i = 0; i < SYNC_MIN_SAMPLES * 4; i++) { w.noteVideo(now, OFFSET + 90); w.noteAudio(now, OFFSET + 10); }
+ const stale = w.update(now + 2500);
+ check('lags older than the window decide nothing', stale.neededMs === null && w.delayMs === 0 && stale.videoSamples === 0, stale);
+-check(`the deadband is past one refresh at 60 Hz (${SYNC_DEADBAND_MS} ms)`, SYNC_DEADBAND_MS > FRAME);
++check(`the deadband is past the medians' 3 ms of variation and below one refresh at 60 Hz (${SYNC_DEADBAND_MS} ms)`,
++  SYNC_DEADBAND_MS > 3 && SYNC_DEADBAND_MS < FRAME);
+ w.reset();
+ check('a reset forgets the delay', w.delayMs === 0 && w.reading.neededMs === null);
+ 
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+index f3db9292..47182d9f 100644
+--- a/web/selkies-web-core/lib/av-sync.ts
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -153,14 +153,22 @@ export const SYNC_MIN_SAMPLES = 10;
+ 
+ /**
+  * How far, in ms, the needed delay may stray from the one held before the
+- * held one follows it. A frame reaches the screen only at a refresh, so a
+- * picture's lag moves in steps of one (16.7 ms at 60 Hz) with no change in the
+- * stream; twenty is past one such step, so a median that shifts by a refresh
+- * does not move the delay back and forth, and below the 40 ms by which a sound
+- * may lead its picture before viewers notice (EBU R37's tolerance, ITU-R
+- * BT.1359's threshold of detectability is 45 ms).
++ * held one follows it. In the release tests the controller's medians varied
++ * by about 3 ms either way from one reading to the next, while the picture's
++ * presentation moved by one display refresh (16.7 ms at 60 Hz) and stayed
++ * there: Chrome expects a `<video>` frame on the screen a moving average of
++ * its compositor's receive-to-present time after the frame is submitted, and
++ * that average stepped down by a refresh at some moment 10 to 30 s into
++ * playback, taking the picture's median lag down by 18 to 22 ms for good,
++ * all of it between the decoder's output and the expected display time. A
++ * frame also reaches the screen only at a refresh, so a lag can move in such
++ * steps with no change in the stream at all. Ten is past the medians' own
++ * variation and below one refresh, so such a move is followed and the
++ * variation is not. It is well inside what viewers tolerate: EBU R37 allows a
++ * sound 40 ms ahead of its picture or 60 ms behind it, and ITU-R BT.1359 puts
++ * the threshold of detectability at 45 ms ahead and 125 ms behind.
+  */
+-export const SYNC_DEADBAND_MS = 20;
++export const SYNC_DEADBAND_MS = 10;
+ 
+ /**
+  * The most delay, in ms, the sync adds to the sound. A picture further behind
