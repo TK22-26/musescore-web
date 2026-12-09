@@ -438,6 +438,25 @@ class Server(unittest.TestCase):
         response = connection.getresponse()
         self.assertEqual((response.status, response.getheader("Connection")), (400, "close"))
 
+    def test_answer_reaches_a_client_still_sending_its_body(self) -> None:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.settimeout(5)
+        client.connect(str(self.socket_path))
+        body_size = 256 * 1024
+        client.sendall(f"POST /msw/api/instances HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\n"
+                       f"Content-Length: {body_size}\r\n\r\n".encode())
+        answer = b""
+        while True:  # the whole answer, up to the end the server's shut write side marks
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            answer += chunk
+        self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
+        self.assertIn(b"\r\nConnection: close\r\n", answer)
+        # only now the body: the server still reads, so sending it is neither refused nor reset
+        client.sendall(b"x" * body_size)
+
     def test_head_is_not_served(self) -> None:
         connection = self.connect()
         connection.request("HEAD", "/")
