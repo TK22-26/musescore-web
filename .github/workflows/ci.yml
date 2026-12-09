@@ -61,8 +61,12 @@ jobs:
       - name: JavaScript
         run: |
           node --version
-          for f in root/usr/share/musescore-web/client-overlay/*.js root/usr/local/lib/musescore-web/sessiond/static/*.js \
-              tests/browser/*.js tests/browser/*.mjs; do
+          # a pattern that matches nothing is no file to check, not a file named by the pattern
+          shopt -s nullglob
+          scripts=(root/usr/share/musescore-web/client-overlay/*.js root/usr/local/lib/musescore-web/sessiond/static/*.js
+            tests/browser/*.js tests/browser/*.mjs)
+          (( ${#scripts[@]} > 0 )) || { echo "::error::no JavaScript found to check"; exit 1; }
+          for f in "${scripts[@]}"; do
             node --check "$f"
           done
           node --test tests/browser/*.test.mjs
