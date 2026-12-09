@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 13:11:00 -0500
-Subject: [PATCH 11/14] fix(web): Follow a picture whose lag steps by one
+Subject: [PATCH 11/16] fix(web): Follow a picture whose lag steps by one
  refresh, with a 10 ms A/V sync deadband
 
 The release tests found the picture's lag stepping down by one display
