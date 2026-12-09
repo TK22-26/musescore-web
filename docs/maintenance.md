@@ -53,16 +53,17 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Labels, notices | OCI labels, upstream version, every license file and the checksummed notice index are in the image |
 | Architecture, version | `file` on the MuseScore binary; `--long-version` reports the expected release |
 | Startup | Init completes, HTTPS answers, the session manager answers, and exactly one spare instance is ready with a visible MuseScore window |
+| Version, app window | MuseScore reports the expected version; its main window is at least 800 px wide and is the only window it shows: no startup dialog |
 | Exposure | Only `127.0.0.1:3001` is published; inside the container only port 3001 listens on TCP (every Selkies session is on a Unix socket) |
 | Auth | `/`, the instance API and an instance's page answer 401 without or with a wrong password, 200 with the right one |
 | Origin | An authenticated WebSocket upgrade of an instance from a foreign origin is refused with 403 |
 | CSRF | The instance API refuses to start a MuseScore for a request from another origin, marked cross-site, or without an `Origin` (403), and none is started |
 | Non-root, hardening | MuseScore runs as the session user, never root; `sudo` is unusable |
-| Instance directories | MuseScore's `TMPDIR` (with its IPC socket) and `XDG_DATA_HOME` are the instance's own; there is no IPC socket in the shared `/tmp` |
+| Instance directories | MuseScore's `TMPDIR` (with its IPC socket, named as the image records it for the close command) and `XDG_DATA_HOME` are the instance's own; there is no IPC socket in the shared `/tmp` |
 | Links | MuseScore's environment names the link handler as `BROWSER`, with no `DEFAULT_BROWSER` and no executable `xdg-open` ahead of it. Driven with xdotool, the handler shows a sign-in link, copies it to the clipboard, refuses an address from another attempt, and delivers the matching one to a stand-in loopback listener |
 | Audio routing, latency | MuseScore holds a playback stream on its instance's PulseAudio server, which Selkies streams to the browser. That stream buffers no more than the seeded output buffer, so the setting reached the audio path |
 | Export | Simple and complex fixtures export to PDF, MIDI, MusicXML and MSCZ; the MSCZ reopens and re-exports without losing notation |
-| Settings | The seeded scores folder, disabled in-app update check, output buffer, 2-minute autosave and autostart persist in `/config` |
+| Settings | The seeded scores folder, disabled in-app update check, output buffer, 2-minute autosave, completed first-launch setup and welcome dialog (off, counted as shown for this MuseScore version) and autostart persist in `/config` |
 | Hand-over | Headless Chrome opens the address and is given the ready spare, renders it, and a new spare is started |
 | A/V sync | MuseScore plays a fixture with one note per bar and one bar per system. In the page, a probe on the audio output and the presented video frames time, bar by bar, the note against the first frame showing the cursor on its system. The median offset must be within −30 to +20 ms (sound late is positive), with p90 − p10 ≤ 25 ms and drift ≤ 5 ms, over at least 15 bars. The run records it in `av-sync.json`. CI has no sound card, so a real output device adds its own latency (wired: 10–40 ms; Bluetooth: far more), which the window allows for |
 | Shutdown | `docker compose stop` ends every instance through the manager within the 45-second grace period |

@@ -125,6 +125,11 @@ history and open scores. All of them share `/scores` and MuseScore's settings:
   MuseScore ends, for the ones started after it. When two tabs changed the same one, the MuseScore that
   ends last wins.
 
+Because every tab starts MuseScore anew, a new deployment starts with MuseScore's first-launch setup
+marked as done and its welcome dialog turned off, so that a tab opens on MuseScore itself. The theme and
+the other choices of the first-launch setup are in **Edit → Preferences**. After an update to a newer
+MuseScore, its welcome dialog appears in tabs again until you turn it off in the dialog.
+
 | Situation | What happens |
 | --- | --- |
 | New tab | Gets a MuseScore of its own. The spare instance kept ready makes this immediate; without one, the page shows a short wait while MuseScore starts |

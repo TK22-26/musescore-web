@@ -1,16 +1,34 @@
-"""Ask the MuseScore of one instance to close, the way closing its window would.
+"""Ask the MuseScore of one instance to quit, the way its own File > Quit does.
 
 The session manager stops an instance whose tab has gone (after the grace
 period), one the user closes from the instance list, and every instance when the
 container stops. MuseScore has no handler for SIGTERM: a signal ends it without
-saving its workspaces or session. A window close does both, and for a score with
-unsaved changes MuseScore asks whether to save it instead of closing; its
-autosave then stays in place for recovery.
+saving its workspaces or session. Its Quit action does both
+(ApplicationActionController::quit): it closes the score, asking whether to save
+one with unsaved changes (its autosave then stays in place for recovery), and
+exits, whatever window or dialog is in front. Closing its windows instead does
+not work while a dialog is open, such as the first-launch setup or the
+Preferences: Qt does not deliver a close to a window that a modal dialog blocks.
 
-This program finds the MuseScore processes of the instance (those running
-MuseScore's executable whose environment carries MSW_INSTANCE_ID), connects to the instance's X display with the
-instance's own Xauthority (both from that environment), sends WM_DELETE_WINDOW
-to MuseScore's visible top-level windows, and waits for the processes to exit.
+MuseScore's instances talk over an IPC server on a Unix socket in their TMPDIR,
+a QLocalServer named musescore-app-ipc-<major version>
+(src/framework/multiwindows/internal/multiprocess/ipc, MuseScore 4.7.8). Every
+MuseScore on it runs its Quit action when another client broadcasts
+METHOD_QUIT (MultiProcessProvider::onMsg), the message MuseScore itself sends to
+quit all its instances. Every instance of MuseScore Web has its own TMPDIR, so
+the server this program reaches is that of the instance's MuseScore alone. The
+protocol (ipc.cpp, ipcsocket.cpp, ipcserver.cpp):
+
+  - connect, then send this client's id, raw UTF-8;
+  - the server answers every client with an ipc_metainfo message, which tells
+    this client it has registered the id;
+  - from then on, every message is a 32-bit big-endian length followed by that
+    many bytes (at most 4096) of compact JSON: srcID, destID, type (1 is a
+    notification), method and args. The server passes a message whose destID
+    is "broadcast" to every other client, MuseScore's own among them.
+
+The image build records the server name in IPC_SERVER_NAME_FILE, from the
+version of MuseScore it installs.
 
 Exit status: 0 when no MuseScore of the instance is running (any more), 1 when
 one is still running at the deadline, 2 on an error (reported on stderr).
@@ -18,39 +36,36 @@ one is still running at the deadline, 2 on an error (reported on stderr).
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.util
+import json
 import os
 import re
+import socket
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 # What a MuseScore process runs (the image build checks it is there). Its name in /proc/PID/comm is
 # no use: MuseScore names its main thread "main", and that is the process's name.
 MUSESCORE_EXECUTABLE = "/opt/musescore/bin/mscore4portable"
+IPC_SERVER_NAME_FILE = Path("/usr/share/musescore-web/musescore-ipc-server")
+IPC_SERVER_NAME = re.compile(r"musescore-app-ipc-[0-9]+")
+IPC_MAX_PACKAGE = 4096       # ipc.h MAX_PACKAGE_SIZE
+IPC_NOTIFY = 1               # ipc.h MsgType::Notify
+IPC_IO_TIMEOUT_SECONDS = 5.0
 INSTANCE_ID = re.compile(r"^[0-9a-f]{32}$")
 POLL_SECONDS = 0.2
 
-# Xlib constants (X11/X.h)
-CLIENT_MESSAGE = 33
-IS_VIEWABLE = 2
-ANY_PROPERTY_TYPE = 0
-SUCCESS = 0
-NO_EVENT_MASK = 0
-CURRENT_TIME = 0
-
 
 class CloseError(RuntimeError):
-    """The instance cannot be asked to close, with a message for the log."""
+    """The instance cannot be asked to quit, with a message for the log."""
 
 
 @dataclass(frozen=True)
 class MuseScoreProcess:
     pid: int
-    display: str
-    xauthority: str
+    tmpdir: str
 
 
 def read_environ(entry: Path) -> dict[str, str] | None:
@@ -61,8 +76,8 @@ def read_environ(entry: Path) -> dict[str, str] | None:
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return None
     env: dict[str, str] = {}
-    for entry in raw.split(b"\0"):
-        name, sep, value = entry.partition(b"=")
+    for item in raw.split(b"\0"):
+        name, sep, value = item.partition(b"=")
         if sep:
             env[name.decode(errors="replace")] = value.decode(errors="replace")
     return env
@@ -83,168 +98,76 @@ def musescore_processes(instance_id: str, proc: Path = Path("/proc")) -> list[Mu
         env = read_environ(entry)
         if env is None or env.get("MSW_INSTANCE_ID") != instance_id:
             continue
-        display = env.get("DISPLAY", "")
-        xauthority = env.get("XAUTHORITY", "")
-        if not display or not xauthority:
-            raise CloseError(f"MuseScore process {entry.name} has no DISPLAY or XAUTHORITY in its environment")
-        found.append(MuseScoreProcess(int(entry.name), display, xauthority))
+        tmpdir = env.get("TMPDIR", "")
+        if not tmpdir:
+            raise CloseError(f"MuseScore process {entry.name} has no TMPDIR in its environment")
+        found.append(MuseScoreProcess(int(entry.name), tmpdir))
     return found
 
 
-class XWindowAttributes(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_int), ("y", ctypes.c_int),
-        ("width", ctypes.c_int), ("height", ctypes.c_int),
-        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
-        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
-        ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
-        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
-        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
-        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
-        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
-        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
-        ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", ctypes.c_int),
-        ("screen", ctypes.c_void_p),
-    ]
-
-
-class XClientMessageEvent(ctypes.Structure):
-    _fields_ = [
-        ("type", ctypes.c_int), ("serial", ctypes.c_ulong),
-        ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
-        ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
-        ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
-    ]
-
-
-class XEvent(ctypes.Union):
-    _fields_ = [("xclient", XClientMessageEvent), ("pad", ctypes.c_long * 24)]
-
-
-def load_xlib() -> ctypes.CDLL:
-    name = ctypes.util.find_library("X11")
-    if name is None:
-        raise CloseError("libX11 is not installed")
-    xlib = ctypes.CDLL(name)
-    xlib.XOpenDisplay.restype = ctypes.c_void_p
-    xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    xlib.XDefaultRootWindow.restype = ctypes.c_ulong
-    xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-    xlib.XInternAtom.restype = ctypes.c_ulong
-    xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-    xlib.XQueryTree.argtypes = [
-        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint),
-    ]
-    xlib.XGetWindowProperty.argtypes = [
-        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long, ctypes.c_int,
-        ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
-        ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
-    ]
-    xlib.XGetWMProtocols.argtypes = [
-        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
-        ctypes.POINTER(ctypes.c_int),
-    ]
-    xlib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
-    xlib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(XEvent)]
-    xlib.XFree.argtypes = [ctypes.c_void_p]
-    xlib.XFlush.argtypes = [ctypes.c_void_p]
-    xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    xlib.XSetErrorHandler.restype = ctypes.c_void_p
-    return xlib
-
-
-# A window can disappear while it is being inspected; Xlib's default error
-# handler would end the program for that. Errors are ignored and every call's
-# own status is checked instead.
-_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-_ignore_x_errors = _ERROR_HANDLER_TYPE(lambda display, event: 0)
-
-
-def close_windows(xlib: ctypes.CDLL, display_name: str, pids: set[int]) -> int:
-    """Send WM_DELETE_WINDOW to the visible top-level windows of `pids`; the number sent."""
-    xlib.XSetErrorHandler(_ignore_x_errors)
-    display = xlib.XOpenDisplay(display_name.encode())
-    if not display:
-        raise CloseError(f"cannot open X display {display_name}")
+def ipc_server_name(path: Path = IPC_SERVER_NAME_FILE) -> str:
     try:
-        net_wm_pid = xlib.XInternAtom(display, b"_NET_WM_PID", 1)
-        wm_protocols = xlib.XInternAtom(display, b"WM_PROTOCOLS", 1)
-        wm_delete = xlib.XInternAtom(display, b"WM_DELETE_WINDOW", 1)
-        if not (net_wm_pid and wm_protocols and wm_delete):
-            return 0  # no client has set these atoms yet: no closable window
-        sent = 0
-        for window in all_windows(xlib, display, xlib.XDefaultRootWindow(display)):
-            if window_pid(xlib, display, window, net_wm_pid) not in pids:
-                continue
-            attributes = XWindowAttributes()
-            if not xlib.XGetWindowAttributes(display, window, ctypes.byref(attributes)):
-                continue
-            if attributes.map_state != IS_VIEWABLE or attributes.override_redirect:
-                continue
-            if wm_delete not in window_protocols(xlib, display, window):
-                continue
-            event = XEvent()
-            event.xclient.type = CLIENT_MESSAGE
-            event.xclient.window = window
-            event.xclient.message_type = wm_protocols
-            event.xclient.format = 32
-            event.xclient.data[0] = wm_delete
-            event.xclient.data[1] = CURRENT_TIME
-            if xlib.XSendEvent(display, window, 0, NO_EVENT_MASK, ctypes.byref(event)):
-                sent += 1
-        xlib.XFlush(display)
-        return sent
-    finally:
-        xlib.XCloseDisplay(display)
+        name = path.read_text().strip()
+    except OSError as error:
+        raise CloseError(f"cannot read MuseScore's IPC server name from {path}: {error}") from error
+    if not IPC_SERVER_NAME.fullmatch(name):
+        raise CloseError(f"{path} names {name!r}, not a MuseScore IPC server")
+    return name
 
 
-def all_windows(xlib: ctypes.CDLL, display: int, root: int) -> list[int]:
-    windows, pending = [], [root]
-    while pending:
-        parent = pending.pop()
-        root_return, parent_return = ctypes.c_ulong(), ctypes.c_ulong()
-        children = ctypes.POINTER(ctypes.c_ulong)()
-        count = ctypes.c_uint()
-        if not xlib.XQueryTree(display, parent, ctypes.byref(root_return), ctypes.byref(parent_return),
-                               ctypes.byref(children), ctypes.byref(count)):
-            continue
-        found = [children[i] for i in range(count.value)]
-        if children:
-            xlib.XFree(children)
-        windows.extend(found)
-        pending.extend(found)
-    return windows
+def _receive_exactly(connection: socket.socket, size: int) -> bytes:
+    data = b""
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise CloseError("MuseScore's IPC server closed the connection")
+        data += chunk
+    return data
 
 
-def window_pid(xlib: ctypes.CDLL, display: int, window: int, net_wm_pid: int) -> int | None:
-    actual_type, actual_format = ctypes.c_ulong(), ctypes.c_int()
-    items, after = ctypes.c_ulong(), ctypes.c_ulong()
-    data = ctypes.POINTER(ctypes.c_ubyte)()
-    status = xlib.XGetWindowProperty(display, window, net_wm_pid, 0, 1, 0, ANY_PROPERTY_TYPE,
-                                     ctypes.byref(actual_type), ctypes.byref(actual_format),
-                                     ctypes.byref(items), ctypes.byref(after), ctypes.byref(data))
-    if status != SUCCESS or not data:
-        return None
+def _receive_message(connection: socket.socket) -> dict[str, object]:
+    size = int.from_bytes(_receive_exactly(connection, 4), "big")
+    if size > IPC_MAX_PACKAGE:
+        raise CloseError(f"MuseScore's IPC server sent a message of {size} bytes, more than {IPC_MAX_PACKAGE}")
     try:
-        if actual_format.value != 32 or items.value != 1:
-            return None
-        # format-32 properties are returned as an array of C long
-        return ctypes.cast(data, ctypes.POINTER(ctypes.c_long))[0]
-    finally:
-        xlib.XFree(data)
+        message = json.loads(_receive_exactly(connection, size))
+    except ValueError as error:
+        raise CloseError(f"MuseScore's IPC server sent a message that is not JSON: {error}") from error
+    if not isinstance(message, dict):
+        raise CloseError("MuseScore's IPC server sent a message that is not a JSON object")
+    return message
 
 
-def window_protocols(xlib: ctypes.CDLL, display: int, window: int) -> set[int]:
-    protocols = ctypes.POINTER(ctypes.c_ulong)()
-    count = ctypes.c_int()
-    if not xlib.XGetWMProtocols(display, window, ctypes.byref(protocols), ctypes.byref(count)):
-        return set()
+def _send_message(connection: socket.socket, message: dict[str, object]) -> None:
+    data = json.dumps(message, separators=(",", ":")).encode()
+    if len(data) > IPC_MAX_PACKAGE:
+        raise CloseError(f"an IPC message of {len(data)} bytes is more than MuseScore accepts")
+    connection.sendall(len(data).to_bytes(4, "big") + data)
+
+
+def request_quit(socket_path: str) -> socket.socket:
+    """Broadcast METHOD_QUIT on the MuseScore IPC server at socket_path. Returns the connection, open:
+    closing it at once could end it before the server has passed the message on."""
+    client_id = uuid.uuid4().hex
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connection.settimeout(IPC_IO_TIMEOUT_SECONDS)
     try:
-        return {protocols[i] for i in range(count.value)}
-    finally:
-        xlib.XFree(protocols)
+        connection.connect(socket_path)
+        connection.sendall(client_id.encode())
+        # the server takes everything it has received as the id, so nothing more may be sent before
+        # it has answered
+        answer = _receive_message(connection)
+        if answer.get("method") != "ipc_metainfo":
+            raise CloseError(f"MuseScore's IPC server answered {answer.get('method')!r}, expected 'ipc_metainfo'")
+        _send_message(connection, {"srcID": client_id, "destID": "broadcast", "type": IPC_NOTIFY,
+                                   "method": "METHOD_QUIT", "args": []})
+    except OSError as error:
+        connection.close()
+        raise CloseError(f"cannot ask MuseScore to quit over {socket_path}: {error}") from error
+    except CloseError:
+        connection.close()
+        raise
+    return connection
 
 
 def wait_until_gone(pids: set[int], deadline: float) -> bool:
@@ -265,15 +188,13 @@ def main(argv: list[str]) -> int:
         processes = musescore_processes(instance_id)
         if not processes:
             return 0
-        displays = {(p.display, p.xauthority) for p in processes}
-        if len(displays) != 1:
-            raise CloseError(f"MuseScore processes of instance {instance_id} are on several displays: {sorted(displays)}")
-        display_name, xauthority = displays.pop()
-        os.environ["XAUTHORITY"] = xauthority
-        pids = {p.pid for p in processes}
-        sent = close_windows(load_xlib(), display_name, pids)
+        tmpdirs = {p.tmpdir for p in processes}
+        if len(tmpdirs) != 1:
+            raise CloseError(f"MuseScore processes of instance {instance_id} have several TMPDIRs: {sorted(tmpdirs)}")
+        connection = request_quit(os.path.join(tmpdirs.pop(), ipc_server_name()))
     except CloseError as error:
         print(f"musescore-web-instance-close: {error}", file=sys.stderr)
         return 2
-    print(f"musescore-web-instance-close: asked {sent} MuseScore window(s) of {instance_id[:8]} to close")
-    return 0 if wait_until_gone(pids, deadline) else 1
+    with connection:
+        print(f"musescore-web-instance-close: asked the MuseScore of {instance_id[:8]} to quit")
+        return 0 if wait_until_gone({p.pid for p in processes}, deadline) else 1

@@ -259,6 +259,27 @@ RUN \
   sed -i "s#${anchor}#&<script src=\"msw-guard.js\"></script>#" "${index}" && \
   test "$(grep -o -F '<script src="msw-guard.js"></script>' "${index}" | wc -l)" -eq 1
 
+# What depends on the MuseScore version installed:
+#   - the name of MuseScore's IPC server, musescore-app-ipc-<major version>
+#     (src/framework/multiwindows/internal/multiprocess/ipc/ipc.h), through
+#     which musescore-web-instance-close asks an instance's MuseScore to quit;
+#   - in the settings a new deployment starts with, the version whose welcome
+#     dialog counts as shown. Every tab starts a MuseScore of its own, and
+#     MuseScore shows its startup dialogs on every start, forcing the welcome
+#     dialog on while this version is older than its own (StartupScenario).
+#     With the installed version here, and the dialog off, a tab opens on
+#     MuseScore itself; an image with a newer MuseScore shows it again once.
+RUN \
+  set -eu && \
+  major="${MUSESCORE_VERSION%%.*}" && \
+  case "${major}" in ''|*[!0-9]*) echo "cannot take a major version from '${MUSESCORE_VERSION}'" >&2; exit 1 ;; esac && \
+  printf 'musescore-app-ipc-%s\n' "${major}" > /usr/share/musescore-web/musescore-ipc-server && \
+  settings=/defaults/MuseScore4.ini && \
+  test "$(grep -c -x '\[application\]' "${settings}")" -eq 1 && \
+  ! grep -q '^welcomeDialogLastShownVersion=' "${settings}" && \
+  sed -i "/^\[application\]\$/a welcomeDialogLastShownVersion=${MUSESCORE_VERSION}" "${settings}" && \
+  test "$(grep -c -x "welcomeDialogLastShownVersion=${MUSESCORE_VERSION}" "${settings}")" -eq 1
+
 # The programs must run with the packages above, and the proxy configuration
 # must load (with a throwaway certificate and login standing in for the ones
 # init-musescore-config provides at start). That nothing comes before the link

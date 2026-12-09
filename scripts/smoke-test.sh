@@ -407,15 +407,19 @@ if in_instance "${SPARE}" sudo -n true > /dev/null 2>&1; then
 fi
 pass hardening "session user cannot escalate with sudo"
 
-# each MuseScore has its own temporary directory, where its IPC lives, and its own data directory
+# each MuseScore has its own temporary directory, where its IPC lives, and its own data directory.
+# The image records the IPC server's name for the close command, after MuseScore's major version.
+IPC_SERVER="$(as_root cat /usr/share/musescore-web/musescore-ipc-server)"
+[[ "${IPC_SERVER}" == "musescore-app-ipc-${VERSION%%.*}" ]] \
+    || fail instance-dirs "the image names MuseScore's IPC server '${IPC_SERVER}', expected musescore-app-ipc-${VERSION%%.*}"
 [[ "$(instance_env "${SPARE}" TMPDIR)" == "/run/musescore-web/instances/${SPARE}/tmp" ]] \
     || fail instance-dirs "MuseScore's TMPDIR is '$(instance_env "${SPARE}" TMPDIR)'"
 [[ "$(instance_env "${SPARE}" XDG_DATA_HOME)" == "${STATE}/instances/${SPARE}/data" ]] \
     || fail instance-dirs "MuseScore's XDG_DATA_HOME is '$(instance_env "${SPARE}" XDG_DATA_HOME)'"
-ipc_socket() { as_app test -S "/run/musescore-web/instances/$1/tmp/musescore-app-ipc-4"; }
+ipc_socket() { as_app test -S "/run/musescore-web/instances/$1/tmp/${IPC_SERVER}"; }
 wait_for "MuseScore IPC socket in the instance's TMPDIR" 60 ipc_socket "${SPARE}" \
     || fail instance-dirs "no MuseScore IPC socket in the instance's TMPDIR"
-if as_app test -e /tmp/musescore-app-ipc-4; then
+if as_app test -e "/tmp/${IPC_SERVER}"; then
     fail instance-dirs "a MuseScore IPC socket exists in the shared /tmp"
 fi
 pass instance-dirs "MuseScore's TMPDIR (with its IPC socket) and XDG_DATA_HOME are the instance's own"
@@ -495,7 +499,16 @@ window_geometry="$(in_instance "${SPARE}" bash -c 'for w in $(xdotool search --o
 printf '%s\n' "${window_geometry}" > "${OUT}/musescore-windows.txt"
 max_width="$(grep -oE 'Geometry: [0-9]+x[0-9]+' <<< "${window_geometry}" | sed -E 's/Geometry: ([0-9]+)x.*/\1/' | sort -n | tail -1)"
 [[ -n "${max_width}" && "${max_width}" -ge 800 ]] || fail app-window "largest MuseScore window is ${max_width:-0}px wide"
-pass app-window "$(head -1 <<< "${window_geometry}"), width ${max_width}px"
+# every tab starts a MuseScore, so it must open on its main window alone: no startup dialog
+# (first-launch setup, welcome) in front of it. Windows under 100 px are Qt's own helpers.
+# shellcheck disable=SC2016  # the loop is expanded by bash inside the container
+shown="$(in_instance "${SPARE}" bash -c 'for w in $(xdotool search --onlyvisible --class "^MuseScore4$"); do
+    read -r width height < <(xdotool getwindowgeometry "$w" | sed -n "s/.*Geometry: \([0-9]*\)x\([0-9]*\).*/\1 \2/p")
+    if [ "${width:-0}" -ge 100 ] && [ "${height:-0}" -ge 100 ]; then xdotool getwindowname "$w"; fi
+done')"
+[[ "$(grep -c . <<< "${shown}")" -eq 1 ]] \
+    || fail app-window "MuseScore shows more than its main window: $(tr '\n' ';' <<< "${shown}")"
+pass app-window "$(head -1 <<< "${window_geometry}"), width ${max_width}px, no startup dialog"
 
 # ---- audio path --------------------------------------------------------------
 audio_stream() { in_instance "${SPARE}" pactl list sink-inputs | grep -E "application\.process\.binary = \"${APP_BINARY_NAME}\"" > /dev/null; }
@@ -562,9 +575,15 @@ settings="$(sudo cat "${WORK}/config/.config/MuseScore/MuseScore4.ini" 2>/dev/nu
 grep -qF 'paths\myScores=/scores' <<< "${settings}" || fail settings "MuseScore4.ini does not default the scores folder to /scores"
 grep -qx 'checkForUpdate=false' <<< "${settings}" || fail settings "MuseScore4.ini does not turn off MuseScore's own update check"
 grep -qx 'autoSaveInterval=2' <<< "${settings}" || fail settings "MuseScore4.ini does not seed a 2-minute autosave"
+grep -qx 'hasCompletedFirstLaunchSetup=true' <<< "${settings}" \
+    || fail settings "MuseScore4.ini does not skip the first-launch setup"
+grep -qx 'welcomeDialogShowOnStartup=false' <<< "${settings}" \
+    || fail settings "MuseScore4.ini does not turn off the welcome dialog"
+grep -qx "welcomeDialogLastShownVersion=${VERSION}" <<< "${settings}" \
+    || fail settings "MuseScore4.ini does not count the welcome dialog of ${VERSION} as shown"
 autostart="$(sudo cat "${WORK}/config/.config/openbox/autostart" 2>/dev/null || true)"
 grep -qF '/usr/local/bin/start-musescore' <<< "${autostart}" || fail settings "persisted autostart does not use the stable launcher"
-pass settings "seeded settings (scores folder, no in-app update check, output buffer, autosave) and stable autostart persisted in /config"
+pass settings "seeded settings (scores folder, no in-app update check, output buffer, autosave, no startup dialogs) and stable autostart persisted in /config"
 
 # ---- a new tab is given the spare, and a new spare is started ------------------
 MSW_URL="${ORIGIN}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}" \
@@ -667,7 +686,7 @@ for id in "${A}" "${B}" "${C}"; do
         seen["${var}=${value}"]="${id}"
     done
 done
-if as_app test -e /tmp/musescore-app-ipc-4; then
+if as_app test -e "/tmp/${IPC_SERVER}"; then
     fail tab-isolation "a MuseScore IPC socket exists in the shared /tmp"
 fi
 as_root cat /sys/fs/cgroup/memory.current > "${OUT}/memory-current-3-instances.txt" 2>&1 || true
