@@ -369,7 +369,10 @@ wait_for "MuseScore window mapped in the spare" 180 musescore_window "${SPARE}" 
 # the launcher's output reaches the container log and the instance's log as it is written, each
 # line marked with the instance
 launcher_line="[msw ${SPARE:0:8}] starting the session for /s/${SPARE}/"
-docker logs "${CONTAINER}" 2>&1 | grep -qxF "${launcher_line}" \
+# read in full first: grep -q ends at the first match, and docker logs writing on into the closed
+# pipe would fail the pipeline (pipefail)
+container_log="$(docker logs "${CONTAINER}" 2>&1)"
+grep -qxF "${launcher_line}" <<< "${container_log}" \
     || fail startup "the spare's launcher output is not in the container log (expected the line '${launcher_line}')"
 as_app grep -qxF "${launcher_line}" "/run/musescore-web/instances/${SPARE}/instance.log" \
     || fail startup "the spare's launcher output is not in its instance.log (expected the line '${launcher_line}')"
