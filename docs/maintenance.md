@@ -22,7 +22,8 @@ This page is for whoever maintains the repository. Users only need [updating.md]
 2. **source**: `scripts/collect-source.py` assembles the corresponding source and the notices
    ([SOURCE_COMPLIANCE.md](../SOURCE_COMPLIANCE.md)).
 3. **build-test**: for each platform in `PLATFORMS` (`discover-release.py`), on a runner of that
-   architecture, builds the candidate from the exact input record and runs `scripts/smoke-test.sh`. Then
+   architecture, builds the candidate from the exact input record and runs the gates (`scripts/smoke-test.sh`,
+   through `scripts/run-smoke-test.sh`; see [Known upstream crashes](#known-upstream-crashes)). Then
    generates the SBOM, scans it with Grype (report only), and saves the tested image and its layer diff IDs
    as artifacts.
 4. **publish**: re-checks that every platform passed every gate, loads each exact tested image, and
@@ -99,9 +100,15 @@ any other crash fails it. An entry matches only the exact defect it was made for
 that file's GNU build ID, the faulting address in it and the signal. A new MuseScore build has a new build
 ID, so the entry no longer matches it and the gate is strict again.
 
+Such a crash can also take down a MuseScore that another gate was waiting for. `scripts/run-smoke-test.sh`
+therefore runs the gates a second time when the first attempt failed and every crash of the image's
+processes in it was a known one. The second attempt is the result. Its `retry` check says what failed the
+first time and after which crash, and the first attempt's diagnostics are in `attempt-1/`. With any other
+crash, or none, the first failure stands, and there is never a third attempt.
+
 | Upstream report | MuseScore | Platform | Crash |
 |---|---|---|---|
-| [musescore/MuseScore#35988](https://github.com/musescore/MuseScore/issues/35988) | 4.7.8 | linux/amd64 | MuseScore's logger races at startup: the audio engine thread calls a log destination that the main thread adds and removes without the logger's lock. Seen in about 1 of 130 launches; a crashed spare is replaced, and a tab whose own new MuseScore crashes is offered Try again |
+| [musescore/MuseScore#35988](https://github.com/musescore/MuseScore/issues/35988) | 4.7.8 | linux/amd64 | MuseScore's logger races at startup: the audio engine thread calls a log destination that the main thread adds and removes without the logger's lock. Seen twice in about 330 MuseScore starts in the tests; a crashed spare is replaced, and a tab whose own new MuseScore crashes is offered Try again |
 
 To add an entry, take the `FAULT`, `BUILD_ID` and `SIGNAL` columns of the dump's line in the
 diagnostics' `crashes/dumps.tsv` (`FAULT` is the file and the address, as `file+0xaddress`), confirm the

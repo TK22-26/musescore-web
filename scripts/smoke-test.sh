@@ -82,6 +82,11 @@ record() {
 
 pass() { record "$1" pass "${2:-}"; log "PASS $1 ${2:-}"; }
 
+# a second attempt (scripts/run-smoke-test.sh) says why the first attempt is not the result
+if [[ -n "${SMOKE_EARLIER_ATTEMPT:-}" ]]; then
+    pass retry "${SMOKE_EARLIER_ATTEMPT}"
+fi
+
 fail() {
     record "$1" fail "${2:-}"
     log "FAIL $1 ${2:-}"

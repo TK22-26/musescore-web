@@ -149,7 +149,7 @@ jobs:
           google-chrome --version
 
       - name: Smoke, GUI, browser and export gates
-        run: bash scripts/smoke-test.sh "${CANDIDATE}" "${RUNNER_TEMP}/record.json" "${PLATFORM}" "${RUNNER_TEMP}/smoke"
+        run: bash scripts/run-smoke-test.sh "${CANDIDATE}" "${RUNNER_TEMP}/record.json" "${PLATFORM}" "${RUNNER_TEMP}/smoke"
 
       - name: Generate SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
