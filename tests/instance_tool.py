@@ -13,6 +13,9 @@ sets it, and the Selkies session passes it to everything it starts).
                         tells MuseScore apart where its name cannot: it names
                         its main thread, and so its process, "main"
   environ PID           a process's environment, one VAR=value per line
+  listeners             every listening TCP socket: port, address, and the pid,
+                        executable and instance of the process holding it (or
+                        "unknown" when no process of this user does)
   survey                every process: pid, name, owner of its /proc entry, its
                         user and capabilities (from /proc/PID/status, readable
                         for every process), and, where its environment can be
@@ -57,6 +60,62 @@ def instance_processes(instance_id: str) -> Iterator[tuple[int, str, dict[str, s
         env = environ(pid)
         if env is not None and env.get("MSW_INSTANCE_ID") == instance_id:
             yield pid, executable, env
+
+
+def listening_sockets() -> list[tuple[int, str, str]]:
+    """(port, address, socket inode) of each listening TCP socket in this network namespace."""
+    found = []
+    for table, width in (("/proc/net/tcp", 8), ("/proc/net/tcp6", 32)):
+        try:
+            lines = open(table).read().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if fields[3] != "0A":  # LISTEN
+                continue
+            address, port = fields[1].rsplit(":", 1)
+            raw = bytes.fromhex(address)
+            if width == 8:
+                shown = ".".join(str(b) for b in raw[::-1])
+            else:  # four 32-bit words, each in host (little-endian) order
+                words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+                shown = "[" + ":".join(words[i:i + 2].hex() for i in range(0, 16, 2)) + "]"
+            found.append((int(port, 16), shown, fields[9]))
+    return sorted(found)
+
+
+def socket_owners() -> dict[str, int]:
+    """socket inode -> pid, for the processes of this user whose descriptors can be read."""
+    owners = {}
+    for name in (n for n in os.listdir("/proc") if n.isdigit()):
+        try:
+            fds = os.listdir(f"/proc/{name}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{name}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                owners.setdefault(target[8:-1], int(name))
+    return owners
+
+
+def listeners() -> None:
+    owners = socket_owners()
+    for port, address, inode in listening_sockets():
+        pid = owners.get(inode)
+        if pid is None:
+            print(f"{port}	{address}	unknown")
+            continue
+        try:
+            executable = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            executable = "unreadable"
+        env = environ(pid) or {}
+        print(f"{port}	{address}	{pid}	{executable}	{env.get('MSW_INSTANCE_ID', '-')}")
 
 
 def status_fields(pid: int, names: tuple[str, ...]) -> dict[str, str]:
@@ -106,6 +165,9 @@ def main(argv: list[str]) -> int:
         for pid, executable, _env in instance_processes(argv[1]):
             if len(argv) == 2 or executable == argv[2]:
                 print(pid)
+        return 0
+    if argv == ["listeners"]:
+        listeners()
         return 0
     if argv == ["survey"]:
         survey()

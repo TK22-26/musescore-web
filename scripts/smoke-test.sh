@@ -142,6 +142,7 @@ collect_diagnostics() {
         docker logs "${CONTAINER}" > "${OUT}/container.log" 2>&1
         as_app ps -eo user:12,pid,ppid,pgid,etime,args > "${OUT}/processes.txt" 2>&1
         as_app python3 -I "${TOOL}" survey > "${OUT}/processes-survey.tsv" 2>&1
+        as_app python3 -I "${TOOL}" listeners > "${OUT}/tcp-listeners.tsv" 2>&1
         api_get /msw/api/instances > "${OUT}/instances.json" 2>&1
         local id
         for id in $(jq -r '.instances[]?.id' "${OUT}/instances.json" 2>/dev/null); do
@@ -352,20 +353,9 @@ published="$(docker port "${CONTAINER}")"
 [[ "${published}" == "3001/tcp -> 127.0.0.1:${PORT}" ]] || fail exposure "unexpected published ports: ${published}"
 [[ "$(docker inspect --format '{{.HostConfig.Privileged}}' "${CONTAINER}")" == "false" ]] || fail exposure "container is privileged"
 # every instance listens on a Unix socket behind the proxy: nothing but the proxy is on TCP
-listeners="$(as_root python3 -I -c '
-ports = set()
-for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-    try:
-        lines = open(table).read().splitlines()[1:]
-    except FileNotFoundError:
-        continue
-    for line in lines:
-        fields = line.split()
-        if fields[3] == "0A":  # LISTEN
-            ports.add(int(fields[1].rsplit(":", 1)[1], 16))
-print(" ".join(str(port) for port in sorted(ports)))
-')"
-[[ "${listeners}" == "3001" ]] || fail exposure "TCP ports listening in the container: ${listeners}"
+listeners="$(as_app python3 -I "${TOOL}" listeners)"
+[[ "$(cut -f1 <<< "${listeners}" | sort -un | xargs)" == "3001" ]]     || fail exposure "TCP listeners in the container (port, address, pid, executable, instance): $(tr '	
+' ' ;' <<< "${listeners}")"
 pass exposure "only 127.0.0.1:${PORT} published, not privileged; the container listens on TCP 3001 only"
 
 for path in / /msw/api/instances "/s/${SPARE}/"; do
