@@ -1,20 +1,22 @@
 // Does the streamed sound keep time with the playback cursor?
 //
-// Opens one MuseScore instance in Google Chrome with av-sync-hooks.js
+// Opens one MuseScore instance in Google Chrome with av-sync-hooks.mjs
 // installed, waits until the stream renders and the page's audio runs, then
 // writes avsync-ready.json and waits for playback: the smoke test, which has
 // opened tests/fixtures/avsync.musicxml in that instance, starts it in
 // MuseScore. After the last bar the recording is analysed
 // (av-sync-analysis.mjs) and written to av-sync.json, with the raw recording in
-// av-sync-raw.json. Fails unless every gate in GATE holds.
+// av-sync-raw.json, which holds what analyse() takes, so a run can be analysed
+// again. Fails unless every gate in GATE holds.
 //
 // Configuration: see common.mjs, plus
 //   MSW_EXPECT_ID      the instance that has the fixture open
 //   MSW_AVSYNC_BARS    the fixture's number of bars
 
-import { fileURLToPath } from 'node:url';
 import { BrowserRun, required, sleep } from './common.mjs';
 import { analyse, GATE } from './av-sync-analysis.mjs';
+import { cursorClusters } from './av-sync-frame.mjs';
+import { installAvSyncHooks } from './av-sync-hooks.mjs';
 
 const run = new BrowserRun('avsync');
 const id = required('MSW_EXPECT_ID');
@@ -22,7 +24,6 @@ const bars = Number(required('MSW_AVSYNC_BARS'));
 if (!Number.isInteger(bars) || bars < GATE.skipBars + GATE.minValidBars + 1) {
   throw new Error(`MSW_AVSYNC_BARS=${process.env.MSW_AVSYNC_BARS} is too few bars to measure`);
 }
-const hooks = fileURLToPath(new URL('./av-sync-hooks.js', import.meta.url));
 
 async function until(page, description, predicate, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -48,7 +49,7 @@ await run.run(async (browser) => {
   // microphone (8 ms otherwise); the analysis subtracts it. The client opens the microphone only
   // when the user turns it on.
   await context.grantPermissions(['microphone']);
-  await context.addInitScript({ path: hooks });
+  await context.addInitScript(installAvSyncHooks, String(cursorClusters));
   const page = await run.newPage(context, 'avsync');
   await page.goto(run.address(`/s/${id}/`), { waitUntil: 'domcontentloaded', timeout: 60_000 });
   if (await run.waitForInstance(page, 'avsync') !== id) {
@@ -83,6 +84,8 @@ await run.run(async (browser) => {
     avSync: window.__avSyncSamples,
     microphonePermission: (await navigator.permissions.query({ name: 'microphone' })).state,
   }));
+  raw.bars = bars;
+  raw.baselineEnd = baselineEnd;
   run.writeJson('av-sync-raw.json', raw);
   const analysis = analyse(raw, { bars, baselineEnd });
   analysis.gate = GATE;
