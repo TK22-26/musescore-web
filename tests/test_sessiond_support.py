@@ -246,7 +246,7 @@ class ManagerWorld:
         """A manager on this world's file system, clock and fakes (a restarted manager, if called again)."""
         return Manager(config=self.config, layout=self.layout, clock=self.clock, processes=self.processes,
                        selkies=self.selkies, memory=self.memory,
-                       profile=Profile(self.layout, self.clock, self.config.rescue_dir),
+                       profile=Profile(self.layout, self.clock, self.config.rescue_dir, "4.7.8"),
                        term_grace=20.0, kill_wait=5.0)
 
     def release_gates(self) -> None:

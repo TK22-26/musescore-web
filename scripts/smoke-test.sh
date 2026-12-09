@@ -109,16 +109,29 @@ second_compose() {
 as_app() { docker exec -u abc -e HOME=/config "${CONTAINER}" "$@"; }
 as_root() { docker exec "${CONTAINER}" "$@"; }
 # in_instance ID CMD... : as the application user with the environment of instance ID's session
-# (in_instance_detached starts it in the background)
 in_instance() { local id="$1"; shift; as_app python3 -I "${TOOL}" exec "${id}" "$@"; }
+# in_instance_detached ID NAME CMD... : the same in the background. What CMD prints, and what the
+# tool prints when the instance has no session to run it in, goes to NAME.log in APP_LOGS, a folder
+# of the mounted scores that the diagnostics keep (app-logs/).
+readonly APP_LOGS=/scores/smoke/out/logs
 in_instance_detached() {
-    local id="$1"; shift
-    docker exec -d -u abc "${CONTAINER}" python3 -I "${TOOL}" exec "${id}" "$@"
+    local id="$1" name="$2"; shift 2
+    # shellcheck disable=SC2016 # $1 and $@ are the inner shell's
+    docker exec -d -u abc "${CONTAINER}" sh -c 'log="$1"; shift; exec "$@" >> "${log}" 2>&1' sh \
+        "${APP_LOGS}/${name}.log" python3 -I "${TOOL}" exec "${id}" "$@"
 }
 # the MuseScore process of instance ID (fails while there is none)
 musescore_pid() { as_app python3 -I "${TOOL}" pids "$1" "${APP_BIN}" | tail -1 | grep -E '^[0-9]+$'; }
 musescore_running() { musescore_pid "$1" > /dev/null; }
 musescore_window() { in_instance "$1" xdotool search --onlyvisible --name 'MuseScore'; }
+# the keys instance ID's X server holds down, keycode:keysym separated by spaces; nothing when none
+held_keys() { in_instance "$1" python3 -I "${TOOL}" held-keys | paste -sd' '; }
+# the newest log of MuseScore in instance ID (MuseScore names each by its start time); fails when none
+musescore_log() {
+    # shellcheck disable=SC2016 # the inner shell's
+    as_app bash -c 'shopt -s nullglob; logs=("$1"/MuseScore_*.log); ((${#logs[@]})) && printf "%s\n" "${logs[-1]}"' \
+        bash "${STATE}/instances/$1/data/MuseScore/MuseScore4/logs"
+}
 instance_env() {
     # instance_env ID VAR -> the value of VAR in instance ID's MuseScore environment
     local pid
@@ -170,6 +183,16 @@ collect_diagnostics() {
         fi
     done
     sudo find "${WORK}/scores" -maxdepth 3 -printf '%u:%g %m %s %p\n' 2>&1 | tee "${OUT}/scores-listing.txt" > /dev/null
+    # what the detached starts printed, and MuseScore's own log of every start, by instance
+    if sudo test -d "${WORK}/scores/smoke/out/logs"; then
+        sudo cp -r "${WORK}/scores/smoke/out/logs" "${OUT}/app-logs"
+    fi
+    local log rel
+    while IFS= read -r -d '' log; do
+        rel="${log#"${WORK}/config/.local/state/musescore-web/"}"
+        sudo install -D -m 644 "${log}" "${OUT}/musescore-logs/${rel//\//_}"
+    done < <(sudo find "${WORK}/config/.local/state/musescore-web" -name 'MuseScore_*.log' -print0 2>/dev/null)
+    sudo chown -R "$(id -u):$(id -g)" "${OUT}"
     sudo find "${WORK}/config/.local/state" -maxdepth 6 -printf '%u:%g %m %s %p\n' 2>&1 \
         | tee "${OUT}/state-listing.txt" > /dev/null
     python3 - "${RESULTS}" "${OUT}/results.json" <<'EOF'
@@ -343,7 +366,7 @@ pass architecture "${expected_arch}"
 # ---- phase 1: deploy with the published compose file and default settings ---
 cp "${REPO}/compose.yaml" "${WORK}/compose.yaml"
 write_env
-mkdir -p "${WORK}/config" "${WORK}/scores/smoke/out"
+mkdir -p "${WORK}/config" "${WORK}/scores/smoke/out/logs"
 cp "${REPO}/tests/fixtures/"*.musicxml "${WORK}/scores/smoke/"
 sudo chown -R "${TEST_UID}:${TEST_GID}" "${WORK}/config" "${WORK}/scores"
 
@@ -358,11 +381,20 @@ wait_for "MuseScore window mapped in the spare" 180 musescore_window "${SPARE}" 
 # the launcher's output reaches the container log and the instance's log as it is written, each
 # line marked with the instance
 launcher_line="[msw ${SPARE:0:8}] starting the session for /s/${SPARE}/"
-docker logs "${CONTAINER}" 2>&1 | grep -qxF "${launcher_line}" \
+# read in full first: grep -q ends at the first match, and docker logs writing on into the closed
+# pipe would fail the pipeline (pipefail)
+container_log="$(docker logs "${CONTAINER}" 2>&1)"
+grep -qxF "${launcher_line}" <<< "${container_log}" \
     || fail startup "the spare's launcher output is not in the container log (expected the line '${launcher_line}')"
 as_app grep -qxF "${launcher_line}" "/run/musescore-web/instances/${SPARE}/instance.log" \
     || fail startup "the spare's launcher output is not in its instance.log (expected the line '${launcher_line}')"
-pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore; its launcher's output in the container log and instance.log"
+# MuseScore renders with software, as the record the manager writes requires (sessiond/profile.py)
+spare_log="$(musescore_log "${SPARE}")" || fail startup "the spare's MuseScore wrote no log"
+graphics_api="$(as_app grep -o 'Using graphics api: "[a-z0-9]*"' "${spare_log}")" \
+    || fail startup "the spare's MuseScore did not log which graphics API it uses (${spare_log})"
+[[ "${graphics_api}" == 'Using graphics api: "software"' ]] \
+    || fail startup "the spare's MuseScore does not render with software, its log says: ${graphics_api}"
+pass startup "init, HTTPS endpoint, session manager, and one spare instance ${SPARE:0:8} showing MuseScore, rendering with software; its launcher's output in the container log and instance.log"
 
 # ---- network exposure, authentication and request origin --------------------
 published="$(docker port "${CONTAINER}")"
@@ -454,7 +486,7 @@ fi
 oauth_port=47613
 oauth_state="smoke$(openssl rand -hex 8)"
 oauth_url="https://musescore.com/oauth/authorize?response_type=code&client_id=smoke&redirect_uri=http%3A%2F%2F127.0.0.1%3A${oauth_port}%2F&state=${oauth_state}"
-in_instance_detached "${SPARE}" python3 -I -c '
+in_instance_detached "${SPARE}" oauth-listener python3 -I -c '
 import http.server, sys
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -467,7 +499,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).handle_request()
 ' "${oauth_port}"
-in_instance_detached "${SPARE}" "${LINK_HANDLER}" "${oauth_url}"
+in_instance_detached "${SPARE}" link-handler "${LINK_HANDLER}" "${oauth_url}"
 link_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name "${LINK_WINDOW}"; }
 wait_for "link window shown" 30 link_window || fail links "the handler showed no window for a sign-in link"
 in_instance "${SPARE}" xdotool search --onlyvisible --name "${LINK_WINDOW}" windowactivate --sync
@@ -617,7 +649,7 @@ print(len(ET.parse(sys.argv[1]).getroot().find("part").findall("measure")))
 export_score /scores/smoke/avsync.musicxml /scores/smoke/out/avsync.mscz
 as_app /usr/local/bin/musescore-web-instance-close "${SPARE}" 30 > "${OUT}/close-avsync.log" 2>&1 \
     || fail av-sync "MuseScore in ${SPARE:0:8} did not close on request (see close-avsync.log)"
-in_instance_detached "${SPARE}" /usr/local/bin/start-musescore /scores/smoke/out/avsync.mscz
+in_instance_detached "${SPARE}" musescore-avsync /usr/local/bin/start-musescore /scores/smoke/out/avsync.mscz
 avsync_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name 'avsync'; }
 wait_for "timing score open in ${SPARE:0:8}" 120 avsync_window \
     || fail av-sync "MuseScore in ${SPARE:0:8} shows no window for the timing score"
@@ -629,10 +661,26 @@ avsync_ready() { [[ -s "${OUT}/avsync-ready.json" ]] || ! kill -0 "${BROWSER_PID
 wait_for "browser measuring" 300 avsync_ready || fail av-sync "the browser was not ready to measure within 300s"
 [[ -s "${OUT}/avsync-ready.json" ]] \
     || fail av-sync "the browser check stopped early (see browser-avsync.log, browser-result-avsync.json)"
+# the CPU time every process of the test machine uses while it plays, the browser's included
+sudo python3 -I "${REPO}/tests/cpu_usage.py" snapshot "${OUT}/cpu-avsync-before.json"
 in_instance "${SPARE}" xdotool search --onlyvisible --name 'avsync' windowactivate --sync key --clearmodifiers Escape space
+# the second snapshot when the browser has played the last bar, while it still runs
+avsync_played() { [[ -s "${OUT}/avsync-played.json" ]] || ! kill -0 "${BROWSER_PID}"; }
+wait_for "playback measured" $((AVSYNC_BARS + 240)) avsync_played \
+    || fail av-sync "the browser did not finish measuring the ${AVSYNC_BARS} bars within $((AVSYNC_BARS + 240))s"
+sudo python3 -I "${REPO}/tests/cpu_usage.py" snapshot "${OUT}/cpu-avsync-after.json"
+if [[ -s "${OUT}/avsync-played.json" ]]; then
+    echo '{}' > "${OUT}/avsync-measured.json"
+fi
 browser_status=0
 wait "${BROWSER_PID}" || browser_status=$?
 BROWSER_PID=""
+python3 -I "${REPO}/tests/cpu_usage.py" report "${OUT}/cpu-avsync-before.json" "${OUT}/cpu-avsync-after.json" \
+    > "${OUT}/av-sync-cpu.txt" 2>&1
+# the report's rows: share, pid, instance (columns 23 to 30), process (from column 33)
+log "CPU while playing: $(head -1 "${OUT}/av-sync-cpu.txt"); the busiest: $(sed -n '4,9p' "${OUT}/av-sync-cpu.txt" \
+    | awk '{inst = substr($0, 23, 8); sub(/ +$/, "", inst); printf "%s%s%s %s%%", sep, substr($0, 33),
+        (inst == "-" ? "" : " [" inst "]"), $1; sep = ", "}')"
 (( browser_status == 0 )) \
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
 pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
@@ -792,10 +840,16 @@ as_root cat /sys/fs/cgroup/memory.current > "${OUT}/memory-current-3-instances.t
 docker stats --no-stream > "${OUT}/docker-stats-3-instances.txt" 2>&1 || true
 pass tab-isolation "each tab's MuseScore has its own display, runtime, temporary and data directory; no shared IPC"
 
-# Quit in one tab's MuseScore ends only that MuseScore (with a shared IPC it would quit them all)
-in_instance "${A}" xdotool search --onlyvisible --name 'MuseScore' windowactivate --sync key --clearmodifiers ctrl+q
+# Quit in one tab's MuseScore ends only that MuseScore (with a shared IPC it would quit them all).
+# The shortcut goes to the window with the focus, as a keyboard's does: sent to MuseScore's window by
+# id, xdotool stops at the window's end, which the press causes, before it releases the keys.
+in_instance "${A}" xdotool search --onlyvisible --name 'MuseScore' windowactivate --sync
+in_instance "${A}" xdotool key --clearmodifiers ctrl+q
 a_quit() { ! musescore_running "${A}"; }
-wait_for "MuseScore in A quit" 60 a_quit || fail app-close "File > Quit did not end the MuseScore of instance ${A:0:8}"
+wait_for "MuseScore in A quit" 60 a_quit || fail app-close "Ctrl+Q did not end the MuseScore of instance ${A:0:8}"
+# a key the X server still held down would repeat into the next window to take the focus
+held="$(held_keys "${A}")" || fail app-close "cannot read the keys the X server of ${A:0:8} holds"
+[[ -z "${held}" ]] || fail app-close "after the quit the X server of ${A:0:8} still holds down ${held}"
 sleep 10
 for id in "${B}" "${C}"; do
     musescore_running "${id}" || fail app-close "quitting MuseScore in ${A:0:8} also ended the one in ${id:0:8}"
@@ -809,10 +863,10 @@ pass app-close "quitting MuseScore in one tab leaves the other tabs' MuseScore a
 
 # the same score in two tabs: both open it, and the manager tells both tabs
 SHARED=/scores/smoke/out/simple.mscz
-in_instance_detached "${A}" /usr/local/bin/start-musescore "${SHARED}"
+in_instance_detached "${A}" musescore-shared-a /usr/local/bin/start-musescore "${SHARED}"
 as_app /usr/local/bin/musescore-web-instance-close "${C}" 30 > "${OUT}/close-c.log" 2>&1 \
     || fail shared-score "MuseScore in ${C:0:8} did not close on request (see close-c.log)"
-in_instance_detached "${C}" /usr/local/bin/start-musescore "${SHARED}"
+in_instance_detached "${C}" musescore-shared-c /usr/local/bin/start-musescore "${SHARED}"
 shared_both() { api_get /msw/api/instances | jq -e --arg a "${A}" --arg c "${C}" --arg p "${SHARED}" \
     '[.instances[] | select((.id == $a or .id == $c) and (.shared_scores | index($p) != null))] | length == 2'; }
 wait_for "score reported open in A and C" 120 shared_both \

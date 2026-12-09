@@ -24,7 +24,7 @@ from .instances import Manager
 from .layout import Layout
 from .processes import ProcessControl
 from .procfs import ProcFS
-from .profile import Profile
+from .profile import Profile, ProfileError, read_musescore_version
 from .selkies import SelkiesClient
 
 RUN_ROOT = Path("/run/musescore-web")
@@ -34,6 +34,8 @@ CLOSE_COMMAND = Path("/usr/local/bin/musescore-web-instance-close")
 PROC_ROOT = Path("/proc")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 ASSETS_ROOT = Path(__file__).parent
+# written by the image build: the version of the MuseScore it installs
+MUSESCORE_VERSION_FILE = Path("/usr/share/musescore-web/musescore-version")
 
 TICK_SECONDS = 0.5
 SELKIES_TIMEOUT_SECONDS = 2.0
@@ -74,7 +76,8 @@ def main() -> int:
         prepare_directories(layout, config)
         report_memory_limit(memory)
         assets = Assets.load(ASSETS_ROOT)
-    except (StartupError, MemoryProbeError, AssetError) as error:
+        musescore_version = read_musescore_version(MUSESCORE_VERSION_FILE)
+    except (StartupError, MemoryProbeError, AssetError, ProfileError) as error:
         log.error(None, f"not started: {error}")
         return EXIT_STARTUP_ERROR
 
@@ -84,7 +87,7 @@ def main() -> int:
                       processes=ProcessControl(launcher=LAUNCHER, close_command=CLOSE_COMMAND,
                                                environment=os.environ, procfs=procfs),
                       selkies=SelkiesClient(SELKIES_TIMEOUT_SECONDS), memory=memory,
-                      profile=Profile(layout, clock, config.rescue_dir),
+                      profile=Profile(layout, clock, config.rescue_dir, musescore_version),
                       term_grace=TERM_GRACE_SECONDS, kill_wait=KILL_WAIT_SECONDS)
     try:
         manager.recover()

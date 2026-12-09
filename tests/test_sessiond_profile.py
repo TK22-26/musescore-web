@@ -9,7 +9,8 @@ from pathlib import Path
 
 import test_sessiond_support as support
 from sessiond.files import sha256_file
-from sessiond.profile import LOG_RETENTION_SECONDS, Kind, Merge, Profile, ProfileError, classify, merge_action
+from sessiond.profile import (LOG_RETENTION_SECONDS, Kind, Merge, Profile, ProfileError, classify, graphics_api_record,
+                              merge_action, read_musescore_version)
 
 ID = "0123456789abcdef0123456789abcdef"
 OTHER = "fedcba9876543210fedcba9876543210"
@@ -25,12 +26,36 @@ class Classification(unittest.TestCase):
             "timesigs": Kind.CARRY, "locale": Kind.CARRY, "known_audio_plugins.json": Kind.CARRY,
             "new_project.mscz": Kind.RESCUE, "logs": Kind.ARCHIVE, "session": Kind.DISCARD,
             "update": Kind.DISCARD, "update_request_history.json": Kind.DISCARD, "cloud_scores": Kind.DISCARD,
-            "audioFile_1.wav": Kind.DISCARD, "plugins": Kind.UNKNOWN, "Shortcuts.xml": Kind.UNKNOWN,
+            "audioFile_1.wav": Kind.DISCARD, "required_graphicsapi.dat": Kind.DISCARD,
+            "plugins": Kind.UNKNOWN, "Shortcuts.xml": Kind.UNKNOWN,
             "new_project.mscz~": Kind.UNKNOWN, "something_new": Kind.UNKNOWN,
         }
         for name, kind in expected.items():
             with self.subTest(name=name):
                 self.assertIs(classify(name), kind)
+
+
+class MuseScoreVersion(unittest.TestCase):
+    def setUp(self) -> None:
+        self.path = support.temporary_directory(self) / "musescore-version"
+
+    def test_release_version(self) -> None:
+        self.path.write_bytes(b"4.7.8\n")
+        self.assertEqual(read_musescore_version(self.path), "4.7.8")
+        self.assertEqual(graphics_api_record("4.7.8"), b"4.7.8|software|3")
+
+    def test_anything_else_refused(self) -> None:
+        for content in (b"", b"4.7\n", b"4.7.8-beta.1\n", b"4.7.8\n\n", b" 4.7.8\n", b"4.7.8|opengl\n", b"\xff\n"):
+            with self.subTest(content=content):
+                self.path.write_bytes(content)
+                with self.assertRaisesRegex(ProfileError, "musescore-version"):
+                    read_musescore_version(self.path)
+        with self.assertRaises(ValueError):
+            graphics_api_record("4.7.8|opengl|3\n4.7.8")
+
+    def test_missing_file(self) -> None:
+        with self.assertRaisesRegex(ProfileError, "cannot read the installed MuseScore's version"):
+            read_musescore_version(self.path)
 
 
 class MergeTable(unittest.TestCase):
@@ -62,7 +87,7 @@ class ProfileWorld(unittest.TestCase):
         self.layout = support.make_layout(self.root)
         self.clock = support.FakeClock()
         self.rescue_dir = self.root / "scores" / "Recovered"
-        self.profile = Profile(self.layout, self.clock, self.rescue_dir)
+        self.profile = Profile(self.layout, self.clock, self.rescue_dir, "4.7.8")
         self.log = support.capture_log(self)
 
     def in_profile(self, relative: str, content: str) -> Path:
@@ -104,6 +129,18 @@ class Seed(ProfileWorld):
         self.profile.seed(ID)
         self.assertTrue(self.layout.user_app_data(ID).is_dir())
         self.assertEqual(json.loads(self.layout.seed_manifest(ID).read_text())["files"], {})
+
+    def test_software_rendering_required_of_this_version(self) -> None:
+        # a profile's own copy, from another version, is neither carried nor what the instance gets
+        self.in_profile("required_graphicsapi.dat", "4.6.0|opengl|3")
+        self.profile.seed(ID)
+        record = self.layout.user_app_data(ID) / "required_graphicsapi.dat"
+        self.assertEqual(record.read_text(), "4.7.8|software|3")
+        self.assertEqual(json.loads(self.layout.seed_manifest(ID).read_text())["files"], {})
+        report = self.profile.end(ID)
+        self.assertEqual((report.problems, report.unknown_entries), ([], []))
+        self.assertFalse(self.layout.state_dir(ID).exists())
+        self.assertEqual(self.profile_text("required_graphicsapi.dat"), "4.6.0|opengl|3")
 
     def test_existing_state_directory_refused(self) -> None:
         self.layout.state_dir(ID).mkdir()

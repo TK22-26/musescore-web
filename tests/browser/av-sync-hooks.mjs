@@ -10,8 +10,11 @@
 //             frames were waiting before it; {ts, skipped: true} when the
 //             worker's backlog was full and the frame was dropped unanalysed;
 //             or {ts, error}
-//   analyser  {backlog: the most frames the worker holds, frame: the first
-//             decoded frame's format, colour space and sizes}
+//   analyser  {backlog: the most frames the worker holds, formats: every
+//             format of decoded frame, [{key, format, colorSpace, coded,
+//             visible, display, firstTs, frames}] where key is the rest as
+//             JSON, in the order they first came (the client's decoder may
+//             start at another size than the stream's)}
 //   shown     every frame the <video> element presents
 //             (requestVideoFrameCallback): {ts, expected, n, dropped}
 //   contexts  per AudioContext the page creates: {sampleRate, onsets: [{frame,
@@ -28,7 +31,7 @@ export function installAvSyncHooks(cursorClustersSource) {
   // the frames the analyser holds at most: half a second at 60 fps, 6.4 MB each at 1600 x 1000
   const BACKLOG = 30;
   const av = (window.__av = {
-    decoded: [], shown: [], contexts: [], errors: [], analyser: { backlog: BACKLOG, frame: null },
+    decoded: [], shown: [], contexts: [], errors: [], analyser: { backlog: BACKLOG, formats: [] },
   });
   const blobUrl = (source) => URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
 
@@ -43,7 +46,6 @@ export function installAvSyncHooks(cursorClustersSource) {
     const queue = []; // {ts, decodedAt, w, h, queued, buffer, offset, stride, ready, error}
     const spare = []; // buffers of analysed frames, for the next ones
     let scheduled = false;
-    let described = false;
     function schedule() {
       if (!scheduled && queue.length && queue[0].ready) {
         scheduled = true;
@@ -77,12 +79,6 @@ export function installAvSyncHooks(cursorClustersSource) {
       const item = { ts, decodedAt, w: rect.width, h: rect.height, queued: queue.length, buffer: null,
         offset: 0, stride: 0, ready: false, error: null };
       queue.push(item);
-      if (!described) {
-        described = true;
-        postMessage({ frame: { format: frame.format, colorSpace: frame.colorSpace.toJSON(),
-          coded: [frame.codedWidth, frame.codedHeight], visible: [rect.x, rect.y, rect.width, rect.height],
-          display: [frame.displayWidth, frame.displayHeight] } });
-      }
       let copied;
       try {
         const size = frame.allocationSize(RGBX);
@@ -110,10 +106,6 @@ export function installAvSyncHooks(cursorClustersSource) {
     if (!analyser) {
       analyser = new Worker(blobUrl(ANALYSER));
       analyser.onmessage = ({ data }) => {
-        if (data.frame) {
-          av.analyser.frame = data.frame;
-          return;
-        }
         if (data.error) av.errors.push(`analyser: ${data.error}`);
         av.decoded.push(data);
       };
@@ -127,6 +119,14 @@ export function installAvSyncHooks(cursorClustersSource) {
         super({
           ...init,
           output(frame) {
+            const rect = frame.visibleRect;
+            const format = { format: frame.format, colorSpace: frame.colorSpace.toJSON(),
+              coded: [frame.codedWidth, frame.codedHeight], visible: [rect.x, rect.y, rect.width, rect.height],
+              display: [frame.displayWidth, frame.displayHeight] };
+            const key = JSON.stringify(format);
+            const known = av.analyser.formats.find((f) => f.key === key);
+            if (known) known.frames += 1;
+            else av.analyser.formats.push({ key, ...format, firstTs: frame.timestamp, frames: 1 });
             try {
               const copy = frame.clone();
               analyserReady().postMessage({ frame: copy, ts: frame.timestamp, decodedAt: performance.now() }, [copy]);
