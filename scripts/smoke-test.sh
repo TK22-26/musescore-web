@@ -655,10 +655,17 @@ wait_for "browser measuring" 300 avsync_ready || fail av-sync "the browser was n
 # the CPU time every process of the test machine uses while it plays, the browser's included
 sudo python3 -I "${REPO}/tests/cpu_usage.py" snapshot "${OUT}/cpu-avsync-before.json"
 in_instance "${SPARE}" xdotool search --onlyvisible --name 'avsync' windowactivate --sync key --clearmodifiers Escape space
+# the second snapshot when the browser has played the last bar, while it still runs
+avsync_played() { [[ -s "${OUT}/avsync-played.json" ]] || ! kill -0 "${BROWSER_PID}"; }
+wait_for "playback measured" $((AVSYNC_BARS + 240)) avsync_played \
+    || fail av-sync "the browser did not finish measuring the ${AVSYNC_BARS} bars within $((AVSYNC_BARS + 240))s"
+sudo python3 -I "${REPO}/tests/cpu_usage.py" snapshot "${OUT}/cpu-avsync-after.json"
+if [[ -s "${OUT}/avsync-played.json" ]]; then
+    echo '{}' > "${OUT}/avsync-measured.json"
+fi
 browser_status=0
 wait "${BROWSER_PID}" || browser_status=$?
 BROWSER_PID=""
-sudo python3 -I "${REPO}/tests/cpu_usage.py" snapshot "${OUT}/cpu-avsync-after.json"
 python3 -I "${REPO}/tests/cpu_usage.py" report "${OUT}/cpu-avsync-before.json" "${OUT}/cpu-avsync-after.json" \
     > "${OUT}/av-sync-cpu.txt" 2>&1
 # the report's rows: share, pid, instance (columns 23 to 30), process (from column 33)
