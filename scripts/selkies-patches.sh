@@ -84,7 +84,10 @@ cmd_tree() {
 
 case "${1:-}" in
     hash) [ $# -eq 2 ] || die "usage: $0 hash <patches-dir>"; cmd_hash "$2" ;;
-    get) [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: $0 get <patches-dir> <key> [<arch>]"; cmd_get "$2" "$3" "${4:-}" ;;
+    get)
+        case $# in 3 | 4) ;; *) die "usage: $0 get <patches-dir> <key> [<arch>]" ;; esac
+        cmd_get "$2" "$3" "${4:-}"
+        ;;
     tree) [ $# -eq 3 ] || die "usage: $0 tree <patches-dir> <dest>"; cmd_tree "$2" "$3" ;;
     *) die "usage: $0 hash|get|tree ..." ;;
 esac
