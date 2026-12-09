@@ -53,7 +53,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | --- | --- |
 | Labels, notices | OCI labels, upstream version, every license file and the checksummed notice index are in the image |
 | Architecture, version | `file` on the MuseScore binary; `--long-version` reports the expected release |
-| Startup | Init completes, HTTPS answers, the session manager answers, and exactly one spare instance is ready with a visible MuseScore window |
+| Startup | Init completes, HTTPS answers, the session manager answers, and exactly one spare instance is ready with a visible MuseScore window; its launcher's output is in the container log and its `instance.log` |
 | Version, app window | MuseScore reports the expected version; its main window is at least 800 px wide and is the only window it shows: no startup dialog |
 | Exposure | Only `127.0.0.1:3001` is published; inside the container only port 3001 listens on TCP (every Selkies session is on a Unix socket) |
 | Auth | `/`, the instance API and an instance's page answer 401 without or with a wrong password, 200 with the right one |
