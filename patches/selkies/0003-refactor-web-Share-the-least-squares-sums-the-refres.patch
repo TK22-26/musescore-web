@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 10:45:38 -0500
-Subject: [PATCH 03/14] refactor(web): Share the least-squares sums the refresh
+Subject: [PATCH 03/16] refactor(web): Share the least-squares sums the refresh
  measurement fits with
 
 The display's refresh period is a pooled least-squares slope over runs of

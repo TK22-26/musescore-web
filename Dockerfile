@@ -126,9 +126,10 @@ LABEL \
 # - Audio in 5 ms Opus frames instead of the 10 ms default, halving the delay
 #   each frame adds.
 # - Sound kept in time with the picture (SELKIES_AV_SYNC, a setting of the
-#   patched Selkies below): the page holds playback sound back by as much as
-#   the picture arrives later, or the picture by as much as the sound does
-#   (up to 50 ms), so the score's cursor and what is heard agree.
+#   patched Selkies below): the page holds playback sound back, or the
+#   picture (up to 50 ms), so that the sound plays 5 to 25 ms after the
+#   cursor reaches it, inside broadcast's limits (ATSC IS-191: at most 15 ms
+#   early, 45 ms late), and the score's cursor and what is heard agree.
 # - Links MuseScore opens go to musescore-web-open-url ($BROWSER), which shows
 #   them for the user's own browser and completes MuseScore sign-in; xdg-open
 #   stays disabled by HARDEN_DESKTOP and the image has no web browser.
