@@ -218,8 +218,14 @@ restore_core_pattern() {
     [[ -n "${OLD_CORE_PATTERN}" ]] || return 0
     printf '%s\n' "${OLD_CORE_PATTERN}" | sudo tee /proc/sys/kernel/core_pattern > /dev/null
 }
-# the dumps, one line each: WHERE EXECUTABLE PID SIGNAL TIME (tests/crashes.py)
-core_dumps() { python3 -I "${REPO}/tests/crashes.py" "${CORES}"; }
+# the dumps, one line each: WHERE EXECUTABLE PID SIGNAL TIME FAULT BUILD_ID KNOWN (tests/crashes.py).
+# It reads them in a container of the image, which has every file the image's processes had mapped
+# at the same path, as root: a dump is root's alone
+core_dumps() {
+    docker run --rm --network none --user 0:0 --entrypoint /usr/bin/python3 \
+        -v "${CORES}:/cores:ro" -v "${REPO}/tests:/tests:ro" "${IMAGE}" \
+        -I /tests/crashes.py /cores /tests/known-crashes.json /
+}
 crash_backtraces() {
     local dumps
     dumps="$(core_dumps)" || { echo "::warning title=Smoke test crashes::cannot read the core dumps"; return 0; }
@@ -997,10 +1003,18 @@ docker run --rm --entrypoint /bin/bash "${IMAGE}" -c '
 pass inventory "Qt $(cat "${OUT}/compliance/qt-version"), $(wc -l < "${OUT}/compliance/dpkg.tsv") Debian packages, $(wc -l < "${OUT}/compliance/appimage-libraries.tsv") bundled libraries, $(wc -l < "${OUT}/compliance/appimage-notices.txt") bundled notices; self-updater removed"
 
 # ---- crashes: no process of the image dumped core at any point of the test --------
-# a crash fails the test even when no gate depended on the process; the backtraces are in crashes/
+# a crash fails the test even when no gate depended on the process, unless tests/known-crashes.json
+# lists it: a diagnosed upstream defect, matched by the file that faulted, its build ID, the address
+# and the signal, passes with a warning that links its upstream report. The backtraces are in crashes/
 dumps="$(core_dumps)" || fail crashes "the core dumps cannot be read"
-image_crashes="$(awk -F'\t' 'NF && $1 != "host" { printf "%s%s (pid %s, signal %s) in %s", sep, $2, $3, $4, $1; sep = "; " }' <<< "${dumps}")"
+image_crashes="$(awk -F'\t' 'NF && $1 != "host" && $8 == "-" { printf "%s%s (pid %s, signal %s, at %s) in %s", sep, $2, $3, $4, $6, $1; sep = "; " }' <<< "${dumps}")"
 [[ -z "${image_crashes}" ]] || fail crashes "${image_crashes}"
-pass crashes "no process of the image dumped core during the test"
+known_crashes="$(awk -F'\t' 'NF && $1 != "host" && $8 != "-" { printf "%s%s (pid %s, signal %s, at %s) is the known upstream crash %s", sep, $2, $3, $4, $6, $8; sep = "; " }' <<< "${dumps}")"
+if [[ -n "${known_crashes}" ]]; then
+    echo "::warning title=Known upstream crash::${known_crashes}"
+    pass crashes "no other process of the image dumped core: ${known_crashes}"
+else
+    pass crashes "no process of the image dumped core during the test"
+fi
 
 log "all gates passed"
