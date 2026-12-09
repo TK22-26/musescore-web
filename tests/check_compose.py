@@ -4,8 +4,8 @@
 Runs `docker compose config` on compose.yaml and verifies that:
 
 * the configuration is rejected when MUSESCORE_PASSWORD is not set,
-* the published port is bound to 127.0.0.1 only: 3001 by default, MUSESCORE_PORT
-  when set,
+* the port is published on 127.0.0.1 only by default, on MUSESCORE_BIND alone
+  when set (a local network deployment); 3001 by default, MUSESCORE_PORT when set,
 * the streaming WebSocket is limited to the page's own origin by default, and
   to MUSESCORE_ORIGIN when set, never opened to any origin,
 * the per-tab instance settings default to exactly the image's own defaults
@@ -30,6 +30,7 @@ from pathlib import Path
 
 ALLOWED_TARGETS = {"/config", "/scores"}
 PASSWORD = "check-compose-only"
+DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = "3001"
 INSTANCE_SETTINGS = ("MUSESCORE_MAX_INSTANCES", "MUSESCORE_SPARE_INSTANCES", "MUSESCORE_DETACHED_GRACE",
                      "MUSESCORE_INSTANCE_MEMORY_MB")
@@ -38,12 +39,14 @@ INSTANCE_OVERRIDES = {"MUSESCORE_MAX_INSTANCES": "7", "MUSESCORE_SPARE_INSTANCES
 # the instances' own stop takes up to 40 s (svc-musescore-sessions/timeout-down)
 MIN_STOP_GRACE_SECONDS = 45
 DURATION = re.compile(r"^(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?$")
-# (settings, expected published port, expected SELKIES_ALLOWED_ORIGINS, expected instance settings or
-# None for the image's defaults)
+# (settings, expected host address and published port, expected SELKIES_ALLOWED_ORIGINS, expected
+# instance settings or None for the image's defaults)
 CASES = (
-    ({}, DEFAULT_PORT, "", None),
-    ({"MUSESCORE_PORT": "3105", "MUSESCORE_ORIGIN": "https://music.example.org", **INSTANCE_OVERRIDES},
-     "3105", "https://music.example.org", INSTANCE_OVERRIDES),
+    ({}, DEFAULT_BIND, DEFAULT_PORT, "", None),
+    ({"MUSESCORE_BIND": "", "MUSESCORE_PORT": ""}, DEFAULT_BIND, DEFAULT_PORT, "", None),
+    ({"MUSESCORE_BIND": "192.168.1.20", "MUSESCORE_PORT": "3105", "MUSESCORE_ORIGIN": "https://music.example.org",
+      **INSTANCE_OVERRIDES},
+     "192.168.1.20", "3105", "https://music.example.org", INSTANCE_OVERRIDES),
 )
 
 
@@ -92,21 +95,22 @@ def main() -> int:
         elif "MUSESCORE_PASSWORD" not in result.stderr:
             failures.append(f"missing-password error does not name MUSESCORE_PASSWORD: {result.stderr.strip()}")
 
-        for settings, port, origins, instance_settings in CASES:
+        for settings, bind, port, origins, instance_settings in CASES:
             env = {**base_env, "MUSESCORE_PASSWORD": PASSWORD, **settings}
             result = compose_config(project, env)
             if result.returncode != 0:
                 print(result.stderr, file=sys.stderr)
                 failures.append(f"compose config failed with {settings or 'only the password'}")
                 continue
-            failures += check_config(json.loads(result.stdout), port, origins,
+            failures += check_config(json.loads(result.stdout), bind, port, origins,
                                      instance_settings or image_instance_settings)
 
     if failures:
         for failure in failures:
             print(f"check_compose: FAIL: {failure}", file=sys.stderr)
         return 1
-    print("check_compose: OK (password required, loopback-only port, same-origin streaming by default, "
+    print("check_compose: OK (password required, port on loopback unless MUSESCORE_BIND names an address, "
+          "same-origin streaming by default, "
           "instance settings default to the image's, stop grace period, no privileged features, "
           "no fixed container name)")
     return 0
@@ -119,7 +123,7 @@ def seconds(duration: str) -> int | None:
     return int(match["m"] or 0) * 60 + int(match["s"] or 0)
 
 
-def check_config(config: dict, expected_port: str, expected_origins: str,
+def check_config(config: dict, expected_bind: str, expected_port: str, expected_origins: str,
                  expected_instances: dict[str, str]) -> list[str]:
     failures: list[str] = []
     services = config.get("services", {})
@@ -130,8 +134,8 @@ def check_config(config: dict, expected_port: str, expected_origins: str,
         if len(ports) != 1:
             failures.append(f"{name}: expected one published port, found {ports}")
         for port in ports:
-            if port.get("host_ip") != "127.0.0.1":
-                failures.append(f"{name}: port {port} is not bound to 127.0.0.1")
+            if port.get("host_ip") != expected_bind:
+                failures.append(f"{name}: port {port} is not published on {expected_bind} alone")
             if str(port.get("published")) != expected_port or port.get("target") != 3001:
                 failures.append(f"{name}: port {port} is not {expected_port} -> 3001")
         if "container_name" in service:

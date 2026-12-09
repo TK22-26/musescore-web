@@ -2,13 +2,15 @@
 # Copy .env.example to .env, set a strong MUSESCORE_PASSWORD, then:
 #   docker compose up -d
 # and open https://localhost:3001 through an SSH tunnel, a VPN or an
-# authenticated reverse proxy (see docs/deployment.md).
+# authenticated reverse proxy, or, with MUSESCORE_BIND set to the server's
+# address on your local network, https://<that address>:3001 from any device
+# there (see docs/deployment.md).
 #
 # Every browser tab opened with the login gets a MuseScore of its own. All of
 # them share ./scores and the settings in ./config.
 #
-# The service listens on the host's loopback interface only. Do not publish it
-# directly to the internet; see SECURITY.md.
+# By default the service listens on the host's loopback interface only. Do not
+# publish it directly to the internet; see SECURITY.md.
 
 services:
   musescore:
@@ -34,8 +36,13 @@ services:
       MUSESCORE_DETACHED_GRACE: ${MUSESCORE_DETACHED_GRACE:-30m}
       MUSESCORE_INSTANCE_MEMORY_MB: ${MUSESCORE_INSTANCE_MEMORY_MB:-1536}
     ports:
-      # each deployment on a host needs its own port (docs/deployment.md)
-      - '127.0.0.1:${MUSESCORE_PORT:-3001}:3001'
+      # Published on MUSESCORE_BIND, the host's loopback address unless .env names
+      # the server's network address (docs/deployment.md, "On your local
+      # network"). Each deployment on a host needs its own port.
+      - target: 3001
+        host_ip: '${MUSESCORE_BIND:-127.0.0.1}'
+        published: '${MUSESCORE_PORT:-3001}'
+        protocol: tcp
     volumes:
       - ./config:/config
       - ./scores:/scores

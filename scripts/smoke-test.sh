@@ -250,18 +250,24 @@ init_done() { docker logs "${CONTAINER}" 2>&1 | grep '\[ls.io-init\] done\.' > /
 https_up() { [[ "$(http_status /)" == "401" ]]; }
 manager_up() { api_get /msw/api/instances > /dev/null; }
 
+deployment_env() {
+    # deployment_env PORT [VAR=value...]: a deployment's .env with the test login and image, its port,
+    # and overrides
+    local port="$1"
+    shift
+    echo "MUSESCORE_IMAGE=${IMAGE}"
+    echo "PUID=${TEST_UID}"
+    echo "PGID=${TEST_GID}"
+    echo "TZ=Etc/UTC"
+    echo "MUSESCORE_USER=${USERNAME}"
+    echo "MUSESCORE_PASSWORD=${PASSWORD}"
+    echo "MUSESCORE_PORT=${port}"
+    printf '%s\n' "$@"
+}
+
 write_env() {
-    # write_env [VAR=value...]: the deployment's .env with the test login and image plus overrides
-    {
-        echo "MUSESCORE_IMAGE=${IMAGE}"
-        echo "PUID=${TEST_UID}"
-        echo "PGID=${TEST_GID}"
-        echo "TZ=Etc/UTC"
-        echo "MUSESCORE_USER=${USERNAME}"
-        echo "MUSESCORE_PASSWORD=${PASSWORD}"
-        echo "MUSESCORE_PORT=${PORT}"
-        printf '%s\n' "$@"
-    } > "${WORK}/.env"
+    # write_env [VAR=value...]: the first deployment's .env, with overrides
+    deployment_env "${PORT}" "$@" > "${WORK}/.env"
 }
 
 start_stack() {
@@ -913,23 +919,58 @@ guard_stops unsupported 'EXIT_ON_APP_CLOSE=true is not supported' -v "${WORK}/un
     || fail settings-guard "a container with EXIT_ON_APP_CLOSE=true did not stop with the explanatory message"
 pass settings-guard "a base-image setting that per-tab instances cannot honour stops the container with an actionable error"
 
-# ---- a second deployment beside the first ------------------------------------------
-mkdir -p "${WORK}/second/config" "${WORK}/second/scores"
+# ---- a second deployment beside the first, on the host's network address -------------
+# The second deployment is published the way one is on a local network: MUSESCORE_BIND names the
+# runner's own network address. It must answer there and only there, and a browser opening that
+# address must get a working MuseScore: its pages, served from a network address, pass the
+# same-origin checks of the stream and the instance API without MUSESCORE_ORIGIN.
+LAN_ADDRESS="$(ip -4 -o route get 192.0.2.1 | grep -oP '\bsrc \K[0-9.]+' || true)"
+[[ "${LAN_ADDRESS}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "${LAN_ADDRESS}" != 127.* ]] \
+    || fail lan "the runner has no network address to publish the second deployment on (found '${LAN_ADDRESS}')"
+readonly LAN_ORIGIN="https://${LAN_ADDRESS}:${SECOND_PORT}"
+mkdir -p "${WORK}/second/config" "${WORK}/second/scores" "${OUT}/lan"
 cp "${REPO}/compose.yaml" "${WORK}/second/compose.yaml"
-sed -e "s/^MUSESCORE_PORT=.*/MUSESCORE_PORT=${SECOND_PORT}/" "${WORK}/.env" > "${WORK}/second/.env"
+deployment_env "${SECOND_PORT}" "MUSESCORE_BIND=${LAN_ADDRESS}" > "${WORK}/second/.env"
 sudo chown -R "${TEST_UID}:${TEST_GID}" "${WORK}/second/config" "${WORK}/second/scores"
 second_compose up -d --no-build --pull never
-second_up() {
-    [[ "$(curl --silent --insecure --max-time 10 --output /dev/null --write-out '%{http_code}' \
-        "https://127.0.0.1:${SECOND_PORT}/" || true)" == "401" ]]
+second_status() {
+    # second_status PATH [curl args...] -> the status code for the second deployment's PATH
+    local path="$1"
+    shift
+    curl --silent --insecure --max-time 20 --output /dev/null --write-out '%{http_code}' "$@" \
+        "${LAN_ORIGIN}${path}" || true
 }
-wait_for "second deployment answering" 240 second_up || fail deployments "a second deployment did not come up on port ${SECOND_PORT}"
-second_published="$(docker port "$(second_compose ps -q musescore)")"
-[[ "${second_published}" == "3001/tcp -> 127.0.0.1:${SECOND_PORT}" ]] \
-    || fail deployments "second deployment publishes ${second_published}"
+second_up() { [[ "$(second_status /)" == "401" ]]; }
+wait_for "second deployment answering on ${LAN_ADDRESS}" 240 second_up \
+    || fail deployments "a second deployment did not come up on ${LAN_ADDRESS}:${SECOND_PORT}"
 [[ "$(http_status / --user "${USERNAME}:${PASSWORD}")" == "200" ]] || fail deployments "first deployment unavailable beside the second"
-second_compose down --timeout 60 > /dev/null
 pass deployments "a second deployment from its own directory runs beside the first on port ${SECOND_PORT}"
+
+second_published="$(docker port "$(second_compose ps -q musescore)")"
+[[ "${second_published}" == "3001/tcp -> ${LAN_ADDRESS}:${SECOND_PORT}" ]] \
+    || fail lan "the second deployment publishes ${second_published}, expected ${LAN_ADDRESS}:${SECOND_PORT} alone"
+loopback_status=0
+curl --silent --insecure --max-time 10 --output /dev/null "https://127.0.0.1:${SECOND_PORT}/" || loopback_status=$?
+(( loopback_status == 7 )) \
+    || fail lan "https://127.0.0.1:${SECOND_PORT}/ was not refused (curl exit ${loopback_status}): the deployment is published beyond ${LAN_ADDRESS}"
+second_spare() {
+    curl --silent --show-error --insecure --max-time 20 --fail-with-body --user "${USERNAME}:${PASSWORD}" \
+        "${LAN_ORIGIN}/msw/api/instances" \
+        | jq -er '[.instances[] | select(.spare and .state == "READY")][0].id'
+}
+wait_for "second deployment's spare ready" 240 second_spare || fail lan "the second deployment started no spare instance"
+LAN_SPARE="$(second_spare)"
+foreign="$(second_status "/s/${LAN_SPARE}/api/websockets" --http1.1 --user "${USERNAME}:${PASSWORD}" \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+    -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" -H "Origin: https://127.0.0.1:${SECOND_PORT}")"
+[[ "${foreign}" == "403" ]] \
+    || fail lan "a WebSocket upgrade from another address of the host answered ${foreign}, expected 403"
+MSW_URL="${LAN_ORIGIN}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}/lan" \
+    MSW_SCENARIO=handover MSW_EXPECT_ID="${LAN_SPARE}" \
+    node "${REPO}/tests/browser/tabs-check.mjs" > "${OUT}/lan/browser-handover.log" 2>&1 \
+    || fail lan "a browser opening ${LAN_ORIGIN} did not get a working MuseScore (see lan/browser-handover.log, lan/browser-handover.png)"
+second_compose down --timeout 60 > /dev/null
+pass lan "published on ${LAN_ADDRESS}:${SECOND_PORT} alone (refused on 127.0.0.1); a browser opening ${LAN_ORIGIN} got the spare and rendered it; a stream request naming another address of the host refused (403)"
 
 # ---- inventory for license compliance -----------------------------------------
 mkdir -p "${OUT}/compliance"

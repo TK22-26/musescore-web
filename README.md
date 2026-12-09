@@ -37,7 +37,7 @@ docker compose pull
 docker compose up -d
 ```
 
-The service listens on the server's loopback interface only. From your computer, open a tunnel:
+By default the service listens on the server's loopback interface only. From your computer, open a tunnel:
 
 ```bash
 ssh -N -L 3001:127.0.0.1:3001 user@your-server
@@ -47,6 +47,10 @@ Then browse to **https://localhost:3001** and log in with `MUSESCORE_USER` / `MU
 certificate is self-signed on first start. [docs/deployment.md](docs/deployment.md#certificate) shows how
 to verify its fingerprint or install your own. For permanent remote access use a VPN or an authenticated
 reverse proxy; never publish the port to the internet. See [SECURITY.md](SECURITY.md).
+
+To use it from every device on your local network instead, set `MUSESCORE_BIND` in `.env` to the server's
+address there (for example `192.168.1.20`) and open **https://192.168.1.20:3001**
+([On your local network](docs/deployment.md#on-your-local-network)).
 
 ## Using it
 

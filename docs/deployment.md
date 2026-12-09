@@ -42,7 +42,8 @@ Edit `.env`:
 | `TZ` | Your time zone, e.g. `Europe/Berlin` |
 | `MUSESCORE_USER` | Login name for the web page |
 | `MUSESCORE_PASSWORD` | A long, unique password, e.g. from `openssl rand -base64 24` |
-| `MUSESCORE_PORT` | Port on `127.0.0.1` for this instance, `3001` unless another instance uses it |
+| `MUSESCORE_BIND` | `127.0.0.1`: this host only. To open MuseScore to the devices on your local network, the server's address there (see [On your local network](#on-your-local-network)) |
+| `MUSESCORE_PORT` | Port for this deployment, `3001` unless another deployment on the host uses it |
 | `MUSESCORE_ORIGIN` | Leave empty, unless a reverse proxy rewrites the `Host` header (see [step 4](#4-connect)) |
 | `MUSESCORE_IMAGE` | Leave unset to follow `latest`, or pin a digest (see [updating.md](updating.md)) |
 | `MUSESCORE_MAX_INSTANCES` and the other instance settings | Leave as they are to start with; see [Tabs and instances](#tabs-and-instances) |
@@ -62,7 +63,7 @@ docker compose logs -f           # wait for "[ls.io-init] done.", then Ctrl+C
 
 ## 4. Connect
 
-The container publishes HTTPS on `127.0.0.1:3001` only. From your own computer:
+By default the container publishes HTTPS on `127.0.0.1:3001` only. From your own computer:
 
 ```bash
 ssh -N -L 3001:127.0.0.1:3001 user@your-server
@@ -74,13 +75,38 @@ MuseScore. Turn on audio in the Selkies sidebar to hear playback.
 For regular remote use, prefer a VPN (WireGuard, Tailscale) and keep the loopback binding. Then either
 SSH-forward over the VPN or put an authenticated reverse proxy on the server. The Selkies
 [reverse-proxy guide](https://docs.linuxserver.io/selkies/user-guide/reverse-proxy/) covers the WebSocket
-settings. Do not change the port binding to `0.0.0.0` on an internet-facing host.
+settings.
 
 Pages may open the streaming WebSocket, and start or close a MuseScore, only from the address the
 request arrived at. That covers SSH tunnels and proxies that forward the `Host` header. A proxy that sends
 its own `Host` (for example `127.0.0.1:3001`) needs `MUSESCORE_ORIGIN` set to the exact address users
 open, such as `https://music.example.com` (several are separated by commas; `*` is refused); otherwise the page loads but the stream is refused with
 HTTP 403. Serve the deployment at the root of its address: a path prefix (`SUBFOLDER`) is not supported.
+
+### On your local network
+
+To use MuseScore from the other computers, tablets and phones on your network, publish it on the
+server's address there. Find it with `hostname -I` (for example `192.168.1.20`), set it in `.env`:
+
+```bash
+MUSESCORE_BIND=192.168.1.20
+```
+
+and run `docker compose up -d`. Then open **https://192.168.1.20:3001** on any device of the network
+and log in. Nothing else changes: pages served from that address pass the same-origin checks without
+`MUSESCORE_ORIGIN`.
+
+- The first visit from each device shows a certificate warning, because the container's own
+  certificate is self-signed. Compare the fingerprint ([Certificate](#certificate)) and continue. To
+  have no warning at all, give the container a certificate your devices trust.
+- Name the server's network address rather than `0.0.0.0`. `0.0.0.0` publishes the port on every
+  interface of the host, a public one included, and host firewalls do not stop it: Docker forwards
+  published ports before ufw's or firewalld's rules see the traffic
+  ([Docker and ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)).
+- The password is the only thing between the network and every score: everyone on the network who
+  has it can open MuseScore. Use a long, unique one.
+- If the server's address changes (a DHCP lease), the deployment no longer starts with the old one:
+  give the server a fixed address, or a DHCP reservation on your router.
 
 ## Certificate
 
@@ -91,6 +117,11 @@ your container, compare the fingerprint the browser shows with:
 ```bash
 openssl x509 -in config/ssl/cert.pem -noout -fingerprint -sha256
 ```
+
+The generated certificate names `localhost` and `127.0.0.1`. For use on a local network without a
+warning, use a certificate that names the address or host name your devices open (as a subject
+alternative name, such as `IP:192.168.1.20` or `DNS:music.home.arpa`), issued by a certificate authority
+those devices trust, such as one you run for your network.
 
 To use your own certificate, replace both files, keeping the same names, readable by `PUID`. The
 container checks them every 30 seconds and switches to the new pair without dropping open sessions. A
