@@ -20,7 +20,14 @@ playback; drifting apart does.
 | --- | --- | --- |
 | `0001` | pcmflux | `AudioFrame::is_quiet_mark`: tells the two-byte quiet mark, which carries no samples, from a frame that does |
 | `0002` | server | The `av_sync` setting (`--av-sync`, `SELKIES_AV_SYNC`, off by default). A page that sends `_avsync,1` while it is on gets every audio and video frame behind the instant its content was captured: opcode `0x08`, a big-endian `i64` of `CLOCK_MONOTONIC` nanoseconds, then the original message. Video frames carry pixelflux's capture time. Audio frames carry the capture instant of their first sample, estimated from the earliest delivery bound over a two-second window (`crates/selkies/src/audio/capture_clock.rs`), since the sound server timestamps nothing |
-| `0003` onward | web client | Unwraps `0x08` and measures how long after capture each video frame is shown and each audio frame reaches the output. It then holds the sound back by the difference, growing the delay at quiet moments and shrinking it with the client's existing crossfade. The controller's state is on `window.selkiesAvSync` |
+| `0003` | web client | The least-squares sums the display refresh measurement fits with, shared (`lib/line-fit.ts`) |
+| `0004` | web client | `AvSyncController` (`lib/av-sync.ts`): from the last two seconds of how long after capture the picture is shown and the sound reaches the output, the delay to hold the sound back by. It moves only when the difference leaves a 20 ms deadband, at most to 150 ms; it rises at once and falls only after a full window of lower readings |
+| `0005` | web client | The playback worklet holds the sound back by the delay the page asks for: it grows the delay at a quiet moment (or after 1 s, with a fade), and shrinks it by dropping the oldest sound |
+| `0006` | web client | Sends `_avsync,1` where the server's settings say it syncs, unwraps `0x08` in the socket worker and on the page, and carries each frame's capture instant beside it. If the server never wraps, the page behaves exactly as upstream |
+| `0007` | web client | Measures the picture's lag (a canvas frame at the next animation frame of the thread that drew it, a `<video>` frame at its expected display time) and the sound's (its start on the page's clock, less the output latency and the delay held), feeds the controller on the 500 ms metrics tick, and publishes its state on `window.selkiesAvSync` |
+| `0008` | web client | Two stream statistics, the A/V sync delay and the remaining skew, while a synced sample carries them |
+| `0009` | web client | On a synced connection, a frame that arrives without a capture time, or with one that is not positive, is played or shown as before and kept out of the lag measurements (a bad one is logged); the stream statistics count a timed message at its size on the wire |
+| `0010` | tests | Registers the new `tests/tools/av_sync_audit.ts` in Selkies' unit tier |
 
 Frames the server has no capture time for, and pages that did not ask, are sent exactly as before. The
 patches follow Selkies' own conventions (`AGENTS.md`), so they can be proposed upstream as they are.
@@ -35,7 +42,8 @@ patches follow Selkies' own conventions (`AGENTS.md`), so they can be proposed u
    `infra/bundle/build.sh` for the bundle, inside Selkies' published toolchain image pulled by the digest
    in `source.json`. A bundle of the same patch set is taken from the Actions cache.
 3. A check job runs Selkies' formatter, its settings reference check, clippy, the server's and pcmflux's
-   unit tests, and the web client's linters and type checks on the patched tree. It also archives the
+   unit tests, the web client's linters and type checks, and the audits of the client code the patches
+   change or add (`tests/tools/*_audit.ts`) on the patched tree. It also archives the
    patched source, which the release publishes beside the image's other sources.
 
 The `Dockerfile` installs the bundle, the interposers and the web client over the base image's. It stops
