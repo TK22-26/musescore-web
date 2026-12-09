@@ -34,6 +34,10 @@
 // that has ended (or that the manager no longer knows) replaces the page with the "ended" page, and
 // scores that another instance has open too are named in a banner (#msw-shared-banner).
 //
+// Whether this tab owns its instance is published for the page's other scripts and the release tests on
+// <html data-msw-instance>: absent until the guard decides, then "owned", or "taken-over" once another
+// device took the instance; each change also fires an "msw-instance-change" event on window.
+//
 // The guard defines no global of its own.
 (function () {
   'use strict';
@@ -122,9 +126,15 @@
     }).catch((error) => fail(`the tab lock cannot be taken (${error}).`));
   }
 
+  function publish(state) {
+    document.documentElement.dataset.mswInstance = state;
+    window.dispatchEvent(new Event('msw-instance-change'));
+  }
+
   function own() {
     sessionStorage.setItem('msw_instance', id);
     owner = true;
+    publish('owned');
     poll();
     // each in a task of its own, not in the lock's callback: an error thrown there would end the
     // callback, and with it the lock
@@ -231,6 +241,7 @@
     if (takenOver !== null) {
       return;
     }
+    publish('taken-over');
     takenOver = overlay('msw-taken-over', 'This MuseScore was opened in another tab or device.',
       'Reconnect here to take it back; the other one is then disconnected.', [
         button('Reconnect here', () => location.reload()),

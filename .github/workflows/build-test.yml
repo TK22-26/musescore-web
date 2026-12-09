@@ -104,7 +104,8 @@ jobs:
           # provenance and SBOM are attested by the publish job against the pushed digest;
           # keeping them out of the build leaves a plain single-platform image to test and push
           docker build --pull --platform "${PLATFORM}" --provenance=false --sbom=false \
-            --build-context "upstream-notices=${RUNNER_TEMP}/upstream-notices"             --build-context "selkies-build=${RUNNER_TEMP}/selkies-build" \
+            --build-context "upstream-notices=${RUNNER_TEMP}/upstream-notices" \
+            --build-context "selkies-build=${RUNNER_TEMP}/selkies-build" \
             "${build_args[@]}" --tag "${CANDIDATE}" .
 
       - name: Record layer fingerprint
