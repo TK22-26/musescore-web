@@ -83,7 +83,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Scores guard, settings guard | A missing or unwritable `/scores` mount, or `EXIT_ON_APP_CLOSE=true`, stops the container with an explicit message |
 | Deployments | A second deployment from its own directory and port runs beside the first |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
-| Crashes | No process of the image dumped core at any point of the test, whether or not a gate depended on it. The test hands every core dump on the machine to `tests/core-handler.sh` while it runs, and the diagnostics' `crashes/` folder has a gdb backtrace of each dump from the image |
+| Crashes | No process of the image dumped core at any point of the test, whether or not a gate depended on it, other than a known upstream crash (below). The test hands every core dump on the machine to `tests/core-handler.sh` while it runs. The diagnostics' `crashes/` folder lists each dump with where it faulted (`dumps.tsv`) and has a gdb backtrace of each dump from the image |
 
 **Not automated** (residual risk, check by hand after major upgrades): a real MIDI keyboard, Web MIDI's permission prompts in Chrome, Edge and Firefox, audible sound in a real browser,
 the delay from pressing play to hearing it, keyboard shortcuts across browsers, the clipboard between the session and a
@@ -91,6 +91,23 @@ real browser, file-dialog workflows, sign-in with a real MuseScore.com account (
 is tested), MuseScore actually invoking the handler (the tests check the environment Qt reads), tab
 behaviour in Firefox and Safari (the gates use Chrome), and MuseScore's own autosave of a new score (the
 rescue gate plants the autosave file).
+
+### Known upstream crashes
+
+`tests/known-crashes.json` lists crashes that were traced to a defect in MuseScore or another upstream
+component and reported there. The crashes gate passes such a crash with a warning that links the report;
+any other crash fails it. An entry matches only the exact defect it was made for: the file that faulted,
+that file's GNU build ID, the faulting address in it and the signal. A new MuseScore build has a new build
+ID, so the entry no longer matches it and the gate is strict again.
+
+| Upstream report | MuseScore | Platform | Crash |
+|---|---|---|---|
+| [musescore/MuseScore#35988](https://github.com/musescore/MuseScore/issues/35988) | 4.7.8 | linux/amd64 | MuseScore's logger races at startup: the audio engine thread calls a log destination that the main thread adds and removes without the logger's lock. Seen in about 1 of 130 launches; a crashed spare is replaced, and a tab whose own new MuseScore crashes is offered Try again |
+
+To add an entry, take the `FAULT`, `BUILD_ID` and `SIGNAL` columns of the dump's line in the
+diagnostics' `crashes/dumps.tsv` (`FAULT` is the file and the address, as `file+0xaddress`), confirm the
+cause from the backtrace and the upstream source, and report it upstream first. Remove an entry once the
+image moves to another build of that file, since it can no longer match.
 
 ### The pinned Selkies launch
 

@@ -1,0 +1,14 @@
+{
+  "crashes": [
+    {
+      "summary": "MuseScore's Logger::write calls a log destination that GraphicsApiProvider adds and removes on the main thread at startup without the logger's lock; the audio engine thread was logging its output format",
+      "upstream": "https://github.com/musescore/MuseScore/issues/35988",
+      "musescore": "4.7.8",
+      "platform": "linux/amd64",
+      "file": "/opt/musescore/bin/mscore4portable",
+      "build_id": "6564c232cc3b3f9bc3dfba2eff6a8a221099c6da",
+      "signal": 11,
+      "fault": "0xdf8a41"
+    }
+  ]
+}
