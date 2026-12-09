@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 10:45:39 -0500
-Subject: [PATCH 08/14] feat(web): Show the A/V sync's delay and remaining skew
+Subject: [PATCH 08/16] feat(web): Show the A/V sync's delay and remaining skew
  in the stream stats
 
 While the sync is on, each WebSockets sample carries the delay the sound is

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 13:34:06 -0500
-Subject: [PATCH 14/14] feat(web): Show the A/V sync's hold on the picture in
+Subject: [PATCH 14/16] feat(web): Show the A/V sync's hold on the picture in
  the stream stats
 
 Now that the sync can hold the picture back in place of the sound, each
