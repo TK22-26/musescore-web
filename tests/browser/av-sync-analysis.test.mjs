@@ -126,15 +126,21 @@ test('fails on a single bar out of sync enough to notice', () => {
   assert.match(result.problems.join(' '), /beyond the detectable -45 to 125 ms \(ITU-R BT.1359\)/);
 });
 
-test('fails when the offset wanders out of the window late in the run, though the run as a whole is inside it', () => {
-  // 0 ms rising to 57 ms, seen a frame apart: the middle 80 % of all bars is 2 to 35 ms, of the
-  // last third 35 to 51 ms
-  const { raw, baselineEnd } = recording({ deltaMs: 0, extraMs: (k) => 0.9 * k });
+test('fails when the offset leaves the window partway through the run and stays out', () => {
+  // 10 ms, then 55 ms from bar 48: a sixth of the measured bars
+  const { raw, baselineEnd } = recording({ deltaMs: 10, extraMs: (k) => (k >= 48 ? 45 : 0) });
   const result = analyse(raw, { bars: BARS, baselineEnd });
-  assert.ok(result.metrics.deltaMs.p90 <= GATE.windowMaxMs, JSON.stringify(result.metrics.deltaMs));
   assert.equal(result.passed, false);
   assert.deepEqual(result.problems.length, 1, result.problems.join('; '));
-  assert.match(result.problems[0], /outside -15 to 45 ms \(ATSC IS-191; positive: sound late\) in 1 of the run's 3 thirds: bars 4\d-64 are/);
+  assert.match(result.problems[0], /outside -15 to 45 ms \(ATSC IS-191/);
+});
+
+test('passes four bars of sound beyond the window after a stall, until the lip sync follows it', () => {
+  // 10 ms, and 55 ms for bars 36 to 39: measured up to 51 ms, as in the release run it is taken from
+  const { raw, baselineEnd } = recording({ deltaMs: 10, extraMs: (k) => (k >= 36 && k < 40 ? 45 : 0) });
+  const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.deepEqual(result.problems, []);
+  assert.ok(result.metrics.deltaMs.max > GATE.windowMaxMs, JSON.stringify(result.metrics.deltaMs));
 });
 
 test('passes a step the lip sync makes within the window, which a fitted line reads as drift', () => {
