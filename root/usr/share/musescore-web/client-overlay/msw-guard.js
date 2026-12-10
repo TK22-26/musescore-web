@@ -34,9 +34,10 @@
 // that has ended (or that the manager no longer knows) replaces the page with the "ended" page, and
 // scores that another instance has open too are named in a banner (#msw-shared-banner).
 //
-// Whether this tab owns its instance is published for the page's other scripts and the release tests on
-// <html data-msw-instance>: absent until the guard decides, then "owned", or "taken-over" once another
-// device took the instance; each change also fires an "msw-instance-change" event on window.
+// Whether this tab owns its instance is published for the page's other scripts (midi-bridge.js) and
+// the release tests on <html data-msw-instance>: absent until the guard decides, then "owned", or
+// "taken-over" once another device took the instance; each change also fires an
+// "msw-instance-change" event on window.
 //
 // The guard defines no global of its own.
 (function () {

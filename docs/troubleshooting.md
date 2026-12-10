@@ -25,9 +25,16 @@ docker compose logs --tail 200 musescore
 
 - Is the container running and initialised? `docker compose ps`, then look for `[ls.io-init] done.` in the
   log.
-- The port is bound to the server's loopback address only. Connect through the SSH tunnel
-  (`ssh -N -L 3001:127.0.0.1:3001 user@server`) and open `https://localhost:3001`. Plain `http://` to port
-  3001 does not work.
+- By default the port is bound to the server's loopback address only. Connect through the SSH tunnel
+  (`ssh -N -L 3001:127.0.0.1:3001 user@server`) and open `https://localhost:3001`, or publish it on your
+  local network ([deployment.md](deployment.md#on-your-local-network)). Plain `http://` to port 3001 does
+  not work.
+- **From another device on your network**: the address you open must be the one `MUSESCORE_BIND` names,
+  with `https://` and the port. `docker compose port musescore 3001` shows where the deployment is
+  published.
+- **The container does not start, and Docker reports `cannot assign requested address`**: the server no
+  longer has the address `MUSESCORE_BIND` names (a new DHCP lease, for example). Set its current address
+  and run `docker compose up -d`, and give the server a fixed address.
 - A certificate warning is expected with the self-signed certificate. Verify the fingerprint as described in
   [deployment.md](deployment.md#certificate).
 - A repeated login prompt means the username or password is wrong. Both come from `.env`. Recreate the
@@ -78,6 +85,27 @@ docker compose logs --tail 200 musescore
   Expect `application.name = "ALSA plug-in [mscore4portable]"` with `Mute: no`. If there is no such
   stream, check that **Preferences → I/O** in MuseScore still uses ALSA.
 - Check that the browser tab is not muted, and that the right output device is selected in the sidebar.
+
+## MIDI keyboard
+
+The control at the bottom of the page shows the MIDI state; point at it for details.
+
+- **No control at all.** The browser has no Web MIDI (Safari, and every browser on iOS). Use Chrome, Edge
+  or Firefox.
+- **MIDI blocked.** You, or the browser, refused MIDI access for this site. Allow MIDI in the browser's
+  site settings for the address (the padlock or site information icon next to it), then press the control.
+- **MIDI: no keyboard found.** Plug the keyboard in and press the control: Firefox only notices a
+  keyboard plugged in after the page loaded when you do.
+- **MIDI: not connected.** This tab is in the background or another device took its MuseScore over; it
+  sends MIDI again when it is in front and owns its MuseScore. Every tab of a browser receives the
+  keyboard, so only the one in front plays into its MuseScore.
+- **Connected, but no notes appear.** Notes are entered only in note input mode (**N**). In MuseScore,
+  **Preferences → Audio & MIDI** should name **Browser MIDI** as the MIDI input device, and MuseScore's
+  **Toggle MIDI input** command must not have turned MIDI input off.
+
+The container log has the instance's sequencer lines, marked `[seqd]`: when MuseScore connected to
+Browser MIDI, each page that connected, and how many messages it sent. A line saying seqd refused a
+message, or that an ioctl "is not implemented by seqd", is a bug: please report it with that line.
 
 ## Links and sign-in
 

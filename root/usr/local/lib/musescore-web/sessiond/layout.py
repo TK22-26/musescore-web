@@ -4,6 +4,7 @@
     manager.sock                            this manager's HTTP socket, for nginx
     instances/<id>/                         an instance's runtime directory, MSW_INSTANCE_DIR
         selkies.sock  state.json  xdg/  tmp/  print/
+        seqemu/                             its MIDI sequencer's sockets (seqd, src/seqemu)
 /config/.local/state/musescore-web/
     instances/<id>/                         an instance's state, kept across a container restart
         data/                               MuseScore's XDG_DATA_HOME
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 INSTANCE_ID = re.compile(r"[0-9a-f]{32}")
-RUNTIME_SUBDIRECTORIES = ("xdg", "tmp", "print")
+RUNTIME_SUBDIRECTORIES = ("xdg", "tmp", "print", "seqemu")
 
 
 def new_instance_id() -> str:
@@ -51,6 +52,10 @@ class Layout:
 
     def selkies_socket(self, instance_id: str) -> Path:
         return self.runtime_dir(instance_id) / "selkies.sock"
+
+    def midi_feeder_socket(self, instance_id: str) -> Path:
+        """Where the instance's seqd takes MIDI from the pages (src/seqemu/README.md)."""
+        return self.runtime_dir(instance_id) / "seqemu" / "feeder.sock"
 
     def state_record(self, instance_id: str) -> Path:
         return self.runtime_dir(instance_id) / "state.json"

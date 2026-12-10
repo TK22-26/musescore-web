@@ -61,7 +61,28 @@ RUN \
   rm -f /tmp/MuseScore.AppImage /tmp/verify-asset.sh
 
 ############################################################################
-# Stage 2: runtime image
+# Stage 2: the userspace ALSA sequencer that brings browser MIDI to MuseScore
+# (src/seqemu), built and tested on the base image itself, so libseqemu.so
+# needs no newer glibc than the runtime has
+############################################################################
+FROM ${BASE_IMAGE} AS seqemu
+
+RUN \
+  set -eu && \
+  apt-get update && \
+  DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+    gcc make libc6-dev libasound2-dev alsa-utils && \
+  rm -rf /var/lib/apt/lists/*
+
+COPY src/seqemu /build/src/seqemu
+COPY tests/seqemu /build/tests/seqemu
+
+# the tests drive the built library and daemon through the real alsa-lib,
+# aconnect and aseqdump
+RUN make -C /build/src/seqemu O=/out test
+
+############################################################################
+# Stage 3: runtime image
 ############################################################################
 FROM ${BASE_IMAGE}
 
@@ -233,6 +254,9 @@ RUN \
 COPY LICENSE THIRD_PARTY_NOTICES.md SOURCE_COMPLIANCE.md /usr/share/doc/musescore-web/
 COPY root/ /
 
+# Browser MIDI: the userspace ALSA sequencer from the seqemu stage, where it passed its tests
+COPY --from=seqemu /out/seqd /out/libseqemu.so /usr/local/lib/musescore-web/seqemu/
+
 # The Selkies this image runs: the release the base image ships, with the lip
 # sync patches of patches/selkies applied (patches/selkies/README.md), built
 # and checked by .github/workflows/selkies.yml and supplied as a named build
@@ -304,16 +328,18 @@ RUN \
     /etc/s6-overlay/s6-rc.d/user/contents.d/svc-selkies \
     /etc/s6-overlay/s6-rc.d/user/contents.d/svc-app-exit && \
   cp -a /usr/share/selkies/web /usr/share/musescore-web/client && \
-  cp /usr/share/musescore-web/client-overlay/msw-guard.js /usr/share/musescore-web/client/ && \
+  cp /usr/share/musescore-web/client-overlay/msw-guard.js /usr/share/musescore-web/client-overlay/midi-bridge.js \
+    /usr/share/musescore-web/client/ && \
   anchor='<meta charset="utf-8">' && \
+  scripts='<script src="msw-guard.js"></script><script src="midi-bridge.js"></script>' && \
   index=/usr/share/musescore-web/client/index.html && \
   count="$(grep -o -F "${anchor}" "${index}" | wc -l)" && \
   if [ "${count}" -ne 1 ]; then \
     echo "${index}: expected ${anchor} exactly once, found ${count}; place the tab guard by hand" >&2; \
     exit 1; \
   fi && \
-  sed -i "s#${anchor}#&<script src=\"msw-guard.js\"></script>#" "${index}" && \
-  test "$(grep -o -F '<script src="msw-guard.js"></script>' "${index}" | wc -l)" -eq 1
+  sed -i "s#${anchor}#&${scripts}#" "${index}" && \
+  test "$(grep -o -F "${scripts}" "${index}" | wc -l)" -eq 1
 
 # What depends on the MuseScore version installed:
 #   - the record that has MuseScore render with software rather than OpenGL,

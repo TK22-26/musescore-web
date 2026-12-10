@@ -68,6 +68,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | Settings | The seeded scores folder, disabled in-app update check, output buffer, 2-minute autosave, completed first-launch setup and welcome dialog (off, counted as shown for this MuseScore version) and autostart persist in `/config` |
 | Hand-over | Headless Chrome opens the address and is given the ready spare, renders it, and a new spare is started |
 | A/V sync | MuseScore plays an 80-bar fixture with one note per bar and one bar per system. In the page, a probe on the audio output and the presented video frames time, bar by bar, the note against the first frame showing the cursor on its system. A bar counts only when that frame's display time is exact: the frame presented before it was seen with the cursor on the old system, and so was every frame decoded in between when the page missed a presentation. A system change is the heaviest frame to encode and decode, and on CI's shared 4-core runners the page misses its presentation in up to a fifth of the bars, so the fixture has 77 bars to measure for the 50 needed. Both are timed where they leave the browser: the output device's own latency, which the browser reports, is left out like the screen's (CI's device is a stand-in). The middle 80 % of the at least 50 bars measured must be within ATSC IS-191's limits (sound at most 15 ms early or 45 ms late), and no bar may be beyond what ITU-R BT.1359 finds detectable (45 ms early, 125 ms late). How much the offset changes over the run is reported but not judged: the lip sync changes it on purpose, in a step, when it trades its delay on the sound for a hold on the picture (`tests/browser/av-sync-analysis.mjs` gives the measurements). The page's lip sync (`window.selkiesAvSync`, sampled every second) must be asked for and on at the end of playback; the run reports how far it held the sound back and how far the picture. The run records it all in `av-sync.json` |
+| Browser MIDI | MuseScore opens an empty two-bar score and connects by itself to `Browser MIDI`, the input device of the instance's seqd. In Chrome, a stand-in Web MIDI keyboard is connected through the page's control (the page must not ask for MIDI access before). With MuseScore in note input mode, it plays C4, E4, G4 and C5 with active sensing and 1500-message pitch-bend bursts between them. The saved score must hold exactly those four quarter notes; seqd must have taken between 8 and 200 messages, so system messages were left out and pitch bend thinned; and it must have emulated every sequencer call MuseScore made |
 | Shutdown | `docker compose stop` ends every instance through the manager within the 45-second grace period |
 | Persistence | Settings and scores survive container recreation, with the configured ownership; the address of an instance from before the restart shows the ended page |
 | Tabs | Two tabs get instances of their own; a reload keeps its instance; a duplicated tab gets a new one and leaves the original connected; at the limit a tab gets the instance list and the API refuses with 503 |
@@ -82,10 +83,11 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | TLS | Every MuseScore session of the run logs Qt's OpenSSL backend as active (Qt loads OpenSSL at run time; the image's OpenSSL 3 serves both platforms), so MuseScore's online features have HTTPS |
 | Scores guard, settings guard | A missing or unwritable `/scores` mount, or `EXIT_ON_APP_CLOSE=true`, stops the container with an explicit message |
 | Deployments | A second deployment from its own directory and port runs beside the first |
+| Local network | That second deployment is published with `MUSESCORE_BIND` set to the runner's network address: Docker publishes it there alone, and `127.0.0.1` refuses the connection. Chrome opening that address is given the ready spare and renders it (the stream's and instance API's same-origin checks accept the network address without `MUSESCORE_ORIGIN`); a stream request naming another address of the host is refused with 403 |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 | Crashes | No process of the image dumped core at any point of the test, whether or not a gate depended on it, other than a known upstream crash (below). The test hands every core dump on the machine to `tests/core-handler.sh` while it runs. The diagnostics' `crashes/` folder lists each dump with where it faulted (`dumps.tsv`) and has a gdb backtrace of each dump from the image |
 
-**Not automated** (residual risk, check by hand after major upgrades): audible sound in a real browser,
+**Not automated** (residual risk, check by hand after major upgrades): a real MIDI keyboard, Web MIDI's permission prompts in Chrome, Edge and Firefox, audible sound in a real browser,
 the delay from pressing play to hearing it, keyboard shortcuts across browsers, the clipboard between the session and a
 real browser, file-dialog workflows, sign-in with a real MuseScore.com account (only the handler's relay
 is tested), MuseScore actually invoking the handler (the tests check the environment Qt reads), tab
@@ -114,6 +116,11 @@ To add an entry, take the `FAULT`, `BUILD_ID` and `SIGNAL` columns of the dump's
 diagnostics' `crashes/dumps.tsv` (`FAULT` is the file and the address, as `file+0xaddress`), confirm the
 cause from the backtrace and the upstream source, and report it upstream first. Remove an entry once the
 image moves to another build of that file, since it can no longer match.
+
+A defect that corrupts memory has no fixed faulting address, so it cannot be listed here and has to be
+contained instead. [musescore/MuseScore#35998](https://github.com/musescore/MuseScore/issues/35998)
+(MuseScore's MIDI input thread reads its sequencer handle after closing it) is contained in
+`src/seqemu/libseqemu_guard.c`; see [Closed input handles](../src/seqemu/README.md#closed-input-handles).
 
 ### The pinned Selkies launch
 

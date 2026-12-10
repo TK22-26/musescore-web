@@ -15,6 +15,8 @@
 #   - no DISPLAY, which the session would otherwise try first: Xvfb takes the
 #     first free display;
 #   - the web client with the tab guard (/usr/share/musescore-web/client).
+# Before the session it starts the instance's MIDI sequencer, seqd (src/seqemu/README.md), which
+# MuseScore reads browser MIDI from.
 set -euo pipefail
 
 die() {
@@ -28,7 +30,7 @@ readonly ID="$1"
 readonly DIR="/run/musescore-web/instances/${ID}"
 [[ "${MSW_INSTANCE_ID:-}" == "${ID}" ]] || die "MSW_INSTANCE_ID is '${MSW_INSTANCE_ID:-}', expected ${ID}"
 [[ "${MSW_INSTANCE_DIR:-}" == "${DIR}" ]] || die "MSW_INSTANCE_DIR is '${MSW_INSTANCE_DIR:-}', expected ${DIR}"
-for sub in "" xdg tmp print; do
+for sub in "" xdg tmp print seqemu; do
     [[ -d "${DIR}/${sub}" ]] || die "${DIR}/${sub} is missing; the session manager creates it before starting an instance"
 done
 
@@ -39,6 +41,40 @@ done
 # -u reads and writes line by line (Debian's awk, mawk, reads a pipe in blocks of several kilobytes,
 # and would hold every line back until a block is full).
 exec > >(exec sed -u "s/^/[msw ${ID:0:8}] /" | tee -a "${DIR}/instance.log") 2>&1
+
+# The instance's MIDI sequencer: MuseScore's /dev/snd/seq (start-musescore preloads libseqemu.so),
+# fed by the pages through the session manager (sessiond/midi.py). It is up before the session
+# starts, so before MuseScore. It stays in this process group, so the group's SIGTERM at a stop ends
+# it with the rest, and it is restarted if it stops while the instance runs; one that stops within
+# SEQD_STEADY_SECONDS of its start is not, so that a seqd that cannot run does not loop.
+readonly SEQD=/usr/local/lib/musescore-web/seqemu/seqd
+readonly SEQD_DIR="${DIR}/seqemu"
+readonly SEQD_STEADY_SECONDS=10
+supervise_seqd() {
+    local started status
+    while :; do
+        started=${SECONDS}
+        status=0
+        "${SEQD}" "${SEQD_DIR}" || status=$?
+        if (( status == 0 )); then
+            return 0  # it was told to stop
+        fi
+        if (( SECONDS - started < SEQD_STEADY_SECONDS )); then
+            echo "seqd stopped (status ${status}) within ${SEQD_STEADY_SECONDS}s of its start;" \
+                "browser MIDI no longer reaches this instance's MuseScore"
+            return 1
+        fi
+        echo "seqd stopped (status ${status}); starting it again"
+    done
+}
+supervise_seqd &
+readonly SEQD_SUPERVISOR=$!
+for (( wait = 0; wait < 100; wait++ )); do
+    [[ -S "${SEQD_DIR}/control.sock" && -S "${SEQD_DIR}/feeder.sock" ]] && break
+    kill -0 "${SEQD_SUPERVISOR}" 2>/dev/null || die "seqd did not start (its error is above)"
+    sleep 0.05
+done
+[[ -S "${SEQD_DIR}/control.sock" && -S "${SEQD_DIR}/feeder.sock" ]] || die "seqd did not open its sockets within 5s"
 
 # interposers are for session apps, keep them out of the server and drop by
 # value (as svc-selkies/run does)

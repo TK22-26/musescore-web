@@ -167,6 +167,10 @@ collect_diagnostics() {
         as_app python3 -I "${TOOL}" survey > "${OUT}/processes-survey.tsv" 2>&1
         as_app python3 -I "${TOOL}" listeners > "${OUT}/tcp-listeners.tsv" 2>&1
         api_get /msw/api/instances > "${OUT}/instances.json" 2>&1
+        # every instance's own log (its launcher, seqd, the session and what it starts), ended ones included
+        mkdir -p "${OUT}/instance-logs"
+        as_app sh -c 'cd /run/musescore-web/instances 2>/dev/null && tar -cf - --ignore-failed-read */instance.log' \
+            | tar -C "${OUT}/instance-logs" -xf - 2>&1
         local id
         for id in $(jq -r '.instances[]?.id' "${OUT}/instances.json" 2>/dev/null); do
             in_instance "${id}" xwininfo -root -tree > "${OUT}/x11-windows-${id:0:8}.txt" 2>&1
@@ -335,18 +339,24 @@ init_done() { docker logs "${CONTAINER}" 2>&1 | grep '\[ls.io-init\] done\.' > /
 https_up() { [[ "$(http_status /)" == "401" ]]; }
 manager_up() { api_get /msw/api/instances > /dev/null; }
 
+deployment_env() {
+    # deployment_env PORT [VAR=value...]: a deployment's .env with the test login and image, its port,
+    # and overrides
+    local port="$1"
+    shift
+    echo "MUSESCORE_IMAGE=${IMAGE}"
+    echo "PUID=${TEST_UID}"
+    echo "PGID=${TEST_GID}"
+    echo "TZ=Etc/UTC"
+    echo "MUSESCORE_USER=${USERNAME}"
+    echo "MUSESCORE_PASSWORD=${PASSWORD}"
+    echo "MUSESCORE_PORT=${port}"
+    printf '%s\n' "$@"
+}
+
 write_env() {
-    # write_env [VAR=value...]: the deployment's .env with the test login and image plus overrides
-    {
-        echo "MUSESCORE_IMAGE=${IMAGE}"
-        echo "PUID=${TEST_UID}"
-        echo "PGID=${TEST_GID}"
-        echo "TZ=Etc/UTC"
-        echo "MUSESCORE_USER=${USERNAME}"
-        echo "MUSESCORE_PASSWORD=${PASSWORD}"
-        echo "MUSESCORE_PORT=${PORT}"
-        printf '%s\n' "$@"
-    } > "${WORK}/.env"
+    # write_env [VAR=value...]: the first deployment's .env, with overrides
+    deployment_env "${PORT}" "$@" > "${WORK}/.env"
 }
 
 start_stack() {
@@ -743,6 +753,92 @@ log "CPU while playing: $(head -1 "${OUT}/av-sync-cpu.txt"); the busiest: $(sed 
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
 pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms and the picture \(.lipSync.holdMs.min) to \(.lipSync.holdMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
 
+# ---- browser MIDI: a keyboard on the user's computer plays into MuseScore ----------
+# The browser plays C4, E4, G4 and C5 on a stand-in Web MIDI keyboard (tests/browser/midi-hooks.js)
+# into the first bar of an empty score, with MuseScore in note input mode. The notes go through
+# the page's bridge, the session manager and the instance's seqd, which MuseScore reads as its ALSA
+# sequencer; the saved score must hold exactly those four quarter notes.
+INSTANCE_LOG="/run/musescore-web/instances/${SPARE}/instance.log"
+export_score /scores/smoke/midi-input.musicxml /scores/smoke/out/midi-input.mscz
+as_app /usr/local/bin/musescore-web-instance-close "${SPARE}" 30 > "${OUT}/close-midi.log" 2>&1 \
+    || fail midi "MuseScore in ${SPARE:0:8} did not close on request (see close-midi.log)"
+# this MuseScore's own output (alsa-lib's and libseqemu's messages go to its stderr) goes to
+# app-logs/musescore-midi.log in the diagnostics
+in_instance_detached "${SPARE}" musescore-midi /usr/local/bin/start-musescore /scores/smoke/out/midi-input.mscz
+midi_window() { in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input'; }
+wait_for "MIDI input score open in ${SPARE:0:8}" 120 midi_window \
+    || fail midi "MuseScore in ${SPARE:0:8} shows no window for the MIDI input score"
+midi_probe() {
+    # what the MIDI path looks like from inside the instance, for the diagnostics
+    local pid
+    pid="$(musescore_pid "${SPARE}")"
+    {
+        echo "== seqd processes"; as_app pgrep -a -f /usr/local/lib/musescore-web/seqemu/seqd
+        echo "== the instance's seqemu directory"; as_app ls -la "/run/musescore-web/instances/${SPARE}/seqemu"
+        echo "== MuseScore (pid ${pid}): LD_PRELOAD and MSW_SEQEMU_DIR"
+        as_app python3 -I "${TOOL}" environ "${pid}" | grep -E '^(LD_PRELOAD|MSW_SEQEMU_DIR|MSW_INSTANCE_DIR)='
+        echo "== MuseScore's mapped seqemu and ALSA libraries"
+        as_app grep -E 'libseqemu|libasound' "/proc/${pid}/maps" | awk '{ print $6 }' | sort -u
+        echo "== MuseScore's MIDI settings"; as_app grep -E '^\[|inputDeviceId|enableInput' /config/.config/MuseScore/MuseScore4.ini
+        echo "== MuseScore's output"; as_app cat "${APP_LOGS}/musescore-midi.log"
+    } > "${OUT}/midi-probe.txt" 2>&1
+}
+# MuseScore connects to the first MIDI input device by itself: Browser MIDI, the only one
+midi_subscribed() { as_app grep -E '\[seqd\] client [0-9]+ \(.*\) port [0-9]+ .*Browser MIDI' "${INSTANCE_LOG}" > /dev/null; }
+if ! wait_for "MuseScore connected to Browser MIDI" 60 midi_subscribed; then
+    midi_probe
+    fail midi "MuseScore did not connect to seqd's Browser MIDI device (see midi-probe.txt and instance-logs/)"
+fi
+MSW_URL="${ORIGIN}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}" \
+    MSW_EXPECT_ID="${SPARE}" node "${REPO}/tests/browser/midi-check.mjs" > "${OUT}/browser-midi.log" 2>&1 &
+BROWSER_PID=$!
+midi_ready() { [[ -s "${OUT}/midi-ready.json" ]] || ! kill -0 "${BROWSER_PID}"; }
+wait_for "the page's MIDI bridge connected" 300 midi_ready || fail midi "the browser's MIDI bridge did not connect within 300s"
+[[ -s "${OUT}/midi-ready.json" ]] \
+    || fail midi "$(jq -r '.error // "the browser check stopped early"' "${OUT}/browser-result-midi.json" 2>/dev/null) (see browser-midi.log)"
+# nothing selected, then the first element, then note input mode there
+in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input' windowactivate --sync key --clearmodifiers Escape ctrl+Home n
+sleep 1
+echo '{}' > "${OUT}/midi-play.json"
+browser_status=0
+wait "${BROWSER_PID}" || browser_status=$?
+BROWSER_PID=""
+(( browser_status == 0 )) \
+    || fail midi "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-midi.json" 2>/dev/null) (see browser-midi.log)"
+saved_before="$(as_app stat -c %Y /scores/smoke/out/midi-input.mscz)"
+sleep 1
+in_instance "${SPARE}" xdotool search --onlyvisible --name 'midi-input' windowactivate --sync key --clearmodifiers Escape ctrl+s
+midi_saved() { [[ "$(as_app stat -c %Y /scores/smoke/out/midi-input.mscz)" != "${saved_before}" ]]; }
+wait_for "the played score saved" 60 midi_saved || fail midi "MuseScore did not save the score on Ctrl+S"
+export_score /scores/smoke/out/midi-input.mscz /scores/smoke/out/midi-input-played.musicxml
+played="$(sudo python3 -I -c '
+import sys, xml.etree.ElementTree as ET
+measure = ET.parse(sys.argv[1]).getroot().find("part").find("measure")
+notes = []
+for note in measure.findall("note"):
+    pitch = note.find("pitch")
+    kind = note.findtext("type", "")
+    if pitch is None:
+        notes.append(f"rest/{kind}")
+    else:
+        alter = {"-1": "b", "1": "#"}.get(pitch.findtext("alter", "0"), "?")
+        notes.append(pitch.findtext("step") + (alter if pitch.find("alter") is not None else "") + pitch.findtext("octave") + "/" + kind)
+print(" ".join(notes))
+' "${WORK}/scores/smoke/out/midi-input-played.musicxml")"
+[[ "${played}" == "C4/quarter E4/quarter G4/quarter C5/quarter" ]] \
+    || fail midi "the first bar holds '${played}', expected C4 E4 G4 C5 as quarter notes"
+# the page's connection ended with the browser: seqd says how many messages it took
+feeder_closed() { as_app grep -E '\[seqd\] feeder [0-9]+ \(pid [0-9]+\) closed after [0-9]+ messages' "${INSTANCE_LOG}" > /dev/null; }
+wait_for "seqd's feeder closed" 30 feeder_closed || fail midi "seqd did not log the end of the page's MIDI connection"
+taken="$(as_app grep -oE 'closed after [0-9]+ messages' "${INSTANCE_LOG}" | tail -1 | grep -oE '[0-9]+')"
+(( taken >= 8 && taken < 200 )) \
+    || fail midi "seqd took ${taken} messages for 4 notes: the bridge sent system messages or did not thin pitch bend"
+# seqd emulates every sequencer call MuseScore made
+if as_app grep -E '\[seqd\] .*(is not implemented by seqd|is not a sequencer ioctl|internal error)' "${INSTANCE_LOG}" > "${OUT}/seqd-unimplemented.log"; then
+    fail midi "MuseScore made sequencer calls seqd does not emulate (see seqd-unimplemented.log)"
+fi
+pass midi "C4 E4 G4 C5 played on a Web MIDI keyboard entered as quarter notes; seqd took ${taken} messages and emulated every call MuseScore made"
+
 # ---- stopping the container closes every instance in time ----------------------
 stop_started="${SECONDS}"
 compose stop
@@ -973,23 +1069,58 @@ guard_stops unsupported 'EXIT_ON_APP_CLOSE=true is not supported' -v "${WORK}/un
     || fail settings-guard "a container with EXIT_ON_APP_CLOSE=true did not stop with the explanatory message"
 pass settings-guard "a base-image setting that per-tab instances cannot honour stops the container with an actionable error"
 
-# ---- a second deployment beside the first ------------------------------------------
-mkdir -p "${WORK}/second/config" "${WORK}/second/scores"
+# ---- a second deployment beside the first, on the host's network address -------------
+# The second deployment is published the way one is on a local network: MUSESCORE_BIND names the
+# runner's own network address. It must answer there and only there, and a browser opening that
+# address must get a working MuseScore: its pages, served from a network address, pass the
+# same-origin checks of the stream and the instance API without MUSESCORE_ORIGIN.
+LAN_ADDRESS="$(ip -4 -o route get 192.0.2.1 | grep -oP '\bsrc \K[0-9.]+' || true)"
+[[ "${LAN_ADDRESS}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "${LAN_ADDRESS}" != 127.* ]] \
+    || fail lan "the runner has no network address to publish the second deployment on (found '${LAN_ADDRESS}')"
+readonly LAN_ORIGIN="https://${LAN_ADDRESS}:${SECOND_PORT}"
+mkdir -p "${WORK}/second/config" "${WORK}/second/scores" "${OUT}/lan"
 cp "${REPO}/compose.yaml" "${WORK}/second/compose.yaml"
-sed -e "s/^MUSESCORE_PORT=.*/MUSESCORE_PORT=${SECOND_PORT}/" "${WORK}/.env" > "${WORK}/second/.env"
+deployment_env "${SECOND_PORT}" "MUSESCORE_BIND=${LAN_ADDRESS}" > "${WORK}/second/.env"
 sudo chown -R "${TEST_UID}:${TEST_GID}" "${WORK}/second/config" "${WORK}/second/scores"
 second_compose up -d --no-build --pull never
-second_up() {
-    [[ "$(curl --silent --insecure --max-time 10 --output /dev/null --write-out '%{http_code}' \
-        "https://127.0.0.1:${SECOND_PORT}/" || true)" == "401" ]]
+second_status() {
+    # second_status PATH [curl args...] -> the status code for the second deployment's PATH
+    local path="$1"
+    shift
+    curl --silent --insecure --max-time 20 --output /dev/null --write-out '%{http_code}' "$@" \
+        "${LAN_ORIGIN}${path}" || true
 }
-wait_for "second deployment answering" 240 second_up || fail deployments "a second deployment did not come up on port ${SECOND_PORT}"
-second_published="$(docker port "$(second_compose ps -q musescore)")"
-[[ "${second_published}" == "3001/tcp -> 127.0.0.1:${SECOND_PORT}" ]] \
-    || fail deployments "second deployment publishes ${second_published}"
+second_up() { [[ "$(second_status /)" == "401" ]]; }
+wait_for "second deployment answering on ${LAN_ADDRESS}" 240 second_up \
+    || fail deployments "a second deployment did not come up on ${LAN_ADDRESS}:${SECOND_PORT}"
 [[ "$(http_status / --user "${USERNAME}:${PASSWORD}")" == "200" ]] || fail deployments "first deployment unavailable beside the second"
-second_compose down --timeout 60 > /dev/null
 pass deployments "a second deployment from its own directory runs beside the first on port ${SECOND_PORT}"
+
+second_published="$(docker port "$(second_compose ps -q musescore)")"
+[[ "${second_published}" == "3001/tcp -> ${LAN_ADDRESS}:${SECOND_PORT}" ]] \
+    || fail lan "the second deployment publishes ${second_published}, expected ${LAN_ADDRESS}:${SECOND_PORT} alone"
+loopback_status=0
+curl --silent --insecure --max-time 10 --output /dev/null "https://127.0.0.1:${SECOND_PORT}/" || loopback_status=$?
+(( loopback_status == 7 )) \
+    || fail lan "https://127.0.0.1:${SECOND_PORT}/ was not refused (curl exit ${loopback_status}): the deployment is published beyond ${LAN_ADDRESS}"
+second_spare() {
+    curl --silent --show-error --insecure --max-time 20 --fail-with-body --user "${USERNAME}:${PASSWORD}" \
+        "${LAN_ORIGIN}/msw/api/instances" \
+        | jq -er '[.instances[] | select(.spare and .state == "READY")][0].id'
+}
+wait_for "second deployment's spare ready" 240 second_spare || fail lan "the second deployment started no spare instance"
+LAN_SPARE="$(second_spare)"
+foreign="$(second_status "/s/${LAN_SPARE}/api/websockets" --http1.1 --user "${USERNAME}:${PASSWORD}" \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+    -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" -H "Origin: https://127.0.0.1:${SECOND_PORT}")"
+[[ "${foreign}" == "403" ]] \
+    || fail lan "a WebSocket upgrade from another address of the host answered ${foreign}, expected 403"
+MSW_URL="${LAN_ORIGIN}/" MSW_USER="${USERNAME}" MSW_PASSWORD="${PASSWORD}" MSW_OUT="${OUT}/lan" \
+    MSW_SCENARIO=handover MSW_EXPECT_ID="${LAN_SPARE}" \
+    node "${REPO}/tests/browser/tabs-check.mjs" > "${OUT}/lan/browser-handover.log" 2>&1 \
+    || fail lan "a browser opening ${LAN_ORIGIN} did not get a working MuseScore (see lan/browser-handover.log, lan/browser-handover.png)"
+second_compose down --timeout 60 > /dev/null
+pass lan "published on ${LAN_ADDRESS}:${SECOND_PORT} alone (refused on 127.0.0.1); a browser opening ${LAN_ORIGIN} got the spare and rendered it; a stream request naming another address of the host refused (403)"
 
 # ---- inventory for license compliance -----------------------------------------
 mkdir -p "${OUT}/compliance"

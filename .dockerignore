@@ -4,11 +4,14 @@
 !scripts/verify-asset.sh
 !scripts/selkies-patches.sh
 !patches/selkies
+!src/seqemu
+!tests/seqemu
 !root
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !SOURCE_COMPLIANCE.md
 
-# never bytecode from local test runs
+# never local build output or bytecode from local test runs
+src/seqemu/build
 **/__pycache__
 **/*.pyc

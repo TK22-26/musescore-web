@@ -14,6 +14,10 @@
 # therefore gets the instance's own TMPDIR and XDG_DATA_HOME, which the session
 # manager has created and seeded from the persistent profile. Settings
 # (MuseScore4.ini under XDG_CONFIG_HOME) stay shared.
+#
+# MuseScore reads MIDI only from the ALSA sequencer, /dev/snd/seq, which the container does not have.
+# libseqemu.so gives it the instance's userspace sequencer instead (seqd, which the instance's launcher
+# runs in MSW_INSTANCE_DIR/seqemu), with one input device, Browser MIDI: the page's MIDI keyboard.
 set -euo pipefail
 
 die() {
@@ -22,6 +26,7 @@ die() {
 }
 
 readonly APPRUN=/opt/musescore/AppRun
+readonly SEQEMU_LIBRARY=/usr/local/lib/musescore-web/seqemu/libseqemu.so
 
 [[ -x "${APPRUN}" ]] || die "${APPRUN} is missing or not executable; the image is damaged"
 
@@ -31,6 +36,8 @@ id="${MSW_INSTANCE_ID:-}"
 [[ "${MSW_INSTANCE_DIR:-}" == "/run/musescore-web/instances/${id}" ]] \
     || die "MSW_INSTANCE_DIR is '${MSW_INSTANCE_DIR:-}', expected /run/musescore-web/instances/${id}"
 [[ -d "${MSW_INSTANCE_DIR}/tmp" ]] || die "${MSW_INSTANCE_DIR}/tmp is missing"
+[[ -d "${MSW_INSTANCE_DIR}/seqemu" ]] || die "${MSW_INSTANCE_DIR}/seqemu is missing"
+[[ -r "${SEQEMU_LIBRARY}" ]] || die "${SEQEMU_LIBRARY} is missing; the image is damaged"
 data_home="${HOME}/.local/state/musescore-web/instances/${id}/data"
 [[ -d "${data_home}" ]] || die "${data_home} is missing; the session manager creates it before starting an instance"
 
@@ -43,4 +50,10 @@ ln -sfn "${HOME}/.local/share/fonts" "${XDG_DATA_HOME}/fonts"
 # init-musescore-config has already verified that /scores is writable.
 cd /scores
 
+# MuseScore's MIDI input, and only MuseScore's (once, also when started from MuseScore's own environment)
+export MSW_SEQEMU_DIR="${MSW_INSTANCE_DIR}/seqemu"
+case ":${LD_PRELOAD:-}:" in
+    *":${SEQEMU_LIBRARY}:"*) ;;
+    *) export LD_PRELOAD="${SEQEMU_LIBRARY}${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
+esac
 exec "${APPRUN}" "$@"

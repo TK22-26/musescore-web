@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 import test_sessiond_support as support
-from sessiond.http_api import PAGE_POLICY, Api, AssetError, Assets, Request, Response
+from sessiond.http_api import PAGE_POLICY, Api, AssetError, Assets, Request, Response, Upgrade
 from sessiond.instances import (Created, LimitReached, MemoryShort, Outcome, Reason, ShuttingDown, StartFailed,
                                 StopAnswer)
 
@@ -43,6 +43,24 @@ class StubManager:
     def describe(self, instance_id: str) -> dict[str, object] | None:
         self.calls.append(("describe", instance_id))
         return self.views.get(instance_id)
+
+    def midi_feeder(self, instance_id: str) -> Path | None:
+        self.calls.append(("midi_feeder", instance_id))
+        view = self.views.get(instance_id)
+        if view is None or view["state"] not in ("READY", "ATTACHED", "DETACHED"):
+            return None
+        return Path(f"/run/musescore-web/instances/{instance_id}/seqemu/feeder.sock")
+
+
+class StubSession:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def run(self, reader: object, writer: object) -> None:
+        raise AssertionError("the API never runs a session itself")
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def request(method: str, target: str, *, origin: str | None = ORIGIN, site: str | None = "same-origin",
@@ -207,6 +225,80 @@ class SameOrigin(ApiWorld):
             with self.subTest(name=name):
                 response = self.handle("GET", "/msw/api/instances", extra={name: ("a", "b")})
                 self.assertEqual(response.status, 400)
+
+
+class MidiWebSocket(ApiWorld):
+    """GET /msw/api/instances/<id>/midi: a page's MIDI input, as a WebSocket to the instance's seqd."""
+
+    KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+    HANDSHAKE = {"upgrade": ("websocket",), "connection": ("Upgrade",), "sec-websocket-version": ("13",),
+                 "sec-websocket-key": (KEY,)}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.connects: list[tuple[str, Path]] = []
+        self.refuse: OSError | None = None
+        self.api = Api(self.manager, self.assets, allowed_origins=(), connect_midi=self.connect)
+
+    def connect(self, instance_id: str, path: Path) -> StubSession:
+        self.connects.append((instance_id, path))
+        if self.refuse is not None:
+            raise self.refuse
+        return StubSession()
+
+    def open(self, instance_id: str = ID, **options: object) -> Response | Upgrade:
+        extra = dict(self.HANDSHAKE)
+        extra.update(options.pop("extra", {}))  # type: ignore[call-overload]
+        return self.api.handle(request("GET", f"/msw/api/instances/{instance_id}/midi", extra=extra, **options))  # type: ignore[arg-type]
+
+    def test_upgrade(self) -> None:
+        answer = self.open()
+        assert isinstance(answer, Upgrade), answer
+        self.assertEqual(answer.accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        self.assertEqual(self.connects, [(ID, Path(f"/run/musescore-web/instances/{ID}/seqemu/feeder.sock"))])
+
+    def test_only_from_the_site_itself(self) -> None:
+        for options in ({"origin": None}, {"origin": "https://attacker.example"}, {"site": "cross-site"}):
+            with self.subTest(options=options):
+                answer = self.open(**options)
+                assert isinstance(answer, Response)
+                self.assertEqual((answer.status, body(answer)), (403, {"reason": "forbidden-origin"}))
+        self.assertEqual(self.connects, [])
+
+    def test_a_websocket_anywhere_needs_the_site_itself(self) -> None:
+        response = self.handle("GET", "/msw/api/instances", origin="https://attacker.example", extra=self.HANDSHAKE)
+        self.assertEqual(response.status, 403)
+
+    def test_not_a_websocket(self) -> None:
+        response = self.api.handle(request("GET", f"/msw/api/instances/{ID}/midi"))
+        assert isinstance(response, Response)
+        self.assertEqual((response.status, body(response)["reason"]), (426, "not-websocket"))
+        self.assertIn(("Upgrade", "websocket"), response.headers)
+        answer = self.open(extra={"sec-websocket-version": ("8",)})
+        assert isinstance(answer, Response)
+        self.assertEqual(answer.status, 426)
+        self.assertIn(("Sec-WebSocket-Version", "13"), answer.headers)
+        self.assertEqual(self.connects, [])
+
+    def test_only_a_running_instance(self) -> None:
+        self.manager.views[ID]["state"] = "STOPPING"
+        for instance_id in (ID, "f" * 32, "not-an-id"):
+            with self.subTest(instance_id=instance_id):
+                answer = self.open(instance_id)
+                assert isinstance(answer, Response)
+                self.assertEqual((answer.status, body(answer)), (404, {"reason": "not-running"}))
+        self.assertEqual(self.connects, [])
+
+    def test_seqd_refusing(self) -> None:
+        self.refuse = ConnectionRefusedError(111, "Connection refused")
+        with self.assertLogs("musescore-web-sessiond", "ERROR"):
+            answer = self.open()
+        assert isinstance(answer, Response)
+        self.assertEqual((answer.status, body(answer)), (503, {"reason": "midi-unavailable"}))
+
+    def test_other_methods(self) -> None:
+        response = self.handle("POST", f"/msw/api/instances/{ID}/midi")
+        self.assertEqual((response.status, dict(response.headers)), (405, {"Allow": "GET"}))
 
 
 class AssetFiles(unittest.TestCase):

@@ -33,7 +33,7 @@ class Start(unittest.TestCase):
         world.manager.tick()
         directory = world.layout.runtime_dir(instance_id)
         self.assertEqual(world.processes.of(instance_id), [("spawn", directory)])
-        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["print", "state.json", "tmp", "xdg"])
+        self.assertEqual(sorted(path.name for path in directory.iterdir()), ["print", "seqemu", "state.json", "tmp", "xdg"])
         self.assertTrue(world.layout.seed_manifest(instance_id).exists())
         self.assertNotIn("outcome", result)
         world.manager.tick()
