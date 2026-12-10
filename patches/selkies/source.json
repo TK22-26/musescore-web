@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/selkies-project/selkies.git",
+  "tag": "2.3.0",
+  "commit": "17d85ae9b882af28f238d512124eae129dd1697a",
+  "release_server_sha256": {
+    "x86_64": "e77e61696c748dfadfd558318ed159bf32055034cc1d0f613794a97c070b9c61",
+    "aarch64": "859203e763d7740ffaec6892c614a3f653896f83b25be8fecb6cfc7572de6625"
+  },
+  "toolchain": {
+    "repository": "ghcr.io/selkies-project/selkies/bundle-toolchain",
+    "key": "15567cfac6f8b510",
+    "digest": {
+      "x86_64": "sha256:420672cbd275bf81256e05196c6e2fe8fa8f443600e7e13d4149c9d5bd65a7d4",
+      "aarch64": "sha256:ad7a4e341abf84999d85e17d2b65e4062c9c2e0c61d0ee8f7e9186928e7b838d"
+    }
+  },
+  "node": "26"
+}

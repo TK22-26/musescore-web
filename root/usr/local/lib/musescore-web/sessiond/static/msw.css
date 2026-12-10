@@ -1,0 +1,134 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1b1b1b;
+  --bg: #fafafa;
+  --muted: #5c5c5c;
+  --card: #ffffff;
+  --border: #c7c7c7;
+  --accent: #0f6cbd;
+  --on-accent: #ffffff;
+  --warn-bg: #fff4ce;
+  --warn-fg: #3b2f00;
+  --problem: #b10e1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #f0f0f0;
+    --bg: #1f1f1f;
+    --muted: #b3b3b3;
+    --card: #2b2b2b;
+    --border: #4d4d4d;
+    --accent: #62abf5;
+    --on-accent: #0b1a2a;
+    --warn-bg: #463c00;
+    --warn-fg: #fff4ce;
+    --problem: #ff99a4;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.5 system-ui, sans-serif;
+}
+
+.msw-page {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 32px 20px;
+}
+
+h1 {
+  font-size: 1.6rem;
+  margin: 0 0 16px;
+}
+
+h2 {
+  font-size: 1.15rem;
+  margin: 24px 0 8px;
+}
+
+.msw-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0;
+  display: grid;
+  gap: 12px;
+}
+
+.msw-instance {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+
+.msw-instance p {
+  margin: 4px 0;
+}
+
+.msw-state {
+  font-weight: 600;
+}
+
+.msw-meta {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.msw-warning {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+
+.msw-problem {
+  color: var(--problem);
+}
+
+.msw-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 16px 0 0;
+}
+
+button {
+  font: inherit;
+  padding: 6px 16px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button.msw-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 8px;
+  font-size: 0.85rem;
+  max-height: 24rem;
+  overflow: auto;
+}

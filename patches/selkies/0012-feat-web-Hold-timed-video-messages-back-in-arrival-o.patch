@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 13:12:09 -0500
+Subject: [PATCH 12/16] feat(web): Hold timed video messages back in arrival
+ order, by the hold their frame first met
+
+A sync that can only hold the sound back can do nothing for a sound that
+arrives after its picture. The release tests found just that: the picture's
+lag steps down by a refresh 10 to 30 s into playback and stays there, the
+controller then reading the sound about 22 ms late with no delay left to
+shed. The picture has to be able to wait too.
+
+lib/picture-hold.ts is that wait, apart from the plumbing. Each timed video
+message waits by the hold before it goes on to be decoded: the encoded
+message, never a decoded frame, since a hardware decoder has only a few
+output frames and one held there stalls it. A frame waits by the hold in
+force when its first message arrives and its every later message (a JPEG
+frame's stripes) by the same, so its stripes keep the spacing the stripe
+clock reads. An untimed message adds no wait of its own. Order is kept
+whatever the hold does between messages: each is due at its arrival plus
+its frame's hold or when the one ahead of it goes on, whichever is later,
+so no frame reaches a decoder ahead of one it predicts from. With nothing
+waiting and no hold on its frame, a message goes on in the call that took
+it.
+
+Each message goes on with how long it waited, read off the clock its
+arrival was read off, a late timer and its place in the order included:
+exactly what the hold added to that frame, for the sync to take off its lag
+as it takes the worklet's delay off the sound's. A route that changes takes
+what still waits at once, in order and with the wait each had, as it takes
+messages already on their way (drain); a stream that ends drops it (clear).
+
+The audit drives it on a clock and timers moved by hand: no wait without a
+hold, a timed frame's wait and what it reports, order kept as the hold comes
+down and behind an untimed frame, a frame's stripes keeping their spacing as
+the hold changes between them, a late timer's wait reported as it was, a
+clear, and a drain that hands on nothing twice.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/av_sync_audit.ts             |  93 +++++++++++++++++-
+ web/selkies-web-core/lib/picture-hold.ts | 115 +++++++++++++++++++++++
+ 2 files changed, 207 insertions(+), 1 deletion(-)
+ create mode 100644 web/selkies-web-core/lib/picture-hold.ts
+
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+index 23870685..56d79ad2 100644
+--- a/tests/tools/av_sync_audit.ts
++++ b/tests/tools/av_sync_audit.ts
+@@ -25,7 +25,11 @@
+  * clock fits the device's playing position to the page's clock through
+  * jittered stamps, skips the stamps that say nothing (an engine's zeros before
+  * the device first played, a position that has not moved), and restarts on a
+- * position that went backwards.
++ * position that went backwards. The hold on the picture (lib/picture-hold.ts)
++ * lets a frame go at once with no hold, holds a timed one by the hold in force
++ * when its frame's first message came, keeps every message in arrival order
++ * whatever the hold did between them, an untimed one included, and hands each
++ * on with exactly the wait it had, a late timer's included.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+@@ -35,6 +39,7 @@ import {
+   median, unwrapTimedMedia,
+ } from '../../web/selkies-web-core/lib/av-sync.ts';
+ import type { AvSyncReading } from '../../web/selkies-web-core/lib/av-sync.ts';
++import { createPictureHold } from '../../web/selkies-web-core/lib/picture-hold.ts';
+ 
+ let passed = 0;
+ let failed = 0;
+@@ -208,5 +213,91 @@ check('two stamps fit a line again', Math.abs(clock.playedAt(0.7) - 7200) < 1e-6
+ clock.reset();
+ check('a reset forgets the stamps', Number.isNaN(clock.playedAt(0.7)));
+ 
++// The hold on the picture, on a clock and timers the audit moves by hand.
++let tick = 0;
++const timers: { at: number; run: () => void }[] = [];
++const out: [string, number, number][] = [];
++const hold = createPictureHold<string>((item, heldMs) => out.push([item, heldMs, tick]), () => tick,
++  (run, ms) => { timers.push({ at: tick + ms, run }); });
++/** Moves the clock to `to`, running each timer due by then at the time it was set for. */
++const advance = (to: number): void => {
++  for (;;) {
++    timers.sort((a, b) => a.at - b.at);
++    if (!timers.length || timers[0].at > to) break;
++    const next = timers.shift()!;
++    tick = Math.max(tick, next.at);
++    next.run();
++  }
++  tick = to;
++};
++const taken = (): string => out.map(([item, heldMs, at]) => `${item}:${heldMs}@${at}`).join(' ');
++hold.take('a', 1, true);
++check('with no hold a frame goes on in the call that took it, having waited for nothing', taken() === 'a:0@0', taken());
++out.length = 0;
++tick = 100;
++hold.setHold(20);
++hold.take('b', 2, true);
++advance(119);
++const unripe = out.length;
++advance(130);
++check('a timed frame waits by the hold and goes on with what it waited', unripe === 0 && taken() === 'b:20@120', taken());
++out.length = 0;
++tick = 200;
++hold.take('c', 3, true);
++tick = 205;
++hold.setHold(0);
++hold.take('d', 4, true);
++tick = 207;
++hold.take('e', 5, false);
++advance(240);
++check('a frame taken after the hold came down, or untimed, never overtakes one still waiting, and each goes on with its own wait',
++  taken() === 'c:20@220 d:15@220 e:13@220', taken());
++out.length = 0;
++tick = 300;
++hold.setHold(20);
++hold.take('f', 6, false);
++check('an untimed frame with nothing waiting goes on at once, a hold or not', taken() === 'f:0@300', taken());
++out.length = 0;
++tick = 400;
++hold.take('g1', 7, true);
++tick = 403;
++hold.setHold(0);
++hold.take('g2', 7, true);
++tick = 405;
++hold.take('g3', 7, true);
++advance(450);
++check("a frame's later stripes wait by the hold its first met, so they keep the spacing they came with",
++  taken() === 'g1:20@420 g2:20@423 g3:20@425', taken());
++out.length = 0;
++tick = 500;
++hold.setHold(20);
++hold.take('h', 8, true);
++tick = 531;
++timers.shift()!.run();
++check('a timer that runs late counts in the wait, which the frame really had', taken() === 'h:31@531', taken());
++out.length = 0;
++tick = 600;
++hold.take('i', 9, true);
++tick = 605;
++hold.clear();
++hold.setHold(0);
++hold.take('j', 10, true);
++advance(700);
++check('a clear drops what waits, and what follows goes on as if nothing had', taken() === 'j:0@605', taken());
++out.length = 0;
++tick = 800;
++hold.setHold(20);
++hold.take('k1', 11, true);
++tick = 806;
++hold.take('k2', 12, true);
++tick = 810;
++hold.drain();
++const drained = taken();
++out.length = 0;
++hold.take('k3', 12, true);
++advance(900);
++check('a drain hands on what waits at once, in order and with the wait each had, and nothing twice when its timer runs',
++  drained === 'k1:10@810 k2:4@810' && taken() === 'k3:20@830', `${drained} | ${taken()}`);
++
+ console.log(`[av-sync] ${passed} passed, ${failed} failed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/web/selkies-web-core/lib/picture-hold.ts b/web/selkies-web-core/lib/picture-hold.ts
+new file mode 100644
+index 00000000..c236913e
+--- /dev/null
++++ b/web/selkies-web-core/lib/picture-hold.ts
+@@ -0,0 +1,115 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++
++/**
++ * The A/V sync's hold on the picture (lib/av-sync.ts): each timed video
++ * message waits by the hold before it goes on to be decoded, so its picture
++ * leaves the page that much later, where the sound would otherwise reach the
++ * listener after it.
++ *
++ * What waits is the encoded message, ahead of any decoder, never a decoded
++ * frame: a hardware decoder has only a few output frames, and one held there
++ * stalls it. A frame waits by the hold in force when its first message
++ * arrives, and every later message of the same frame (a JPEG frame's stripes,
++ * which share its id) by the same, so a frame's stripes keep the spacing they
++ * arrived with and a compositor that reads that spacing (lib/stripe-clock.ts)
++ * sees them as it would unheld. A message the server sent untimed adds no
++ * wait of its own. Messages go on in the order they arrived, whatever the
++ * hold did between them: each is due at its arrival plus its frame's hold or
++ * when the one ahead of it goes on, whichever is later, so no frame reaches a
++ * decoder ahead of one it may predict from. With nothing waiting and no hold
++ * on its frame, a message goes on in the call that took it, having waited 0.
++ *
++ * Each message goes on with how long it waited, read off the clock its
++ * arrival was read off: exactly what the hold added to that frame, its place
++ * in the order and a timer that ran late included, all of which the hold
++ * caused. The sync takes it off the frame's lag, as it takes the delay the
++ * playback worklet held a packet by off the sound's, so the hold is never
++ * counted as the picture's own.
++ *
++ * Where the route behind the hold changes, what still waits goes on at once
++ * (`drain`), in its order and with the wait it had, as messages already on
++ * their way would; where the stream ends, it is dropped (`clear`).
++ * @module
++ */
++
++/** The hold on the picture: video messages in, and out in their order once their wait is over. */
++export interface PictureHold<T> {
++  /**
++   * Sets the wait for the frames whose first message arrives from now on.
++   * @param ms In ms, 0 for none.
++   */
++  setHold: (ms: number) => void;
++  /**
++   * Takes one video message.
++   * @param item The message, as it goes on.
++   * @param frameId The id of the frame it carries, which a frame's every message shares.
++   * @param timed Whether the server timed it; an untimed one keeps its place behind the others but waits for nothing more.
++   */
++  take: (item: T, frameId: number, timed: boolean) => void;
++  /** Hands every message still waiting on now, in their order, each with how long it waited: for a route about to change. */
++  drain: () => void;
++  /** Drops every message still waiting, for a stream they no longer belong to. */
++  clear: () => void;
++}
++
++/**
++ * Self-contained by design: the socket worker embeds this factory by
++ * `toString()`, so it references nothing in module scope.
++ * @param release Hands a message on, with how long it waited, in ms.
++ * @param clock Millisecond clock; defaults to `performance.now`.
++ * @param schedule Runs a callback after a wait in ms; defaults to `setTimeout`.
++ * @returns The hold.
++ */
++export function createPictureHold<T>(release: (item: T, heldMs: number) => void, clock?: () => number,
++  schedule?: (run: () => void, ms: number) => void): PictureHold<T> {
++  const now: () => number = clock || (() => performance.now());
++  const after: (run: () => void, ms: number) => void = schedule || ((run, ms) => { setTimeout(run, ms); });
++  const waiting: { item: T; arrived: number; due: number }[] = [];
++  let hold = 0, frame = -1, frameHold = 0;
++  // When the timer last set will run, Infinity with none set; a timer set
++  // before it was cleared away only finds nothing due when it runs.
++  let armed = Infinity;
++  const arm = (due: number): void => {
++    armed = due;
++    after(() => {
++      if (armed === due) armed = Infinity;
++      flush(now());
++    }, Math.max(0, due - now()));
++  };
++  // Hands on every message due by `at`, or every one with `all`, each with
++  // its wait until then.
++  const flush = (at: number, all = false): void => {
++    while (waiting.length > 0 && (all || waiting[0].due <= at)) {
++      const next = waiting[0];
++      waiting.shift();
++      release(next.item, at - next.arrived);
++    }
++    if (waiting.length > 0 && waiting[0].due < armed) arm(waiting[0].due);
++  };
++  return {
++    setHold(ms: number): void {
++      hold = ms;
++    },
++    take(item: T, frameId: number, timed: boolean): void {
++      const at = now();
++      if (frameId !== frame) {
++        frame = frameId;
++        frameHold = timed ? hold : 0;
++      }
++      const behind = waiting.length > 0 ? waiting[waiting.length - 1].due : -Infinity;
++      waiting.push({ item, arrived: at, due: Math.max(at + frameHold, behind) });
++      flush(at);
++    },
++    drain(): void {
++      flush(now(), true);
++    },
++    clear(): void {
++      waiting.length = 0;
++      frame = -1;
++    },
++  };
++}

@@ -27,9 +27,11 @@ jobs:
       - name: Shell scripts
         run: |
           shellcheck --version
-          shellcheck scripts/*.sh tests/*.sh root/usr/local/bin/start-musescore root/defaults/autostart \
-            root/defaults/autostart_wayland deploy/musescore-web-check-update
-          shellcheck --shell=bash root/etc/s6-overlay/s6-rc.d/init-musescore-config/run
+          shellcheck scripts/*.sh tests/*.sh root/usr/local/bin/start-musescore root/usr/local/bin/musescore-web-instance \
+            root/usr/local/bin/musescore-web-certwatch root/defaults/autostart root/defaults/autostart_wayland \
+            deploy/musescore-web-check-update
+          shellcheck --shell=bash root/etc/s6-overlay/s6-rc.d/init-musescore-config/run \
+            root/etc/s6-overlay/s6-rc.d/svc-musescore-*/run
 
       - name: Workflows
         env:
@@ -49,11 +51,25 @@ jobs:
 
       - name: Python scripts
         run: |
-          python3 -m py_compile scripts/*.py tests/*.py root/usr/local/lib/musescore-web/*.py \
-            root/usr/local/bin/musescore-web-open-url
+          python3 -m py_compile scripts/*.py tests/*.py root/usr/local/bin/musescore-web-open-url \
+            root/usr/local/bin/musescore-web-instance-close root/usr/local/bin/musescore-web-sessiond
+          python3 -m compileall -q root/usr/local/lib/musescore-web
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: JavaScript
+        run: |
+          node --version
+          # a pattern that matches nothing is no file to check, not a file named by the pattern
+          shopt -s nullglob
+          scripts=(root/usr/share/musescore-web/client-overlay/*.js root/usr/local/lib/musescore-web/sessiond/static/*.js
+            tests/browser/*.js tests/browser/*.mjs)
+          (( ${#scripts[@]} > 0 )) || { echo "::error::no JavaScript found to check"; exit 1; }
+          for f in "${scripts[@]}"; do
+            node --check "$f"
+          done
+          node --test tests/browser/*.test.mjs
 
       - name: Executable bits
         run: |
@@ -70,7 +86,7 @@ jobs:
           exit "$status"
 
       - name: Compose file security properties
-        run: python3 tests/check_compose.py compose.yaml
+        run: python3 tests/check_compose.py compose.yaml Dockerfile
 
       - name: Fixtures are valid MusicXML
         run: |
@@ -103,6 +119,33 @@ jobs:
       - name: Derive names
         id: names
         run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/musescore-web" >> "${GITHUB_OUTPUT}"
+
+  # The sequencer emulator's own build and tests (the Dockerfile's seqemu stage), on its own so a
+  # failure there shows within minutes instead of after the whole image build. build-test runs the
+  # same stage again for the image it tests.
+  seqemu:
+    name: Sequencer emulator ${{ matrix.target.platform }}
+    needs: discover
+    runs-on: ${{ fromJSON('{"amd64":"ubuntu-24.04","arm64":"ubuntu-24.04-arm"}')[matrix.target.oci_arch] }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.discover.outputs.record).inputs.platforms }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test the seqemu stage
+        env:
+          RECORD: ${{ needs.discover.outputs.record }}
+          PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          base="$(jq -r '.inputs.base_image.reference' <<< "${RECORD}")"
+          docker build --pull --platform "${PLATFORM}" --provenance=false --sbom=false \
+            --target seqemu --build-arg "BASE_IMAGE=${base}" --progress=plain .
 
   source:
     name: Source

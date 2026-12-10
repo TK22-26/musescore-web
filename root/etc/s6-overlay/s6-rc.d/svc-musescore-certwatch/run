@@ -1,0 +1,5 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# Reloads the proxy when the certificate in /config/ssl is replaced.
+exec s6-setuidgid abc /usr/local/bin/musescore-web-certwatch

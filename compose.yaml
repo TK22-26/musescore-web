@@ -2,14 +2,15 @@
 # Copy .env.example to .env, set a strong MUSESCORE_PASSWORD, then:
 #   docker compose up -d
 # and open https://localhost:3001 through an SSH tunnel, a VPN or an
-# authenticated reverse proxy (see docs/deployment.md).
+# authenticated reverse proxy, or, with MUSESCORE_BIND set to the server's
+# address on your local network, https://<that address>:3001 from any device
+# there (see docs/deployment.md).
 #
-# One directory holding this file, its .env, config/ and scores/ is one
-# person's MuseScore. For several people, give each one their own directory,
-# port and address (docs/deployment.md, "Several people").
+# Every browser tab opened with the login gets a MuseScore of its own. All of
+# them share ./scores and the settings in ./config.
 #
-# The service listens on the host's loopback interface only. Do not publish it
-# directly to the internet; see SECURITY.md.
+# By default the service listens on the host's loopback interface only. Do not
+# publish it directly to the internet; see SECURITY.md.
 
 services:
   musescore:
@@ -23,16 +24,30 @@ services:
       TZ: ${TZ:-Etc/UTC}
       CUSTOM_USER: ${MUSESCORE_USER:-musescore}
       PASSWORD: ${MUSESCORE_PASSWORD:?Set MUSESCORE_PASSWORD in .env}
-      # Browser pages may open the streaming WebSocket only from the session's
-      # own address. Empty means same-origin only, which covers direct access,
-      # SSH tunnels and reverse proxies that forward the Host header; set
-      # MUSESCORE_ORIGIN only for a proxy that rewrites Host.
+      # Browser pages may open the streaming WebSocket and the instance API only
+      # from the address they were served from. Empty means same-origin only,
+      # which covers direct access, SSH tunnels and reverse proxies that forward
+      # the Host header; set MUSESCORE_ORIGIN only for a proxy that rewrites Host.
       SELKIES_ALLOWED_ORIGINS: ${MUSESCORE_ORIGIN:-}
+      # MuseScore instances (one per tab): the defaults are the image's own
+      # (docs/deployment.md, "Tabs and instances")
+      MUSESCORE_MAX_INSTANCES: ${MUSESCORE_MAX_INSTANCES:-4}
+      MUSESCORE_SPARE_INSTANCES: ${MUSESCORE_SPARE_INSTANCES:-1}
+      MUSESCORE_DETACHED_GRACE: ${MUSESCORE_DETACHED_GRACE:-30m}
+      MUSESCORE_INSTANCE_MEMORY_MB: ${MUSESCORE_INSTANCE_MEMORY_MB:-1536}
     ports:
-      # each instance on a host needs its own port (docs/deployment.md)
-      - '127.0.0.1:${MUSESCORE_PORT:-3001}:3001'
+      # Published on MUSESCORE_BIND, the host's loopback address unless .env names
+      # the server's network address (docs/deployment.md, "On your local
+      # network"). Each deployment on a host needs its own port.
+      - target: 3001
+        host_ip: '${MUSESCORE_BIND:-127.0.0.1}'
+        published: '${MUSESCORE_PORT:-3001}'
+        protocol: tcp
     volumes:
       - ./config:/config
       - ./scores:/scores
     shm_size: '1gb'
+    # time for every open MuseScore to close and save its session when the
+    # container stops
+    stop_grace_period: 45s
     restart: unless-stopped

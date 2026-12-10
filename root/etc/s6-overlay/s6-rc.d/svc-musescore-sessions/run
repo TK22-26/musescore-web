@@ -1,0 +1,6 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# One MuseScore per browser tab: starts, tracks and stops the instances.
+# On SIGTERM (container stop) it closes every instance; timeout-down bounds that.
+exec s6-setuidgid abc /usr/local/bin/musescore-web-sessiond

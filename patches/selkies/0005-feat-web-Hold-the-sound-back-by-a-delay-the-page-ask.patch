@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:45:38 -0500
+Subject: [PATCH 05/16] feat(web): Hold the sound back by a delay the page asks
+ the playback worklet for
+
+The opt-in A/V sync asks the playback worklet to hold the sound back by a
+delay ('sync' message, in ms). The worklet holds it as whole packets on top
+of its jitter target, so the queue keeps its phase against its arrivals and
+the jitter logic reads it less the delay exactly as it reads it without one:
+the reclaim trims to the target plus the delay, the drop-oldest ceiling
+stands as far above it, and the slack that decays the target leaves the
+delay out.
+
+A delay is laid in where the queue primes (the sender's silence, an
+underrun) by priming that much deeper, and otherwise at a seam between two
+packets that both peak below -60 dBFS, by holding the output silent while
+arrivals queue up behind it. It is shed at a quiet seam by dropping the
+packets in excess, blended as a reclaim's drop is. A change that finds no
+quiet seam within a second is made at the next seam anyway, faded out and
+back in. Each packet the page measures notes its start: the capture it
+came with, the context frame of its first sample, and the delay laid then;
+the stats reply hands them over with the depth the sync may hold.
+
+The queue holds packet records ({ pcm, capture }) where it held the samples.
+With no delay asked the worklet behaves as before: the 32 checks of
+audio_worklet_audit.ts stand, and 11 more pin the delay laid at a quiet
+seam and held through the reclaim, the hold showing between two starts as
+exactly the delay, the shed, the wait over loud sound and the faded step
+after it, and the deeper prime.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/audio_worklet_audit.ts      | 113 +++++++++++++++-
+ web/selkies-web-core/selkies-ws-core.ts | 172 +++++++++++++++++++++---
+ 2 files changed, 260 insertions(+), 25 deletions(-)
+
+diff --git a/tests/tools/audio_worklet_audit.ts b/tests/tools/audio_worklet_audit.ts
+index 552df7e2..a01ae2b1 100644
+--- a/tests/tools/audio_worklet_audit.ts
++++ b/tests/tools/audio_worklet_audit.ts
+@@ -20,11 +20,21 @@
+  * the sound and marked quiet too, is appended to that sound and never taken
+  * for new sound or a late one.
+  *
++ * The A/V sync's delay: asked for, it is laid in at the first quiet seam as
++ * whole packets of silence, which the queue then holds through the reclaim
++ * with no drop and no underrun; over loud sound it waits a second and is then
++ * laid in faded, with no step; it is shed at a quiet seam by dropping the
++ * packets in excess; a queue that primes lays it in by priming deeper; and
++ * every packet start the page measures carries its capture, its context
++ * frame, and the delay laid when it started, the hold showing between two of
++ * them as exactly the delay.
++ *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+  */
+ import vm from 'node:vm';
+ import { CORE, readSource, workerSource } from './core_source.ts';
++import { fields } from '../../web/selkies-web-core/lib/narrow.ts';
+ 
+ let passed = 0;
+ let failed = 0;
+@@ -36,12 +46,15 @@ function check(label: string, ok: boolean, detail = ''): void {
+   console.log(`${ok ? 'PASS' : 'FAIL'}  [audio-worklet] ${label}  ${detail}`);
+ }
+ 
+-/** What the worklet's port carries: decoded audio, the quiet mark, or a direct port. */
++/** What the worklet's port carries: decoded audio, the quiet mark, a direct port, or the sync's delay. */
+ interface PortData {
+   audioData?: ArrayBuffer;
+   quiet?: boolean;
++  capture?: number;
+   type?: string;
+   port?: StandInPort;
++  measure?: boolean;
++  delayMs?: number;
+ }
+ 
+ /** The stand-in of a MessagePort, which the worklet answers on. */
+@@ -57,8 +70,10 @@ interface Processor {
+   underrunSamples: number;
+   priming: boolean;
+   senderQuiet: boolean;
+-  audioBufferQueue: Float32Array[];
++  audioBufferQueue: { pcm: Float32Array; capture?: number }[];
+   droppedOldest: number;
++  laid: number;
++  holdLeft: number;
+   MAX_BUFFER_PACKETS: number;
+   TARGET_MIN: number;
+   TARGET_MAX: number;
+@@ -70,12 +85,15 @@ interface Processor {
+ type ProcessorClass = new (options: { processorOptions: { channels: number } }) => Processor;
+ 
+ let registered: ProcessorClass | null = null;
++/** What every processor's port posted back, newest last. */
++const replies: unknown[] = [];
+ Object.assign(globalThis, {
+   AudioWorkletProcessor: class {
+-    port: StandInPort & { postMessage(): void } = { onmessage: null, postMessage() {} };
++    port: StandInPort & { postMessage(message: unknown): void } = { onmessage: null, postMessage: (message) => { replies.push(message); } };
+   },
+   registerProcessor: (_name: string, cls: ProcessorClass) => { registered = cls; },
+   sampleRate: 48000,
++  currentFrame: 0,
+ });
+ vm.runInThisContext(workerSource(readSource(CORE), 'audioWorkletProcessorCode'), { filename: 'audio-worklet.js' });
+ if (!registered) throw new Error('the worklet registered no processor');
+@@ -185,7 +203,7 @@ const direct = (data: PortData): void => {
+   fakePort.onmessage({ data });
+ };
+ direct({ audioData: new Float32Array(PKT).fill(0.7).buffer });
+-out.portFeeds = Math.abs(p.audioBufferQueue[p.audioBufferQueue.length - 1][0] - 0.7) < 1e-6;
++out.portFeeds = Math.abs(p.audioBufferQueue[p.audioBufferQueue.length - 1].pcm[0] - 0.7) < 1e-6;
+ direct({ quiet: true });
+ out.portMarksQuiet = p.senderQuiet;
+ 
+@@ -235,8 +253,93 @@ let seamStats: string;
+   seamStats = `dropped=${q.droppedOldest - droppedBefore} maxStep=${maxStep.toFixed(4)}`;
+ }
+ 
++// The sync's delay, over a stream whose arrivals match its consumption (four
++// 10 ms packets every fifteen quanta), each packet timed with a capture 10 ms
++// after the last.
++let syncStats: string;
++{
++  const q = new Cls({ processorOptions: { channels: 1 } });
++  let frame = 0, sent = 0, i = 0, prev = 0, maxStep = 0, n = 0;
++  let level = (): number => 0;
++  const packet = (): void => {
++    const a = new Float32Array(PKT);
++    for (let k = 0; k < PKT; k++, n++) a[k] = level();
++    post(q, { audioData: a.buffer, capture: 1000 + 10 * sent++ });
++  };
++  const step = (): Float32Array => {
++    const buf = new Float32Array(128);
++    Object.assign(globalThis, { currentFrame: frame });
++    q.process([], [[buf]], {});
++    frame += 128;
++    for (const x of buf) { maxStep = Math.max(maxStep, Math.abs(x - prev)); prev = x; }
++    if (i % 15 === 3 || i % 15 === 7 || i % 15 === 11 || i % 15 === 14) packet();
++    i++;
++    return buf;
++  };
++  const ask = (delayMs: number): void => post(q, { type: 'sync', measure: true, delayMs });
++  const reply = (): Record<string, unknown> => {
++    post(q, { type: 'getBufferSize' });
++    return fields(replies[replies.length - 1]);
++  };
++  const starts = (r: Record<string, unknown>): number[][] => (Array.isArray(r.starts) ? r.starts : []).map((s: unknown) => (Array.isArray(s) ? s.map(Number) : []));
++  for (let k = 0; k < 3; k++) packet();
++  for (let k = 0; k < 1500; k++) step();
++  const settled = q.audioBufferQueue.length, droppedAtStart = q.droppedOldest, underAtStart = q.underrunSamples;
++  reply();
++  // Quiet sound: a 50 ms delay goes in at the next seam, as five packets of silence.
++  ask(50);
++  for (let k = 0; k < 60; k++) step();
++  const laidQuiet = q.laid;
++  const r1 = reply();
++  const s1 = starts(r1);
++  const gaps = s1.slice(1).map((s, k) => s[1] - s1[k][1]);
++  out.syncLaysQuietDelay = laidQuiet === 5 && r1.syncDepthMs === 50;
++  out.syncStartsCarryCapture = s1.length > 3 && s1.every((s, k) => k === 0 || s[0] - s1[k - 1][0] === 10);
++  out.syncHoldShowsBetweenStarts = gaps.filter((g) => g === PKT + 5 * PKT).length === 1 && gaps.every((g) => g === PKT || g === 6 * PKT);
++  out.syncStartsCarryDelay = s1.length > 0 && s1[s1.length - 1][2] === 50;
++  out.syncRepliesEmptyStarts = starts(reply()).length === 0;
++  for (let k = 0; k < 4000; k++) step();
++  out.syncDelayHolds = q.laid === 5 && q.audioBufferQueue.length >= settled + 4 && q.audioBufferQueue.length <= settled + 6
++    && q.droppedOldest === droppedAtStart && q.underrunSamples === underAtStart;
++  syncStats = `settled=${settled} held=${q.audioBufferQueue.length} laid=${q.laid} dropped=${q.droppedOldest - droppedAtStart}`;
++  // Shed at a quiet seam: the five packets dropped.
++  ask(0);
++  for (let k = 0; k < 30; k++) step();
++  out.syncShedsQuietDelay = q.laid === 0 && q.droppedOldest - droppedAtStart === 5 && q.underrunSamples === underAtStart;
++  // Loud sound: nothing for most of a second, then laid in faded.
++  level = (): number => 0.5 * Math.sin(2 * Math.PI * 1037 * n / 48000);
++  for (let k = 0; k < 200; k++) step();
++  maxStep = 0;
++  ask(30);
++  for (let k = 0; k < 300; k++) step();
++  const waited = q.laid === 0;
++  for (let k = 0; k < 200; k++) step();
++  out.syncWaitsForQuiet = waited;
++  out.syncForcedAfterWait = q.laid === 3;
++  out.syncForcedIsFaded = maxStep < 0.08;
++  syncStats += ` forcedMaxStep=${maxStep.toFixed(4)}`;
++  // A queue that primes lays the delay in by priming deeper: after the
++  // sender's silence, a sound plays once its jitter target and the delay are queued.
++  level = (): number => 0;
++  post(q, { quiet: true });
++  for (let k = 0; k < 200; k++) {
++    const buf = new Float32Array(128);
++    q.process([], [[buf]], {});
++  }
++  ask(40);
++  const primedAt = q.target + 4;
++  let heldUntil = 0;
++  for (let k = 0; k < primedAt + 2; k++) {
++    q.enqueue(new Float32Array(PKT).fill(0.001).buffer);
++    const buf = new Float32Array(128);
++    q.process([], [[buf]], {});
++    if (q.priming) heldUntil = k + 1;
++  }
++  out.syncPrimesDeeper = heldUntil === primedAt - 1 && q.laid === 4;
++}
++
+ for (const [name, ok] of Object.entries(out)) {
+-  check(name, ok, name === 'trimmed' ? trimStats : name === 'seamsStepSmall' ? seamStats : '');
++  check(name, ok, name === 'trimmed' ? trimStats : name === 'seamsStepSmall' ? seamStats : name.startsWith('sync') ? syncStats : '');
+ }
+ console.log(`[audio-worklet] ${passed} passed, ${failed} failed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index cde367b1..ef91a65e 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -7490,7 +7490,52 @@ class WorkerWebSocket {
+                 this._levelAcc = 0;
+                 this._levelCount = 0;
+ 
+-                this.enqueue = (buffer, ending) => {
++                // The opt-in A/V sync (lib/av-sync.ts): the page asks the
++                // sound to be held back by \`syncMs\`, which the queue holds
++                // as whole packets on top of the jitter target (\`_syncPackets\`),
++                // and \`laid\` is how many of them it holds now. Whole packets
++                // keep the phase of the queue against its arrivals, so the
++                // jitter logic reads the queue less \`laid\` exactly as it
++                // reads it without the sync: the reclaim trims down to the
++                // target plus \`laid\`, the ceiling stands as far above it,
++                // and the slack that decays the target leaves \`laid\` out.
++                // A delay is laid in where the queue primes (the sender's
++                // silence or an underrun), by priming that much deeper, and
++                // otherwise between two packets that both peak below
++                // \`QUIET\`, by holding the output silent for that many
++                // packets while arrivals queue up behind it (\`holdLeft\`,
++                // in samples). It is shed between two packets as quiet, by
++                // dropping the packets in excess (\`_dropHead\`). A change
++                // that finds no quiet seam within \`SYNC_WAIT\` samples of
++                // output is made at the next seam anyway, the hold faded out
++                // and back in and the drop blended, as every seam is. While
++                // the page measures (\`measure\`), each packet's start is
++                // noted for it: the capture the server timed it with, the
++                // context frame its first sample is output at, and the delay
++                // laid at that moment in ms (\`starts\`, at most
++                // \`STARTS_MAX\`, handed over with each stats reply). The
++                // reply also says how deep the queue may stand for the sync
++                // (\`syncDepthMs\`), which the page's own relay allows for.
++                this.syncMs = 0;
++                this.laid = 0;
++                this.holdLeft = 0;
++                this.syncWait = 0;
++                this.playingPeak = Infinity;
++                this.measure = false;
++                this.starts = [];
++                // -60 dBFS: with full scale played at 85 dB SPL, a seam below
++                // it sits at 25 dB SPL, under the 30 to 40 dB SPL of a quiet
++                // room, so a hold or a drop there moves nothing audible.
++                this.QUIET = 0.001;
++                // One second: a sustained tone may leave no quiet seam at
++                // all, and a delay waiting longer leaves its skew standing.
++                this.SYNC_WAIT = sampleRate;
++                // One second of the shortest Opus frame (2.5 ms), two of the
++                // page's 500 ms stats requests: a page whose timers stall
++                // loses its oldest starts rather than this thread's memory.
++                this.STARTS_MAX = 400;
++
++                this.enqueue = (buffer, ending, capture) => {
+                     const pcmData = new Float32Array(buffer);
+                     this._learnFrame(pcmData.length / this.channels);
+                     if (ending) {
+@@ -7511,13 +7556,13 @@ class WorkerWebSocket {
+                         else if (this.drainSlackMin < this.shiftSlackMin) this.shiftSlackMin = this.drainSlackMin;
+                     }
+                     this.drainSlackMin = Infinity;
+-                    if (this.audioBufferQueue.length >= this.MAX_BUFFER_PACKETS) this._dropHead();
+-                    this.audioBufferQueue.push(pcmData);
++                    if (this.audioBufferQueue.length >= this.MAX_BUFFER_PACKETS + Math.max(this.laid, this._syncPackets())) this._dropHead();
++                    this.audioBufferQueue.push({ pcm: pcmData, capture });
+                 };
+                 const receive = (data) => {
+                     if (!data) return;
+                     if (data.audioData) {
+-                        this.enqueue(data.audioData, !!data.quiet);
++                        this.enqueue(data.audioData, !!data.quiet, data.capture);
+                     } else if (data.quiet) {
+                         this.senderQuiet = true;
+                         this.underrunPending = false;
+@@ -7531,18 +7576,26 @@ class WorkerWebSocket {
+                         // The decoder worker's own line in: decoded packets then
+                         // reach this processor whatever the page's thread is doing.
+                         event.data.port.onmessage = (m) => receive(m.data);
++                    } else if (event.data.type === 'sync') {
++                        this.measure = !!event.data.measure;
++                        this.syncMs = event.data.delayMs;
++                        if (!this.measure) this.starts = [];
+                     } else if (event.data.type === 'getBufferSize') {
+-                        const bufferMillis = this.audioBufferQueue.reduce((total, buf) => total + (buf.length / this.channels / sampleRate) * 1000, 0);
++                        const bufferMillis = this.audioBufferQueue.reduce((total, packet) => total + (packet.pcm.length / this.channels / sampleRate) * 1000, 0);
+                         const level = this._levelCount > 0 ? Math.sqrt(this._levelAcc / this._levelCount) : 0;
+                         this._levelAcc = 0;
+                         this._levelCount = 0;
++                        const starts = this.starts;
++                        this.starts = [];
+                         this.port.postMessage({
+                             type: 'audioBufferSize',
+                             size: this.audioBufferQueue.length,
+                             durationMs: bufferMillis,
+                             underrunSamples: this.underrunSamples,
+                             droppedOldest: this.droppedOldest,
+-                            level: level
++                            level: level,
++                            syncDepthMs: Math.max(this.laid, this._syncPackets()) * this._packetMs(),
++                            starts: starts
+                         });
+                     }
+                 };
+@@ -7560,16 +7613,17 @@ class WorkerWebSocket {
+ 
+                 if (this.priming) {
+                     const held = this.audioBufferQueue.length;
+-                    if (held < this.target && !(this.senderQuiet && held > 0)) {
++                    if (held < this.target + this._syncPackets() && !(this.senderQuiet && held > 0)) {
+                         this._silence(output, 0);
+                         return true;
+                     }
+                     this.priming = false;
++                    this.laid = Math.min(this._syncPackets(), Math.max(0, held - this.target));
+                     this.fadeIn = this.FADE;
+                     this.fadeOut = 0;
+                 }
+ 
+-                if (this.audioBufferQueue.length === 0 && this.currentAudioData === null) {
++                if (this.audioBufferQueue.length === 0 && this.currentAudioData === null && this.holdLeft === 0) {
+                     this.fadeOut = this.FADE;
+                     this._silence(output, 0);
+                     // Full-buffer concealment.
+@@ -7582,11 +7636,26 @@ class WorkerWebSocket {
+ 
+                 for (let sampleIndex = 0; sampleIndex < samplesPerBuffer; sampleIndex++) {
+                     if (!data || offset >= data.length) {
++                        if (this.holdLeft === 0 && this.laid !== this._syncPackets() && this.audioBufferQueue.length > 0) this._resync();
++                        if (this.holdLeft > 0) {
++                            const n = Math.min(this.holdLeft, samplesPerBuffer - sampleIndex);
++                            this._silence(output, sampleIndex, sampleIndex + n);
++                            this.holdLeft -= n;
++                            if (this.holdLeft === 0) this.fadeIn = this.FADE;
++                            sampleIndex += n - 1;
++                            continue;
++                        }
+                         if (this.audioBufferQueue.length > 0) {
+-                            const slack = this.audioBufferQueue.length - 1;
++                            const slack = this.audioBufferQueue.length - 1 - this.laid;
+                             if (slack < this.drainSlackMin) this.drainSlackMin = slack;
+-                            data = this.currentAudioData = this.audioBufferQueue.shift();
++                            const packet = this.audioBufferQueue.shift();
++                            data = this.currentAudioData = packet.pcm;
+                             offset = this.currentDataOffset = 0;
++                            this.playingPeak = this.laid > 0 || this._syncPackets() > 0 ? this._peak(packet.pcm) : Infinity;
++                            if (this.measure && packet.capture >= 0) {
++                                this.starts.push([packet.capture, currentFrame + sampleIndex, this.laid * this._packetMs()]);
++                                if (this.starts.length > this.STARTS_MAX) this.starts.shift();
++                            }
+                         } else {
+                             this.currentAudioData = null;
+                             this.currentDataOffset = 0;
+@@ -7618,7 +7687,7 @@ class WorkerWebSocket {
+                 // Reclaims latency: depth held above target is a standing
+                 // delay, dropped one packet per window; long clean runs
+                 // shrink the target.
+-                if (this.audioBufferQueue.length > this.target) {
++                if (this.audioBufferQueue.length > this.target + this.laid) {
+                     if (++this.overCount >= 250) {
+                         this._dropHead();
+                         this.overCount = 0;
+@@ -7636,24 +7705,83 @@ class WorkerWebSocket {
+                     }
+                     this.shiftSlackMin = Infinity;
+                 }
++                if (this.laid !== this._syncPackets()) this.syncWait += samplesPerBuffer;
++                else this.syncWait = 0;
+ 
+                 return true;
+             }
+ 
+             /**
+-             * Writes silence from \`from\` on, after the rest of a fade-out:
+-             * the last sample output decaying to zero over the fade.
++             * Writes silence from \`from\` up to \`to\`, after the rest of a
++             * fade-out: the last sample output decaying to zero over the fade.
+              * @param {Float32Array[]} output The quantum's output channels.
+              * @param {number} from First sample to write.
++             * @param {number} [to] The sample after the last to write; the quantum's end where omitted.
+              */
+-            _silence(output, from) {
+-                const n = output[0].length;
++            _silence(output, from, to = output[0].length) {
+                 let k = from;
+-                for (; k < n && this.fadeOut > 0; k++, this.fadeOut--) {
++                for (; k < to && this.fadeOut > 0; k++, this.fadeOut--) {
+                     const g = this.fadeOut / (this.FADE + 1);
+                     for (let c = 0; c < output.length; c++) output[c][k] = this.lastOut[c] * g;
+                 }
+-                for (let c = 0; c < output.length; c++) output[c].fill(0, k);
++                for (let c = 0; c < output.length; c++) output[c].fill(0, k, to);
++            }
++
++            /**
++             * Moves the queue's delay toward the one the page asked for, at a
++             * seam between two packets: the one that just ended and the
++             * next. A delay grows by holding the output silent for the
++             * packets it lacks, at a seam where both packets peak below
++             * \`QUIET\`; it shrinks by dropping the packets in excess,
++             * where the one that ended and every one dropped do. Past
++             * \`SYNC_WAIT\` samples of waiting, any seam serves.
++             */
++            _resync() {
++                const queue = this.audioBufferQueue;
++                const forced = this.syncWait >= this.SYNC_WAIT;
++                const quiet = (packets) => this.playingPeak < this.QUIET && packets.every((packet) => this._peak(packet.pcm) < this.QUIET);
++                if (this._syncPackets() > this.laid) {
++                    if (!forced && !quiet(queue.slice(0, 1))) return;
++                    this.holdLeft = (this._syncPackets() - this.laid) * this.frameSamples;
++                    this.laid = this._syncPackets();
++                    this.fadeOut = this.FADE;
++                } else {
++                    const drop = Math.min(this.laid - this._syncPackets(), queue.length - 1);
++                    if (drop < 1 || (!forced && !quiet(queue.slice(0, drop)))) return;
++                    for (let k = 0; k < drop; k++) this._dropHead();
++                    this.laid -= drop;
++                }
++                this.syncWait = 0;
++            }
++
++            /**
++             * The largest magnitude among a packet's samples.
++             * @param {Float32Array} pcm Interleaved samples.
++             * @returns {number}
++             */
++            _peak(pcm) {
++                let peak = 0;
++                for (let i = 0; i < pcm.length; i++) {
++                    const a = pcm[i] < 0 ? -pcm[i] : pcm[i];
++                    if (a > peak) peak = a;
++                }
++                return peak;
++            }
++
++            /**
++             * One packet's duration in ms, at the frame duration the stream carries.
++             * @returns {number}
++             */
++            _packetMs() {
++                return this.frameSamples * 1000 / sampleRate;
++            }
++
++            /**
++             * The delay the page asked for in whole packets, the nearest count.
++             * @returns {number}
++             */
++            _syncPackets() {
++                return Math.round(this.syncMs / this._packetMs());
+             }
+ 
+             /**
+@@ -7667,12 +7795,13 @@ class WorkerWebSocket {
+                 const next = this.audioBufferQueue[0];
+                 if (!gone || !next) return;
+                 const ch = this.channels;
+-                const frames = Math.min(this.FADE, gone.length / ch, next.length / ch);
++                const from = gone.pcm, to = next.pcm;
++                const frames = Math.min(this.FADE, from.length / ch, to.length / ch);
+                 for (let f = 0; f < frames; f++) {
+                     const w = (f + 1) / (frames + 1);
+                     for (let c = 0; c < ch; c++) {
+                         const i = f * ch + c;
+-                        next[i] = gone[i] + (next[i] - gone[i]) * w;
++                        to[i] = from[i] + (to[i] - from[i]) * w;
+                     }
+                 }
+             }
+@@ -7686,6 +7815,7 @@ class WorkerWebSocket {
+             _reprime(samples) {
+                 this.priming = true;
+                 this.overCount = 0;
++                this.laid = 0;
+                 if (this.senderQuiet) return;
+                 this.underrunPending = true;
+                 this.pendingUnderrunSamples += samples;
+@@ -7699,11 +7829,13 @@ class WorkerWebSocket {
+              * floor of two packets, deepens and decays in steps of 5 ms, and
+              * stops once 50 ms of slack is reached, with the drop-oldest
+              * ceiling 20 ms above that, each rounded up to whole packets --
+-             * two, six, one, and eight at the default 10 ms frame.
++             * two, six, one, and eight at the default 10 ms frame. The sync's
++             * delay is counted in packets of the new duration from here on.
+              * @param {number} frames Samples per channel in one packet.
+              */
+             _learnFrame(frames) {
+                 if (!(frames > 0) || frames === this.frameSamples) return;
++                if (this.frameSamples > 0) this.laid = Math.round(this.laid * this.frameSamples / frames);
+                 this.frameSamples = frames;
+                 const ms = frames * 1000 / sampleRate;
+                 const packets = (d) => Math.max(1, Math.ceil(d / ms - 1e-9));

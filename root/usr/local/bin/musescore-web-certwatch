@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Reload the HTTPS proxy when /config/ssl/cert.pem or cert.key changes, so a
+# replaced certificate is served without restarting the container.
+#
+# The pair is checked every 30 seconds by content. A new pair is first tested
+# with `nginx -t`; a pair that does not load is reported and the proxy keeps
+# serving the previous one, as nginx does for any configuration it rejects.
+set -euo pipefail
+
+readonly CERT=/config/ssl/cert.pem
+readonly KEY=/config/ssl/cert.key
+readonly CONF=/etc/musescore-web/nginx.conf
+readonly PIDFILE=/run/musescore-web/nginx/nginx.pid
+readonly INTERVAL=30
+
+log() { printf '[musescore-certwatch] %s\n' "$*"; }
+
+fingerprint() {
+    # a missing file fingerprints as such, so its return is a change too
+    sha256sum "${CERT}" "${KEY}" 2>&1
+}
+
+until [[ -s "${PIDFILE}" ]]; do
+    sleep 1
+done
+
+current="$(fingerprint)"
+while sleep "${INTERVAL}"; do
+    candidate="$(fingerprint)"
+    [[ "${candidate}" == "${current}" ]] && continue
+    current="${candidate}"
+    if ! result="$(nginx -e stderr -t -q -c "${CONF}" 2>&1)"; then
+        log "ERROR: the changed certificate in /config/ssl does not load; still serving the previous one: ${result}"
+        continue
+    fi
+    nginx -e stderr -c "${CONF}" -s reload
+    log "certificate in /config/ssl changed; the proxy reloaded it"
+done

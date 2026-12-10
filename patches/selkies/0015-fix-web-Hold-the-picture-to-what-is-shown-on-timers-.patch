@@ -1,0 +1,833 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:56:47 -0500
+Subject: [PATCH 15/16] fix(web): Hold the picture to what is shown, on timers
+ that never run early
+
+Two amd64 release runs with 0001-0014 (musescore-web's runs 48379064197
+and 48385260725) failed the lip-sync gate with the sound early once the
+picture hold was on: the middle 80 % of bars ran -19.6 to +6.7 ms and
+-18.7 to +3.8 ms, against ATSC IS-191's -15 to +45. In both, the hold
+engaged once the compositor's step had left the sound late (22.8 and
+30.3 ms held), and the controller then read the picture 2.8 and 3.7 ms
+behind the sound, inside its deadband, while the bars put it 7.1 and
+10.0 ms behind. Part of that gap was there before the hold, 2.8 and
+3.1 ms: a moment on the screen waits for the next capture, which no lag
+measured from a capture sees, and the next commit aims past it. The
+hold added 1.5 and 3.2 ms to it, and both came from its own release:
+
+- It set each timer for the fraction of a millisecond left to its due.
+  setTimeout cuts a timeout to whole milliseconds (a WebIDL long), so
+  the timer ran before the due, found nothing to release and set
+  another for the rest; that one was set from a timer, and HTML makes a
+  timer nested more than five deep wait at least 4 ms. A hold busy at
+  60 fps sets each timer from the last, so frames went up to 4 ms late.
+  The decode calls show it in every run, arm64's passing one included:
+  with the hold on, one spacing in eight came 4 ms off the frame's (13
+  or 21 ms for 17), against one in 16 to 58 before it.
+- Each frame went on with the whole time it had waited, which the sync
+  took off its lag, so lateness it never asked for counted as its hold:
+  the controller held to what it asked for, not to what was shown.
+
+The hold now sets its timers in whole milliseconds rounded up and lets
+go what is due by the moment a timer was set for, so no timer runs
+early and none is set for a remainder. Each frame goes on with the hold
+its frame was given and nothing more: a late timer, its place behind a
+frame given a longer hold and the refresh it caught stay in its lag, so
+the skew the controller reads is the one shown and its loop closes on
+it. A JPEG frame acked as presented through the video worker is dated
+less that hold; what else the page kept it for stays in the round trip
+with its decode and its draw: a timer's lateness, now under a
+millisecond, and a wait behind a longer hold, only for the frames that
+come within one hold of it coming down, where the steer reads the least
+round trip of a window.
+
+The A/V sync audit's timers now keep HTML's rules (whole milliseconds,
+at least 4 past five deep). On the 0014 hold its new checks fail as the
+release runs did: a hold busy at 60 fps lets every frame go 3.2 to
+3.9 ms late, and in a closed loop of a picture shown at refreshes, off
+timers that each run 2 ms late, the reading misses the shown skew by
+1.6 ms. On this one every frame goes within the millisecond after its
+due, the reading is the shown skew to the microsecond, and a lag less
+the whole wait would read the picture 2.6 ms sooner. Aimed level, that
+loop rests with the sound 10 ms early, the edge of the deadband: the
+room the next commit gives it. The socket worker audit takes the given
+hold, a bare frame behind a held one going on as it came. lint-web.sh
+(ESLint and tsc) and the 16 web client audits musescore-web's CI runs
+pass on this tree; no browser has run it.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/av_sync_audit.ts              | 184 +++++++++++++++-------
+ tests/tools/socket_worker_audio_audit.ts  |  26 +--
+ tests/tools/track_generator_probe.ts      |   4 +-
+ web/selkies-web-core/lib/av-sync.ts       |  24 +--
+ web/selkies-web-core/lib/picture-hold.ts  |  55 ++++---
+ web/selkies-web-core/lib/present-meter.ts |  10 +-
+ web/selkies-web-core/selkies-ws-core.ts   |  74 +++++----
+ 7 files changed, 234 insertions(+), 143 deletions(-)
+
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+index dd891259..65b1c1de 100644
+--- a/tests/tools/av_sync_audit.ts
++++ b/tests/tools/av_sync_audit.ts
+@@ -28,13 +28,18 @@
+  * clock fits the device's playing position to the page's clock through
+  * jittered stamps, skips the stamps that say nothing (an engine's zeros before
+  * the device first played, a position that has not moved), and restarts on a
+- * position that went backwards. The hold on the picture (lib/picture-hold.ts)
+- * lets a frame go at once with no hold, holds a timed one by the hold in force
+- * when its frame's first message came, keeps every message in arrival order
+- * whatever the hold did between them, an untimed one included, and hands each
+- * on with exactly the wait it had, a late timer's included. With the loop
+- * closed, a held picture's own lag takes off the wait that very frame had, so
+- * the hold settles at what the sound is behind and stays there.
++ * position that went backwards. The hold on the picture (lib/picture-hold.ts),
++ * on timers kept to HTML's rules (whole milliseconds, and at least 4 once
++ * nested deep), lets a frame go at once with no hold, holds a timed one by
++ * the hold in force when its frame's first message came, keeps every message
++ * in arrival order whatever the hold did between them, an untimed one
++ * included, and hands each on with the hold it was given and nothing more, a
++ * late timer's lateness left in its lag. Kept busy at 60 fps it lets no frame
++ * go before its due, nor the 4 ms after it the release runs' frames went.
++ * With the loop closed on a picture shown at refreshes, off timers that run
++ * late, the sync's skew is the one shown, where a lag less each frame's whole
++ * wait reads the picture sooner than it is shown, and the hold settles with
++ * the sound within the deadband of level with its picture.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+@@ -278,26 +283,47 @@ check('two stamps fit a line again', Math.abs(clock.playedAt(0.7) - 7200) < 1e-6
+ clock.reset();
+ check('a reset forgets the stamps', Number.isNaN(clock.playedAt(0.7)));
+ 
+-// The hold on the picture, on a clock and timers the audit moves by hand.
++// The hold on the picture, on a clock the audit moves by hand and timers that
++// keep HTML's timer initialisation steps: a timeout is a WebIDL `long`, cut
++// to whole ms, and one set from a timer nested more than five deep waits at
++// least 4 ms. Each runs `timerLate` ms past its time: 0, unless a check makes
++// the page busy.
+ let tick = 0;
+-const timers: { at: number; run: () => void }[] = [];
+-const out: [string, number, number][] = [];
+-const hold = createPictureHold<string>((item, heldMs) => out.push([item, heldMs, tick]), () => tick,
+-  (run, ms) => { timers.push({ at: tick + ms, run }); });
+-/** Moves the clock to `to`, running each timer due by then at the time it was set for. */
++let timerLate = 0;
++let nesting = 0;
++const timers: { at: number; nesting: number; run: () => void }[] = [];
++/** `setTimeout`, on the audit's clock. */
++const setTimer = (run: () => void, ms: number): void => {
++  let timeout = Math.trunc(ms);
++  if (nesting > 5 && timeout < 4) timeout = 4;
++  timers.push({ at: tick + timeout + timerLate, nesting: nesting + 1, run });
++};
++/** Moves the clock to `to`, running each timer due by then at its time, one level deeper than the one that set it. */
+ const advance = (to: number): void => {
+   for (;;) {
+     timers.sort((a, b) => a.at - b.at);
+     if (!timers.length || timers[0].at > to) break;
+     const next = timers.shift()!;
+     tick = Math.max(tick, next.at);
++    nesting = next.nesting;
+     next.run();
++    nesting = 0;
+   }
+   tick = to;
+ };
+-const taken = (): string => out.map(([item, heldMs, at]) => `${item}:${heldMs}@${at}`).join(' ');
++const ran: number[] = [];
++setTimer(() => ran.push(tick), 5.7);
++nesting = 6;
++setTimer(() => ran.push(tick), 0.7);
++nesting = 0;
++advance(10);
++check("the audit's timers keep HTML's: 5.7 ms runs at 5, and 0.7 ms set from a timer six deep at 4", ran.join() === '4,5', ran);
++tick = 0;
++const out: [string, number, number][] = [];
++const hold = createPictureHold<string>((item, givenMs) => out.push([item, givenMs, tick]), () => tick, setTimer);
++const taken = (): string => out.map(([item, givenMs, at]) => `${item}:${givenMs}@${at}`).join(' ');
+ hold.take('a', 1, true);
+-check('with no hold a frame goes on in the call that took it, having waited for nothing', taken() === 'a:0@0', taken());
++check('with no hold a frame goes on in the call that took it, given none', taken() === 'a:0@0', taken());
+ out.length = 0;
+ tick = 100;
+ hold.setHold(20);
+@@ -305,7 +331,7 @@ hold.take('b', 2, true);
+ advance(119);
+ const unripe = out.length;
+ advance(130);
+-check('a timed frame waits by the hold and goes on with what it waited', unripe === 0 && taken() === 'b:20@120', taken());
++check('a timed frame waits by the hold and goes on with the hold it was given', unripe === 0 && taken() === 'b:20@120', taken());
+ out.length = 0;
+ tick = 200;
+ hold.take('c', 3, true);
+@@ -315,8 +341,8 @@ hold.take('d', 4, true);
+ tick = 207;
+ hold.take('e', 5, false);
+ advance(240);
+-check('a frame taken after the hold came down, or untimed, never overtakes one still waiting, and each goes on with its own wait',
+-  taken() === 'c:20@220 d:15@220 e:13@220', taken());
++check('a frame taken after the hold came down, or untimed, never overtakes one still waiting, and goes on given what it was given',
++  taken() === 'c:20@220 d:0@220 e:0@220', taken());
+ out.length = 0;
+ tick = 300;
+ hold.setHold(20);
+@@ -339,7 +365,8 @@ hold.setHold(20);
+ hold.take('h', 8, true);
+ tick = 531;
+ timers.shift()!.run();
+-check('a timer that runs late counts in the wait, which the frame really had', taken() === 'h:31@531', taken());
++check('a timer that runs late is no part of the hold the frame was given, so the lateness stays in its lag', taken() === 'h:20@531',
++  taken());
+ out.length = 0;
+ tick = 600;
+ hold.take('i', 9, true);
+@@ -361,54 +388,91 @@ const drained = taken();
+ out.length = 0;
+ hold.take('k3', 12, true);
+ advance(900);
+-check('a drain hands on what waits at once, in order and with the wait each had, and nothing twice when its timer runs',
+-  drained === 'k1:10@810 k2:4@810' && taken() === 'k3:20@830', `${drained} | ${taken()}`);
++check('a drain hands on what waits at once, in order and each given its hold, and nothing twice when its timer runs',
++  drained === 'k1:20@810 k2:20@810' && taken() === 'k3:20@830', `${drained} | ${taken()}`);
++
++// A hold kept busy at 60 fps: frames a fraction of a millisecond off the whole
++// ones, each due 22.8 ms after it arrives, every timer set from the last.
++// A timer set for the whole milliseconds short of a due would run before it,
++// and the one then set for the rest would wait 4 ms: the release runs' 4 ms
++// steps.
++tick = 1000;
++timers.length = 0;
++const dues: number[] = [];
++const pastDue: number[] = [];
++const busy = createPictureHold<number>((k) => pastDue.push(tick - dues[k]), () => tick, setTimer);
++busy.setHold(22.8);
++for (let k = 0; k < 120; k++) {
++  advance(1000 + k * FRAME);
++  dues.push(tick + 22.8);
++  busy.take(k, k, true);
++}
++advance(4000);
++check('a busy hold lets each frame go at its due or within the millisecond after, never before it nor the 4 ms a nested timer waits',
++  pastDue.length === 120 && pastDue.every((ms) => ms >= 0 && ms < 1), [Math.min(...pastDue), Math.max(...pastDue)]);
+ 
+-// The loop closed: the sound plays 60 ms after its capture, and each frame
+-// arrives 10 ms after its, waits in the hold the sync sets, and is shown 30 ms
+-// after it goes on, where its lag is measured less the wait it had. Its own
+-// lag is then 40 ms whatever the hold, so the hold settles at the 20 ms the
+-// sound is behind and stays there: a held picture is counted neither twice
+-// nor by the hold in force when it is shown, which for the frames already on
+-// their way when the hold engages is not the one they had.
++// The loop closed on what is shown. The sound's own lag is 60 ms. A frame is
++// captured every 1/60 s and arrives 10 to 15 ms later, waits in the hold the
++// sync sets, on timers that each run 2 ms late as a busy page's do, and is
++// shown at the first refresh at least 4 ms after it goes on, the refreshes
++// every 1/60 s at a phase of their own. Its lag runs from its capture to that
++// refresh, less the hold its frame was given: the timers' lateness and the
++// refresh it caught stay in it, as they stay in what the viewer sees. A lag
++// less the whole wait each frame had, as the hold first reported it, takes
++// the timers' lateness off as if the sync had asked for it, and reads the
++// picture sooner than it is shown: the divergence the release runs met.
++const SOUND_LAG = 60;
++const REFRESH_PHASE = 3.3;
++const LATCH = 4;
+ const loop = new AvSyncController();
+-const shows: { at: number; capture: number; held: number }[] = [];
+-const loopHold = createPictureHold<number>((capture, heldMs) => shows.push({ at: tick + 30, capture, held: heldMs }), () => tick,
+-  (run, ms) => { timers.push({ at: tick + ms, run }); });
+-const ownLags: number[] = [];
+-const shownLags: [number, number][] = [];
+-const loopHolds: [number, number][] = [];
++const shownFrames: { shown: number; lag: number; given: number; waited: number }[] = [];
++const loopHold = createPictureHold<{ capture: number; arrived: number }>((frame, given) => {
++  const shown = REFRESH_PHASE + Math.ceil((tick + LATCH - REFRESH_PHASE) / FRAME) * FRAME;
++  shownFrames.push({ shown, lag: shown - frame.capture, given, waited: tick - frame.arrived });
++  loop.noteVideo(shown, OFFSET + shown - frame.capture - given);
++}, () => tick, setTimer);
+ tick = 0;
+ timers.length = 0;
+-let loopFrame = 0;
+-for (let t = 0; t <= 20_000; t++) {
+-  advance(t);
+-  while (shows.length > 0 && shows[0].at <= t) {
+-    const shown = shows.shift()!;
+-    const ownLag = shown.at - shown.capture - shown.held;
+-    ownLags.push(ownLag);
+-    shownLags.push([shown.at, shown.at - shown.capture]);
+-    loop.noteVideo(shown.at, OFFSET + ownLag);
+-  }
+-  if (t % 10 === 0) loop.noteAudio(t, OFFSET + 60);
+-  if (Math.floor(t / FRAME) !== Math.floor((t - 1) / FRAME)) loopHold.take(t - 10, loopFrame++, true);
+-  if (t % 500 === 0) {
+-    loop.update(t);
++timerLate = 2;
++const loopEnd = 20_000;
++const events: [number, () => void][] = [];
++for (let k = 0; k * FRAME < loopEnd; k++) {
++  const capture = k * FRAME;
++  const arrived = capture + 10 + [0, 3, 1, 5, 2][k % 5];
++  events.push([arrived, () => loopHold.take({ capture, arrived }, k, true)]);
++}
++for (let t = 0; t < loopEnd; t += 10) events.push([t, () => loop.noteAudio(tick, OFFSET + SOUND_LAG)]);
++const loopHolds: [number, number][] = [];
++let loopReading = loop.reading;
++for (let t = 500; t <= loopEnd; t += 500) {
++  events.push([t, () => {
++    loopReading = loop.update(tick);
+     loopHold.setHold(loop.holdMs);
+-    loopHolds.push([t, loop.holdMs]);
+-  }
++    loopHolds.push([tick, loop.holdMs]);
++  }]);
++}
++events.sort((a, b) => a[0] - b[0]);
++for (const [at, run] of events) {
++  advance(at);
++  run();
+ }
++timerLate = 0;
++const windowFrames = shownFrames.filter(({ shown }) => shown >= loopEnd - SYNC_LOWER_AFTER_MS);
++const shownSkew = median(windowFrames.map(({ lag }) => lag)) - (SOUND_LAG + loop.delayMs);
++const wholeWaitSkew = median(windowFrames.map(({ lag, waited }) => lag - waited)) - SOUND_LAG - loop.delayMs + loop.holdMs;
+ const engaged = loopHolds.find(([, ms]) => ms > 0);
+-check('a held picture is measured by its own lag, the wait it had taken off, through the hold engaging',
+-  ownLags.length > 1000 && ownLags.every((lag) => lag === 40), [...new Set(ownLags)]);
+-check(`the hold engages once the sound has been behind for ${SYNC_LOWER_AFTER_MS} ms, and holds by what it is behind`,
+-  !!engaged && engaged[0] >= SYNC_LOWER_AFTER_MS && engaged[1] === 20, engaged);
+-check('and stays there rather than climbing or letting go', loopHolds.filter(([t]) => t >= engaged![0]).every(([, ms]) => ms === 20),
+-  loopHolds.map(([, ms]) => ms));
+-const settledFrom = engaged![0] + 20 + 30;
+-check('the picture then reaches the screen 20 ms later, with its sound',
+-  shownLags.filter(([at]) => at < engaged![0]).every(([, lag]) => lag === 40)
+-  && shownLags.filter(([at]) => at >= settledFrom).every(([, lag]) => lag === 60), [...new Set(shownLags.map(([, lag]) => lag))]);
++const lastChange = loopHolds.reduce((at, [t, ms], i) => (i > 0 && ms !== loopHolds[i - 1][1] ? t : at), 0);
++check('the hold engages once the sound has stayed late a window', !!engaged && engaged[0] >= SYNC_LOWER_AFTER_MS, loopHolds);
++check('with it on, the timers let the frames go past their due, as the release runs\' did',
++  windowFrames.every(({ given, waited }) => given === loop.holdMs && waited - given >= 2), loop.holdMs);
++check('the sync\'s skew is the one shown: the shown picture\'s median lag less the sound\'s, every frame of its window counted',
++  lastChange <= loopEnd - SYNC_LOWER_AFTER_MS && Math.abs((loopReading.skewMs ?? NaN) - shownSkew) < 1e-3,
++  { reading: loopReading.skewMs, shown: shownSkew });
++check('while a lag less the whole wait would read the picture at least the timers\' 2 ms sooner than it is shown',
++  wholeWaitSkew <= shownSkew - 2, { wholeWait: wholeWaitSkew, shown: shownSkew });
++check('and the hold settles with the sound shown within the deadband of level with its picture',
++  Math.abs(shownSkew) <= SYNC_DEADBAND_MS && loopHolds.filter(([t]) => t > lastChange).length >= 10,
++  { soundLate: -shownSkew, holds: loopHolds.map(([, ms]) => ms) });
+ 
+ console.log(`[av-sync] ${passed} passed, ${failed} failed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/tests/tools/socket_worker_audio_audit.ts b/tests/tools/socket_worker_audio_audit.ts
+index b4297877..68c49d5c 100644
+--- a/tests/tools/socket_worker_audio_audit.ts
++++ b/tests/tools/socket_worker_audio_audit.ts
+@@ -21,10 +21,10 @@
+  * timed message whole, as the server counts it. What goes down the video
+  * worker's port waits for the A/V sync's hold on the picture first: a timed
+  * frame by the hold, a bare one only for its place behind it, each going on
+- * with how long it waited, while its ack is taken as it arrived; an id acked
+- * as presented is dated less the wait its frame had. What still waits when
+- * the divert ends goes down its port at once, and what still waits when the
+- * socket closes goes nowhere.
++ * with the hold it was given, while its ack is taken as it arrived; an id
++ * acked as presented is dated less the hold its frame was given. What still
++ * waits when the divert ends goes down its port at once, and what still waits
++ * when the socket closes goes nowhere.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+@@ -141,8 +141,8 @@ check('a malformed timed message is logged and goes nowhere',
+   errors.length === 1 && toPage.length + toDecoder.length + toVideo.length === before, errors);
+ 
+ // The hold on the picture: what the worker diverts waits by the hold the page
+-// sets, on a clock and timers the audit moves by hand, and goes on with how
+-// long it waited. The ack is taken as the frame arrives, before the hold.
++// sets, on a clock and timers the audit moves by hand, and goes on with the
++// hold it was given. The ack is taken as the frame arrives, before the hold.
+ let clockMs = 1000;
+ const timeouts: { at: number; run: () => void }[] = [];
+ const intervals: (() => void)[] = [];
+@@ -183,7 +183,7 @@ check('a held frame is acked as it arrives, the ack dated from its arrival', toV
+ advance(1019);
+ const early = toVideo.length;
+ advance(1030);
+-check("a timed frame goes down the video worker's port once the hold is over, with how long it waited",
++check("a timed frame goes down the video worker's port once the hold is over, with the hold it was given",
+   early === 0 && toVideo.length === 1 && toVideo[0].held === 20 && toVideo[0].capture === 9
+   && JSON.stringify(bytesOf(toVideo[0], 'buffer')) === JSON.stringify(frameOf(9)), toVideo);
+ toVideo.length = 0;
+@@ -194,15 +194,15 @@ socket.onmessage({ data: new Uint8Array(frameOf(11)).buffer });
+ advance(1119);
+ const waited = toVideo.length;
+ advance(1130);
+-check('a bare frame keeps its place behind one held, and goes on with its own wait, untimed',
+-  waited === 0 && toVideo.map((m) => [bytesOf(m, 'buffer')?.[3], m.held]).join() === '10,20,11,15'
+-  && Number.isNaN(toVideo[1].capture), toVideo);
++check('a bare frame keeps its place behind one held, and goes on as it came, given no hold',
++  waited === 0 && toVideo.length === 2 && bytesOf(toVideo[0], 'buffer')?.[3] === 10 && toVideo[0].held === 20
++  && toVideo[1] instanceof ArrayBuffer && new Uint8Array(toVideo[1])[3] === 11, toVideo);
+ post(scope, { type: 'videoState', divert: true, ack: true, ackSource: 'present' });
+ clockMs = 1200;
+ videoPort.onmessage!({ data: { presentedId: 12, held: 20 } });
+ clockMs = 1210;
+ const presentedAck = nextAck();
+-check('an id acked as presented is dated less the wait its frame had', presentedAck?.split(' ').slice(1, 3).join(' ') === '12 30',
++check('an id acked as presented is dated less the hold its frame was given', presentedAck?.split(' ').slice(1, 3).join(' ') === '12 30',
+   presentedAck);
+ toVideo.length = 0;
+ clockMs = 1250;
+@@ -211,8 +211,8 @@ clockMs = 1256;
+ post(scope, { type: 'videoState', divert: false, ack: true, ackSource: 'present' });
+ const drained = toVideo.map((m) => [bytesOf(m, 'buffer')?.[3], m.held]).join();
+ advance(1290);
+-check('what still waits when the divert ends goes down its port at once, with the wait it had, and only once',
+-  drained === '14,6' && toVideo.length === 1, toVideo);
++check('what still waits when the divert ends goes down its port at once, with the hold it was given, and only once',
++  drained === '14,20' && toVideo.length === 1, toVideo);
+ toVideo.length = 0;
+ post(scope, { type: 'videoState', divert: true, ack: true, ackSource: 'present' });
+ clockMs = 1300;
+diff --git a/tests/tools/track_generator_probe.ts b/tests/tools/track_generator_probe.ts
+index 60912a2a..4bc7a9b3 100644
+--- a/tests/tools/track_generator_probe.ts
++++ b/tests/tools/track_generator_probe.ts
+@@ -27,7 +27,7 @@
+  * not. The bytes its stats count are those that came on the wire, a timed
+  * message (lib/av-sync.ts) whole though only the message inside it is handed
+  * over, and a timed frame the generator takes goes to the page with its
+- * capture and the wait the A/V sync's hold on the picture gave it.
++ * capture and the hold the A/V sync gave it.
+  * @module
+  */
+ import { join } from 'node:path';
+@@ -296,7 +296,7 @@ check('the stats count a timed message whole and a bare one as it came',
+       tally && tally.msg.bytes === 19 + 7, tally && tally.msg.bytes);
+ 
+ // A timed frame written to the generator is shown by the page's <video>, so
+-// its capture goes to the page, with the wait the A/V sync's hold gave it.
++// its capture goes to the page, with the hold the A/V sync gave it.
+ const timedSink = runWorker({ withGenerator: true });
+ timedSink.onmessage!({ data: { frame: frame(77), at: 1, capture: 5, held: 7 } });
+ const captured = timedSink.posts.find((p) => p.msg && p.msg.type === 'captured');
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+index 51161df0..87ff749a 100644
+--- a/web/selkies-web-core/lib/av-sync.ts
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -37,8 +37,8 @@
+  * socket's worker or on the page), and every video message read there then
+  * waits for the hold on the picture (lib/picture-hold.ts) before it goes on
+  * to be decoded: a timed one by the hold, an untimed one only for its place
+- * in the order. Each is then handled as before, its capture and the wait it
+- * had travelling beside it, in ms, to wherever its picture or sound leaves
++ * in the order. Each is then handled as before, its capture and its hold
++ * travelling beside it, in ms, to wherever its picture or sound leaves
+  * the page. A wrapper that breaks the framing is a protocol error, logged and
+  * dropped; one whose capture is at or before the clock's origin is one too,
+  * logged, and the whole message it wraps is handled untimed. Nothing is
+@@ -56,10 +56,13 @@
+  * from the frame's timestamp. A canvas reports nothing, so a draw counts at the
+  * next animation frame of the thread that drew it, the moment
+  * lib/present-meter.ts counts it handed on for the stats. A composite of JPEG
+- * stripes carries the capture of its newest stripe, and the wait that stripe
+- * had. Each frame also carries the wait the hold on the picture gave it,
+- * which the sink takes off, so the controller sees the picture's own lag
+- * whatever hold was in force when the frame arrived or when it was shown.
++ * stripes carries the capture of its newest stripe, and the hold that stripe
++ * was given. Each frame carries the hold the sync gave it, which the sink
++ * takes off, and only that: the controller sees the picture's own lag
++ * whatever hold was in force when the frame arrived or when it was shown,
++ * while whatever else the frame met on its way, a timer that ran late, its
++ * place behind a frame given a longer hold, the refresh it caught, stays in
++ * the lag, so the controller holds to what is shown (lib/picture-hold.ts).
+  *
+  * Audio lag: the epoch time a packet's first sample is handed to the output
+  * device, less its capture. The playback worklet notes the context frame at
+@@ -270,7 +273,7 @@ type Lag = [at: number, lag: number];
+  * delay and the hold back.
+  *
+  * The decision compares the medians of the window's own lags: the picture's
+- * (each frame's measured lag less the hold applied to that very frame) and
++ * (each frame's lag as shown less the hold the sync gave that very frame) and
+  * the sound's (each packet's measured lag less the delay held when it was
+  * measured). Their difference is the offset needed; less the offset held, it
+  * is the skew, how far the picture is behind the sound as both now leave the
+@@ -283,7 +286,10 @@ type Lag = [at: number, lag: number];
+  * `capped`, naming the end. Reading the streams' own lags, rather than the
+  * lags they leave at, decides on what the streams do and not on how far the
+  * worklet or the hold has got with the last offset they were handed, so a
+- * change still taking effect is never counted twice.
++ * change still taking effect is never counted twice. Only what the sync
++ * itself added comes off: whatever else a held frame met on its way to the
++ * screen stays in its lag, so the skew is the one shown, and the loop closes
++ * on it.
+  *
+  * With too few of the sound's lags nothing is heard, and a hold on the
+  * picture is let go at once: it would cost every click and key its latency
+@@ -321,7 +327,7 @@ export class AvSyncController {
+   /**
+    * Takes a frame's own lag.
+    * @param at Epoch ms it was measured at.
+-   * @param lag Its presentation less its capture and less the hold applied to it, in ms.
++   * @param lag Its presentation less its capture and less the hold the sync gave it, in ms.
+    */
+   noteVideo(at: number, lag: number): void {
+     this._video.push([at, lag]);
+diff --git a/web/selkies-web-core/lib/picture-hold.ts b/web/selkies-web-core/lib/picture-hold.ts
+index c236913e..531ee996 100644
+--- a/web/selkies-web-core/lib/picture-hold.ts
++++ b/web/selkies-web-core/lib/picture-hold.ts
+@@ -21,18 +21,34 @@
+  * hold did between them: each is due at its arrival plus its frame's hold or
+  * when the one ahead of it goes on, whichever is later, so no frame reaches a
+  * decoder ahead of one it may predict from. With nothing waiting and no hold
+- * on its frame, a message goes on in the call that took it, having waited 0.
++ * on its frame, a message goes on in the call that took it.
+  *
+- * Each message goes on with how long it waited, read off the clock its
+- * arrival was read off: exactly what the hold added to that frame, its place
+- * in the order and a timer that ran late included, all of which the hold
+- * caused. The sync takes it off the frame's lag, as it takes the delay the
+- * playback worklet held a packet by off the sound's, so the hold is never
+- * counted as the picture's own.
++ * Each message goes on with the hold its frame was given, the sync's own
++ * doing, which the sync takes off the frame's lag as it takes the delay the
++ * playback worklet held a packet by off the sound's. Whatever else the frame
++ * then waited, for its place behind an earlier one or for a timer the page
++ * ran late, stays in its lag, as does the refresh it caught: that is the
++ * picture as the viewer gets it, and the sync holds to what is shown, not to
++ * what it asked for. A lag less the whole wait hides a late timer from the
++ * sync, and in two amd64 release runs that hid enough to matter: once the
++ * hold was on, the bars' sound came 1.5 and 3.2 ms earlier against its
++ * picture, by the test's own measure, than the sync's reading said, beyond
++ * what the two had differed by before the hold.
++ *
++ * A timer is set in whole milliseconds, rounded up, and the messages due by
++ * the moment it was set for go on when it runs. `setTimeout` takes whole
++ * milliseconds and cuts a fraction off (its timeout is a WebIDL `long`), so a
++ * timer set for the fraction short of a due runs before it; the timer then
++ * set for the rest is one a timer set, which HTML makes wait at least 4 ms
++ * once timers nest more than five deep. A hold kept busy at 60 fps sets each
++ * timer from the last, nesting them without end, and the release runs' decode
++ * calls showed it: with the hold on, one in eight came 4 ms off the frame
++ * spacing (13 or 21 ms for 17) in every run, against one in 16 to 58 before
++ * it.
+  *
+  * Where the route behind the hold changes, what still waits goes on at once
+- * (`drain`), in its order and with the wait it had, as messages already on
+- * their way would; where the stream ends, it is dropped (`clear`).
++ * (`drain`), in its order, as messages already on their way would; where the
++ * stream ends, it is dropped (`clear`).
+  * @module
+  */
+ 
+@@ -50,7 +66,7 @@ export interface PictureHold<T> {
+    * @param timed Whether the server timed it; an untimed one keeps its place behind the others but waits for nothing more.
+    */
+   take: (item: T, frameId: number, timed: boolean) => void;
+-  /** Hands every message still waiting on now, in their order, each with how long it waited: for a route about to change. */
++  /** Hands every message still waiting on now, in their order: for a route about to change. */
+   drain: () => void;
+   /** Drops every message still waiting, for a stream they no longer belong to. */
+   clear: () => void;
+@@ -59,34 +75,35 @@ export interface PictureHold<T> {
+ /**
+  * Self-contained by design: the socket worker embeds this factory by
+  * `toString()`, so it references nothing in module scope.
+- * @param release Hands a message on, with how long it waited, in ms.
++ * @param release Hands a message on, with the hold its frame was given, in ms.
+  * @param clock Millisecond clock; defaults to `performance.now`.
+  * @param schedule Runs a callback after a wait in ms; defaults to `setTimeout`.
+  * @returns The hold.
+  */
+-export function createPictureHold<T>(release: (item: T, heldMs: number) => void, clock?: () => number,
++export function createPictureHold<T>(release: (item: T, givenMs: number) => void, clock?: () => number,
+   schedule?: (run: () => void, ms: number) => void): PictureHold<T> {
+   const now: () => number = clock || (() => performance.now());
+   const after: (run: () => void, ms: number) => void = schedule || ((run, ms) => { setTimeout(run, ms); });
+-  const waiting: { item: T; arrived: number; due: number }[] = [];
++  const waiting: { item: T; given: number; due: number }[] = [];
+   let hold = 0, frame = -1, frameHold = 0;
+   // When the timer last set will run, Infinity with none set; a timer set
+   // before it was cleared away only finds nothing due when it runs.
+   let armed = Infinity;
++  // A timer runs no sooner than it was set for, so `due` has come when it
++  // runs, whatever a clock read then says of the moment.
+   const arm = (due: number): void => {
+     armed = due;
+     after(() => {
+       if (armed === due) armed = Infinity;
+-      flush(now());
+-    }, Math.max(0, due - now()));
++      flush(Math.max(now(), due));
++    }, Math.max(0, Math.ceil(due - now())));
+   };
+-  // Hands on every message due by `at`, or every one with `all`, each with
+-  // its wait until then.
++  // Hands on every message due by `at`, or every one with `all`.
+   const flush = (at: number, all = false): void => {
+     while (waiting.length > 0 && (all || waiting[0].due <= at)) {
+       const next = waiting[0];
+       waiting.shift();
+-      release(next.item, at - next.arrived);
++      release(next.item, next.given);
+     }
+     if (waiting.length > 0 && waiting[0].due < armed) arm(waiting[0].due);
+   };
+@@ -101,7 +118,7 @@ export function createPictureHold<T>(release: (item: T, heldMs: number) => void,
+         frameHold = timed ? hold : 0;
+       }
+       const behind = waiting.length > 0 ? waiting[waiting.length - 1].due : -Infinity;
+-      waiting.push({ item, arrived: at, due: Math.max(at + frameHold, behind) });
++      waiting.push({ item, given: frameHold, due: Math.max(at + frameHold, behind) });
+       flush(at);
+     },
+     drain(): void {
+diff --git a/web/selkies-web-core/lib/present-meter.ts b/web/selkies-web-core/lib/present-meter.ts
+index 7ec6f081..917e9199 100644
+--- a/web/selkies-web-core/lib/present-meter.ts
++++ b/web/selkies-web-core/lib/present-meter.ts
+@@ -12,8 +12,8 @@
+  * not take more. Where the server times its frames (lib/av-sync.ts), the same
+  * moment a frame counts as handed on gives its own lag to the meter's
+  * observer, whether or not the stats are open: how long after its capture it
+- * was handed on, less the wait the A/V sync's hold on the picture gave it
+- * (lib/picture-hold.ts), which is the sync's and not the picture's.
++ * was handed on, less the hold the A/V sync gave it (lib/picture-hold.ts),
++ * which is the sync's doing and not the picture's.
+  *
+  * A `<video>` sink says so itself: requestVideoFrameCallback reports the
+  * frames it hands on (`presentationTime`), and getVideoPlaybackQuality counts
+@@ -51,7 +51,7 @@ export interface PresentFigures {
+ 
+ /** The counters one sink keeps. */
+ export interface PresentMeter {
+-  /** A canvas draw of a frame that arrived and was captured at the given times, each NaN where unknown, after the hold on the picture held it `held` ms. */
++  /** A canvas draw of a frame that arrived and was captured at the given times, each NaN where unknown, after the A/V sync gave it a hold of `held` ms. */
+   drawn: (arrival: number, capture: number, held: number) => void;
+   /** Counts the draws so far as handed on now; for a thread that draws inside its own animation frame. */
+   land: () => void;
+@@ -70,7 +70,7 @@ export interface PresentMeter {
+  * embeds this factory by `toString()`, so it references nothing in module
+  * scope.
+  * @param nextFrame Runs a callback at the thread's next animation frame, or null where the thread has none, in which case a draw counts as handed on as it is made.
+- * @param onLag Takes the epoch time a frame with a known capture was handed on at and its own lag, in ms: that time less its capture and less what the hold on the picture held it; null where nothing follows the lags.
++ * @param onLag Takes the epoch time a frame with a known capture was handed on at and its own lag, in ms: that time less its capture and less the hold the A/V sync gave it; null where nothing follows the lags.
+  * @returns The meter.
+  */
+ export function createPresentMeter(nextFrame: ((cb: () => void) => void) | null,
+@@ -125,7 +125,7 @@ export interface ReportedFrame {
+   delay: number;
+   /** When the server captured it, in ms on its clock (lib/av-sync.ts); NaN where unknown. */
+   capture: number;
+-  /** How long the hold on the picture held it, in ms (lib/picture-hold.ts); 0 where nothing did. */
++  /** The hold the A/V sync gave it, in ms (lib/picture-hold.ts); 0 where it gave none. */
+   held: number;
+ }
+ 
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index 6021a1b8..d75d4cfa 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -1429,8 +1429,8 @@ let shownSampledAt = 0, notShown = 0;
+ /**
+  * What is known of a frame from its arrival: when it arrived (epoch ms) and
+  * when the server captured it (ms on its clock), each NaN where unknown, and
+- * how long the A/V sync's hold on the picture held it on its way to the
+- * decoder (ms, 0 where nothing did; lib/picture-hold.ts).
++ * the hold the A/V sync gave it on its way to the decoder (ms, 0 where it
++ * gave none; lib/picture-hold.ts).
+  */
+ interface FrameStamp {
+   arrival: number;
+@@ -1452,7 +1452,7 @@ const STAMPS_KEPT = 256;
+  * @param timestamp In microseconds.
+  * @param arrival Epoch ms, NaN or 0 where unknown.
+  * @param capture ms on the server's clock, NaN where unknown.
+- * @param held ms the hold on the picture held it.
++ * @param held ms of hold the A/V sync gave it.
+  */
+ function noteStamp(timestamp: number, arrival: number, capture: number, held: number): void {
+   if (!(arrival > 0) && !(capture >= 0)) return;
+@@ -1475,7 +1475,7 @@ function takeStamp(timestamp: number): FrameStamp {
+  * What is known of the frame the page's `<video>` reports, found by the media
+  * time a track generator keeps from the frame's timestamp.
+  * @param frame
+- * @returns Its receive-to-present delay and its capture, each NaN where unknown, and what the hold on the picture held it.
++ * @returns Its receive-to-present delay and its capture, each NaN where unknown, and the hold the A/V sync gave it.
+  */
+ const reportedFrame = (frame: VideoFrameCallbackMetadata): ReportedFrame => {
+   const stamp = takeStamp(Math.round(frame.mediaTime * 1e6));
+@@ -1575,7 +1575,7 @@ function tellWorkletSync(): void {
+ }
+ 
+ /**
+- * A video message the page's hold keeps until its wait is over: the message,
++ * A video message the page's hold keeps until it is due: the message,
+  * its capture (ms on the server's clock, NaN for an untimed one) and its
+  * arrival (epoch ms, NaN while the stats are shut).
+  */
+@@ -1642,7 +1642,7 @@ function noteAudioStarts(starts: [number, number, number][]): void {
+ /**
+  * Gives the controller a frame's own lag, from whichever sink showed it.
+  * @param at Epoch ms it left the page for the screen.
+- * @param lag That less its capture and less what the hold on the picture held it, in ms.
++ * @param lag That less its capture and less the hold the A/V sync gave it, in ms.
+  */
+ function noteVideoLag(at: number, lag: number): void {
+   if (avSync.on) avSync.controller.noteVideo(at, lag);
+@@ -2418,10 +2418,10 @@ let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
+ // What reaches the screen from here (lib/present-meter.ts): a canvas draw lands
+ // at this thread's next animation frame, and the arrival the socket's thread
+ // dated a frame with is kept by its decode timestamp until then, with the
+-// capture the server timed it with and the wait the A/V sync's hold on the
+-// picture gave it (lib/picture-hold.ts), whose own lag goes to the page's
+-// sync ('videoLag'). A frame written to the track generator is shown by the
+-// page's <video>, so its capture and wait go to the page instead ('captured').
++// capture the server timed it with and the hold the A/V sync gave it
++// (lib/picture-hold.ts), whose own lag goes to the page's sync ('videoLag').
++// A frame written to the track generator is shown by the page's <video>, so
++// its capture and hold go to the page instead ('captured').
+ // WebKit's Linux ports commit a worker canvas by a task queued behind the draw
+ // and run a busy worker's animation frames only once its queue drains, which
+ // would fold draws it committed one by one into one; there a draw lands at the
+@@ -2433,12 +2433,12 @@ const shown = createPresentMeter(typeof requestAnimationFrame !== 'function' ? n
+   : (land) => requestAnimationFrame(land),
+   (at, lag) => self.postMessage({ type: 'videoLag', at, lag }));
+ // Per decode timestamp: { arrival, capture, held }, arrival and capture NaN
+-// where unknown and held 0 where nothing held it; let go all at once past 64,
+-// more frames than a decoder holds.
++// where unknown and held 0 where the sync gave no hold; let go all at once
++// past 64, more frames than a decoder holds.
+ const stamps = new Map();
+ const NO_STAMP = Object.freeze({ arrival: NaN, capture: NaN, held: 0 });
+-// The JPEG composite's newest arrival and capture, the wait of the stripe
+-// that capture is the one of, and the wait of the frame it is acked as.
++// The JPEG composite's newest arrival and capture, the hold given the stripe
++// that capture is the one of, and the hold given the frame it is acked as.
+ let compositeArrival = -Infinity, compositeCapture = -Infinity, compositeHeld = 0, stripePendingHeld = 0;
+ const stampOf = (timestamp) => {
+   const stamp = stamps.get(timestamp);
+@@ -2495,13 +2495,13 @@ const sendNeedKey = (reason) => {
+ };
+ const ack = () => self.postMessage({ ack: true });
+ // The decoded frame waiting for the canvas, when it arrived and was captured,
+-// what the hold held it, and when the canvas last finished a draw and how
++// the hold it was given, and when the canvas last finished a draw and how
+ // long that draw took.
+ let waiting = null, waitingAt = NaN, waitingCapture = NaN, waitingHeld = 0, drawQueued = false, drawnAt = -Infinity, drawCost = 0;
+ 
+ // Present one decoded VideoFrame on the active sink, which consumes it; at is
+ // when it arrived and capture when the server captured it, NaN where unknown,
+-// and held how long the A/V sync's hold held it. While this thread keeps up
++// and held is the hold the A/V sync gave it. While this thread keeps up
+ // with the canvas, that is, has been free of drawing for as long as its last
+ // draw took, a frame is drawn at once, since a timer would only add its own
+ // delay. Otherwise the canvas takes only the newest frame, drawn by a
+@@ -2703,8 +2703,9 @@ function stripePresent() {
+   compositeCapture = -Infinity;
+   const held = compositeHeld;
+   compositeHeld = 0;
+-  // The socket's worker dates the id less the wait its stripes had, which the
+-  // server takes off the round trip with the rest of the time the id waited.
++  // The socket's worker dates the id less the hold its stripes were given,
++  // which the server takes off the round trip with the rest of the time the
++  // id waited.
+   if (stripePendingId !== null && wirePort) {
+     try { wirePort.postMessage({ presentedId: stripePendingId, held: stripePendingHeld }); } catch (err) {}
+   }
+@@ -2758,8 +2759,8 @@ function stripeMaybePresent() {
+ }
+ 
+ // Draws one decoded stripe at its row offset; always consumes the image. at is
+-// when the stripe arrived, capture when the server captured it and held how
+-// long the A/V sync's hold held it; the composite dates from its newest.
++// when the stripe arrived, capture when the server captured it and held is
++// the hold the A/V sync gave it; the composite dates from its newest.
+ function stripeCompose(image, y, h, frameId, at, capture, held) {
+   const w = image.displayWidth !== undefined ? image.displayWidth : image.width;
+   if (!stripeEnsureBack(w, y + h)) { try { image.close(); } catch (err) {} return; }
+@@ -2814,9 +2815,9 @@ function onJpegStripe(buffer, at, capture, held) {
+ }
+ 
+ // A wire message is the bytes, or while the page has its stats open, the
+-// server times its frames or the A/V sync's hold held them, the bytes with the
++// server times its frames or the A/V sync holds them, the bytes with the
+ // arrival the socket's thread dated them with, the capture the server timed
+-// them with, how long the hold held them, and their size on the wire, a timed
++// them with, the hold the sync gave them, and their size on the wire, a timed
+ // message's whole.
+ function onWire(message) {
+   const buffer = message instanceof ArrayBuffer ? message : message && message.buffer;
+@@ -3597,7 +3598,7 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
+  * @param reference The id of the frame it predicts from.
+  * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
+  * @param capture When the server captured it, in ms on its clock; NaN for an untimed frame.
+- * @param held How long the A/V sync's hold on the picture held it, in ms.
++ * @param held The hold the A/V sync gave it, in ms.
+  * @returns True when handled there, false to fall back to main-thread decode.
+  */
+ function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: number, codec: string, frameId: number, reference: number, arrival: number, capture: number, held: number): boolean {
+@@ -4975,10 +4976,10 @@ function stripeCompositeDraw(stripe: StripeImage, yPos: number): void {
+  * what `window.fps` reports for it. While the stats are open the composite is
+  * dated by the arrival of its newest stripe (`compositeArrival`), and where
+  * the server times its stripes it carries the newest one's capture
+- * (`compositeCapture`) and the wait the A/V sync's hold gave that stripe
+- * (`compositeHeld`). The frame it is acked as is dated less the wait its
+- * stripes had (`stripePendingHeld`), which the server takes off the round
+- * trip with the rest of the time the id waited.
++ * (`compositeCapture`) and the hold the A/V sync gave that stripe
++ * (`compositeHeld`). The frame it is acked as is dated less the hold its
++ * stripes were given (`stripePendingHeld`), which the server takes off the
++ * round trip with the rest of the time the id waited.
+  */
+ function stripeCompositePresent(): void {
+   frameCount++;
+@@ -5002,9 +5003,9 @@ function stripeCompositePresent(): void {
+ let compositeArrival = -Infinity;
+ /** The capture of the newest stripe in the composite being built, in ms on the server's clock. */
+ let compositeCapture = -Infinity;
+-/** How long the A/V sync's hold held the stripe whose capture the composite carries, in ms. */
++/** The hold the A/V sync gave the stripe whose capture the composite carries, in ms. */
+ let compositeHeld = 0;
+-/** How long the A/V sync's hold held the stripes of the frame the composite is acked as (`stripePendingFrameId`), in ms. */
++/** The hold the A/V sync gave the stripes of the frame the composite is acked as (`stripePendingFrameId`), in ms. */
+ let stripePendingHeld = 0;
+ /** Newest JPEG-stripe frame id drawn per row offset, so older out-of-order stripes are skipped. */
+ let lastDrawnJpegStripeFrameId: Record<string, number> = {};
+@@ -6986,7 +6987,7 @@ function initWebsockets(): void {
+    * @param frameId
+    * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
+    * @param capture When the server captured it, in ms on its clock; NaN for an untimed stripe.
+-   * @param held How long the A/V sync's hold on the picture held it, in ms.
++   * @param held The hold the A/V sync gave it, in ms.
+    */
+   async function decodeAndQueueJpegStripe(startY: number, jpegData: ArrayBuffer, frameId: number, arrival: number, capture: number, held: number): Promise<void> {
+     jpegStripeDecodesPending++;
+@@ -7247,12 +7248,15 @@ const unwrapTimedMedia = ${unwrapTimedMedia.toString()};
+ let timedSeen = false;
+ // What it diverts to the video worker waits first for the A/V sync's hold on
+ // the picture (lib/picture-hold.ts), which the page sets ('hold'), and goes on
+-// with how long it waited, down the port it was diverted to as it arrived.
++// with the hold it was given, down the port it was diverted to as it arrived.
+ // Its ack is taken as it arrives, before the hold, as the bytes are counted:
+ // the server reads the two together. A stripe acked as presented is dated
+-// less the wait the video worker says it had. Either way the time an ack
+-// says its id was held runs from the arrival, and the server takes it off the
+-// round trip. What goes to the page the page holds itself.
++// less the hold the video worker says it was given. Either way the time an
++// ack says its id was held runs from the arrival, and the server takes it off
++// the round trip: what else the page kept the id for, a timer that ran late
++// or its place behind a frame given a longer hold, stays in the round trip
++// with the rest of the page's handling of a frame, its decode and its draw.
++// What goes to the page the page holds itself.
+ const createPictureHold = ${createPictureHold.toString()};
+ const pictureHold = createPictureHold((item, held) => {
+   if (item.at || item.timed || held > 0) item.port.postMessage({ buffer: item.buffer, at: item.at, capture: item.capture, held, bytes: item.bytes }, [item.buffer]);
+@@ -8809,7 +8813,7 @@ class WorkerWebSocket {
+    * JPEG decoder, a full frame to the worker's, the main or the per-stripe
+    * decoder the mode selects. Its header was checked as it arrived.
+    * @param video The message, its capture (NaN for an untimed one) and its arrival (NaN while the stats are shut).
+-   * @param held How long the hold held it, in ms.
++   * @param held The hold the A/V sync gave it, in ms.
+    */
+   const handleVideoMessage = (video: HeldVideo, held: number): void => {
+     const { buffer: arrayBuffer, capture, arrival } = video;

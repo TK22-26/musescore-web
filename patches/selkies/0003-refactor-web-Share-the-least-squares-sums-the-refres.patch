@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:45:38 -0500
+Subject: [PATCH 03/16] refactor(web): Share the least-squares sums the refresh
+ measurement fits with
+
+The display's refresh period is a pooled least-squares slope over runs of
+animation frames. Its centered sums move to lib/line-fit.ts, beside a plain
+line fit built on the same sums, so a second clock read against the page's
+(the audio device's output position) fits through the same code rather than
+a copy of it. The refresh audit reads the same 62 checks, its two measured
+periods differing in the last digit from the order the means are summed in.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ web/selkies-web-core/lib/display-refresh.ts | 19 +++---
+ web/selkies-web-core/lib/line-fit.ts        | 69 +++++++++++++++++++++
+ 2 files changed, 76 insertions(+), 12 deletions(-)
+ create mode 100644 web/selkies-web-core/lib/line-fit.ts
+
+diff --git a/web/selkies-web-core/lib/display-refresh.ts b/web/selkies-web-core/lib/display-refresh.ts
+index 68409286..bb689996 100644
+--- a/web/selkies-web-core/lib/display-refresh.ts
++++ b/web/selkies-web-core/lib/display-refresh.ts
+@@ -39,6 +39,7 @@
+  * reports it, its screen changed, or it entered or left full screen.
+  * @module
+  */
++import { lineSums } from './line-fit.ts';
+ import { instanceOr } from './narrow.ts';
+ 
+ /** The stored frame rate that asks for the display's own. */
+@@ -132,25 +133,19 @@ function fitPeriod(stamps: number[], coarse: number, steady: number): number | n
+   }
+   runs.push(run);
+   if (onCadence < ON_CADENCE * steady) return null;
+-  const fitted = runs.filter((r) => r.length >= 3).map((r) => ({
+-    r,
+-    n: r.reduce((s, p) => s + p[0], 0) / r.length,
+-    t: r.reduce((s, p) => s + p[1], 0) / r.length,
+-  }));
++  const fitted = runs.filter((r) => r.length >= 3).map((r) => ({ r, sums: lineSums(r) }));
+   let sxy = 0, sxx = 0, refreshes = 0;
+-  for (const { r, n, t } of fitted) {
+-    for (const [x, y] of r) {
+-      sxy += (x - n) * (y - t);
+-      sxx += (x - n) * (x - n);
+-    }
++  for (const { r, sums } of fitted) {
++    sxy += sums.sxy;
++    sxx += sums.sxx;
+     refreshes += r[r.length - 1][0];
+   }
+   if (refreshes < MIN_FRAMES || sxx === 0) return null;
+   const period = sxy / sxx;
+   let scatter = 0, points = 0;
+-  for (const { r, n, t } of fitted) {
++  for (const { r, sums } of fitted) {
+     for (const [x, y] of r) {
+-      scatter += (y - t - (x - n) * period) ** 2;
++      scatter += (y - sums.meanY - (x - sums.meanX) * period) ** 2;
+       points++;
+     }
+   }
+diff --git a/web/selkies-web-core/lib/line-fit.ts b/web/selkies-web-core/lib/line-fit.ts
+new file mode 100644
+index 00000000..ce011fa7
+--- /dev/null
++++ b/web/selkies-web-core/lib/line-fit.ts
+@@ -0,0 +1,69 @@
++/*
++ * This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
++ */
++
++/**
++ * Least-squares straight lines through measured points, for the clocks the
++ * client reads against each other: the display's refreshes against their
++ * count (lib/display-refresh.ts) and the audio device's output position
++ * against the page's clock (lib/av-sync.ts).
++ *
++ * A fit is built from the points' centered sums, which `lineSums` gives for
++ * one run of points: the slope through them is `sxy / sxx`, and the sums of
++ * several runs, each with its own mean, add up to the slope they share
++ * (a pooled fit) where each run sits at an offset of its own.
++ * @module
++ */
++
++/** The centered sums of one run of points. */
++export interface LineSums {
++  /** How many points. */
++  count: number;
++  /** The mean of the x values. */
++  meanX: number;
++  /** The mean of the y values. */
++  meanY: number;
++  /** The sum of the squared x deviations from their mean. */
++  sxx: number;
++  /** The sum of the products of the x and y deviations from their means. */
++  sxy: number;
++}
++
++/**
++ * The centered sums of a run of points.
++ * @param points `[x, y]` pairs.
++ * @returns The sums; their means are NaN for an empty run.
++ */
++export function lineSums(points: readonly (readonly [number, number])[]): LineSums {
++  const count = points.length;
++  let meanX = 0, meanY = 0;
++  for (const [x, y] of points) { meanX += x; meanY += y; }
++  meanX /= count;
++  meanY /= count;
++  let sxx = 0, sxy = 0;
++  for (const [x, y] of points) {
++    sxx += (x - meanX) * (x - meanX);
++    sxy += (x - meanX) * (y - meanY);
++  }
++  return { count, meanX, meanY, sxx, sxy };
++}
++
++/** A fitted line, `y = intercept + slope * x`. */
++export interface Line {
++  slope: number;
++  intercept: number;
++}
++
++/**
++ * The least-squares line through a run of points.
++ * @param points `[x, y]` pairs.
++ * @returns The line, or null where fewer than two distinct x values leave its slope undetermined.
++ */
++export function fitLine(points: readonly (readonly [number, number])[]): Line | null {
++  const sums = lineSums(points);
++  if (sums.count < 2 || !(sums.sxx > 0)) return null;
++  const slope = sums.sxy / sums.sxx;
++  return { slope, intercept: sums.meanY - slope * sums.meanX };
++}

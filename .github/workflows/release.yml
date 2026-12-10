@@ -190,6 +190,11 @@ jobs:
             extras+=(--extra "${inventory}")
             qt_versions+=("$(cat "${evidence}/compliance/qt-version")")
           done < <(jq -r '.inputs.platforms[].oci_arch' <<< "${RECORD}")
+          # the patched Selkies every platform runs (selkies.yml)
+          selkies_source=("${RUNNER_TEMP}/artifacts/selkies-source-${RUN}"/selkies-*-source.tar.xz)
+          [[ ${#selkies_source[@]} -eq 1 && -f "${selkies_source[0]}" ]] \
+            || { echo "::error::expected one patched Selkies source archive, found ${selkies_source[*]}"; exit 1; }
+          extras+=(--extra "${selkies_source[0]}")
           # one source bundle serves every platform: they must bundle the same Qt release
           mapfile -t distinct < <(printf '%s\n' "${qt_versions[@]}" | sort -u)
           (( ${#distinct[@]} == 1 )) || { echo "::error::platforms bundle different Qt versions: ${distinct[*]}"; exit 1; }

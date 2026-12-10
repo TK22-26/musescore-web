@@ -1,21 +1,123 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
+refuse() {
+    echo "**** $1 ****"
+    shift
+    for line in "$@"; do
+        echo "**** ${line} ****"
+    done
+    exit 1
+}
+
 # the scores directory must be a mount: scores saved in the container's own
 # filesystem would be lost when it is recreated. A mounted directory is checked
 # but never chowned, so host data keeps the ownership the admin chose.
 if ! mountpoint -q /scores; then
-    echo "**** /scores is not mounted: scores saved there would be lost when the container is recreated ****"
-    echo "**** mount a host directory or volume at /scores, for example: -v ./scores:/scores ****"
-    echo "**** refusing to start MuseScore without persistent score storage ****"
-    exit 1
+    refuse "/scores is not mounted: scores saved there would be lost when the container is recreated" \
+        "mount a host directory or volume at /scores, for example: -v ./scores:/scores" \
+        "refusing to start MuseScore without persistent score storage"
 fi
 if ! s6-setuidgid abc test -w /scores; then
-    echo "**** /scores is mounted but not writable by the application user (PUID=${PUID:-911} PGID=${PGID:-911}) ****"
-    echo "**** fix it on the host, for example: sudo chown ${PUID:-911}:${PGID:-911} ./scores ****"
-    echo "**** refusing to start MuseScore with an unusable scores directory ****"
-    exit 1
+    refuse "/scores is mounted but not writable by the application user (PUID=${PUID:-911} PGID=${PGID:-911})" \
+        "fix it on the host, for example: sudo chown ${PUID:-911}:${PGID:-911} ./scores" \
+        "refusing to start MuseScore with an unusable scores directory"
 fi
+
+# Settings of the base image that describe its single desktop have no meaning
+# when every browser tab has a MuseScore of its own. They stop the container
+# rather than being ignored.
+setting_is_true() {
+    local value="${1%%|*}"
+    [[ "${value,,}" == "true" || "${value}" == "1" ]]
+}
+if setting_is_true "${EXIT_ON_APP_CLOSE:-}"; then
+    refuse "EXIT_ON_APP_CLOSE=true is not supported: every browser tab has its own MuseScore, and closing one ends only that tab's" \
+        "remove EXIT_ON_APP_CLOSE from the container's environment"
+fi
+if setting_is_true "${SELKIES_ENABLE_SHARING:-}"; then
+    refuse "SELKIES_ENABLE_SHARING=true is not supported: a page that opens another tab's MuseScore takes it over, so each MuseScore has one page" \
+        "remove SELKIES_ENABLE_SHARING from the container's environment"
+fi
+for variable in CUSTOM_PORT CUSTOM_HTTPS_PORT; do
+    if [[ -n "${!variable:-}" ]]; then
+        refuse "${variable} is not supported: the container serves HTTPS on port 3001 only" \
+            "remove ${variable} and choose the host port in the port mapping instead (MUSESCORE_PORT in .env)"
+    fi
+done
+for variable in SUBFOLDER SELKIES_SUBFOLDER; do
+    if [[ -n "${!variable:-}" && "${!variable}" != "/" ]]; then
+        refuse "${variable}=${!variable} is not supported: the container serves its pages from the root of its address" \
+            "remove ${variable}; give MuseScore Web an address of its own on your reverse proxy"
+    fi
+done
+
+# the login: the same variables the base image documents, resolved in the
+# order Selkies resolves them; there is no login without a password
+login_user="${SELKIES_BASIC_AUTH_USER:-${CUSTOM_USER:-abc}}"
+login_password="${SELKIES_BASIC_AUTH_PASSWORD:-${PASSWORD:-${PASSWD:-}}}"
+if [[ -z "${login_password}" && -n "${SELKIES_BASIC_AUTH_PASSWORD_FILE:-}" ]]; then
+    if [[ ! -r "${SELKIES_BASIC_AUTH_PASSWORD_FILE}" ]]; then
+        refuse "SELKIES_BASIC_AUTH_PASSWORD_FILE=${SELKIES_BASIC_AUTH_PASSWORD_FILE} cannot be read"
+    fi
+    login_password="$(< "${SELKIES_BASIC_AUTH_PASSWORD_FILE}")"
+fi
+if [[ -z "${login_password}" ]]; then
+    refuse "no login password is set: MuseScore Web always requires one" \
+        "set PASSWORD (MUSESCORE_PASSWORD in .env) or SELKIES_BASIC_AUTH_PASSWORD_FILE"
+fi
+if [[ "${login_user}" == *:* || "${login_user}" == *$'\n'* || -z "${login_user}" ]]; then
+    refuse "the login name '${login_user}' is not usable: it must be non-empty and contain no ':'" \
+        "set CUSTOM_USER (MUSESCORE_USER in .env) to another name"
+fi
+
+# runtime state of this container run: the proxy, the session manager and one
+# directory per MuseScore instance, all private to the application user and
+# empty at every start (instances never outlive the container)
+rm -rf /run/musescore-web
+install -d -m 0700 -o abc -g abc /run/musescore-web /run/musescore-web/instances /run/musescore-web/nginx
+password_hash="$(printf '%s' "${login_password}" | openssl passwd -6 -stdin)" \
+    || refuse "could not hash the login password with openssl"
+(
+    umask 077
+    printf '%s:%s\n' "${login_user}" "${password_hash}" > /run/musescore-web/htpasswd
+)
+chown abc:abc /run/musescore-web/htpasswd
+unset login_password password_hash
+
+# the HTTPS certificate: the user's own, or a self-signed one made on first
+# start. A lone certificate or key is a broken replacement, not a missing pair.
+ssl_dir="${HOME}/ssl"
+if [[ -e "${ssl_dir}/cert.pem" && ! -e "${ssl_dir}/cert.key" ]] || [[ ! -e "${ssl_dir}/cert.pem" && -e "${ssl_dir}/cert.key" ]]; then
+    refuse "${ssl_dir} holds only one of cert.pem and cert.key" \
+        "put both files of your certificate there, or remove both to have a self-signed one made"
+fi
+if [[ ! -e "${ssl_dir}/cert.pem" ]]; then
+    echo "[musescore-init] Creating a self-signed certificate in ${ssl_dir}"
+    s6-setuidgid abc mkdir -p "${ssl_dir}"
+    s6-setuidgid abc openssl req -x509 -nodes -days 3650 \
+        -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -subj "/CN=MuseScore Web" \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+        -keyout "${ssl_dir}/cert.key" -out "${ssl_dir}/cert.pem" 2> /dev/null \
+        || refuse "could not create a self-signed certificate in ${ssl_dir}"
+    chmod 0600 "${ssl_dir}/cert.key"
+fi
+if ! s6-setuidgid abc test -r "${ssl_dir}/cert.pem" || ! s6-setuidgid abc test -r "${ssl_dir}/cert.key"; then
+    refuse "the certificate in ${ssl_dir} is not readable by the application user (PUID=${PUID:-911})" \
+        "fix it on the host, for example: sudo chown ${PUID:-911}:${PGID:-911} config/ssl/cert.pem config/ssl/cert.key"
+fi
+
+# MuseScore's persistent profile (the seed of every instance and where its
+# workspaces, shortcuts and sign-in are written back), the per-instance data
+# and archived logs, and fonts shared by every instance
+for dir in \
+    "${HOME}/.local/share/MuseScore/MuseScore4" \
+    "${HOME}/.local/share/fonts" \
+    "${HOME}/.local/state/musescore-web/instances" \
+    "${HOME}/.local/state/musescore-web/logs"; do
+    s6-setuidgid abc mkdir -p "${dir}" || refuse "could not create ${dir} as the application user"
+done
 
 # default scores folder, seeded on first run only and never overwritten
 settings_dir="${HOME}/.config/MuseScore"

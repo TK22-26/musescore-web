@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:52:50 -0500
+Subject: [PATCH 01/16] feat(pcmflux): Say whether a frame is a bare quiet mark
+
+A consumer timing frames by their samples needs to tell the two-byte
+mark a header capture pushes where its sound pauses, which carries no
+samples, from a frame that does.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ crates/pcmflux/src/lib.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/crates/pcmflux/src/lib.rs b/crates/pcmflux/src/lib.rs
+index 74949752..02cfd5b2 100644
+--- a/crates/pcmflux/src/lib.rs
++++ b/crates/pcmflux/src/lib.rs
+@@ -628,6 +628,12 @@ impl AudioFrame {
+     pub fn channels(&self) -> u8 {
+         self.channels
+     }
++
++    /// Whether the frame is the bare `[0x01, WS_QUIET]` a header capture pushes where its
++    /// sound pauses: a mark at its `pts` that carries no samples.
++    pub fn is_quiet_mark(&self) -> bool {
++        self.data[..] == [0x01, WS_QUIET]
++    }
+ }
+ 
+ impl fmt::Debug for AudioFrame {

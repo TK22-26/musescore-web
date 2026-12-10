@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:59:52 -0500
+Subject: [PATCH 16/16] feat(web): Aim the A/V sync at the sound 15 ms behind
+ its picture
+
+ATSC IS-191 accepts a sound from 15 ms ahead of its picture to 45 ms
+behind it, leaning late as ITU-R BT.1359's thresholds of detectability
+do (45 ms ahead, 125 ms behind): a sound that comes early is the more
+noticeable error. The controller aimed at the two level, so with its
+10 ms deadband it could rest with the sound anywhere from 10 ms early to
+10 ms late, 5 ms from the window's early edge at worst, while what
+reaches the viewer varies about the medians it reads. A moment on the
+screen waits up to one refresh for the next capture, which no lag
+measured from a capture sees, and is shown at a refresh. In the three
+release runs with 0001-0014 that spread the bars about 12 ms either way
+of their median (the 10th percentile 10.9 to 13.7 ms below it, the 90th
+11.2 to 12.6 above) and put their median sound earlier against its
+picture than the sync's reading did: by about 3 ms before any hold, and
+by 4.3 to 6.4 ms with it, the hold's late timers (fixed in the commit
+before this) included. Both amd64 runs failed: their sync rested with
+the picture 2.8 and 3.7 ms late, inside its deadband, and a tenth of the
+bars came more than 15 ms early (the 10th percentile at 19.6 and 18.7
+ms). arm64 passed with 3 ms to spare.
+
+The controller now aims at the middle of the window, the sound
+SYNC_TARGET_MS (15) behind its picture: the offset it aims at is the
+level one plus the target, raised at once where the sound comes earlier
+than its aim by more than the deadband and lowered only once it has
+stayed later by more than that for a window, as before about level. The
+deadband then lets the sound run 5 to 25 ms late. With the release runs'
+own spreads and gaps, each run's bars would have come from 13 ms ahead
+of their picture at worst to 33 ms behind it, inside the window, where
+aimed level they reach 27 to 28 ms ahead. The cost is up to 15 ms more
+audio latency where the two were level, and 15 ms less picture hold
+where the sound was late: the release runs' compositor step, a sound 22
+to 30 ms late, now takes a hold of 8 to 15 ms. The ceilings keep their
+values; the hold's now brings a sound up to 65 ms late, past EBU R37's
+60, back to the target. The reading keeps its meaning (skewMs, the
+picture behind the sound, now aimed at -15), and the ceiling logs say
+how far from the target a bound ceiling leaves the sound. The av_sync
+setting's help says where the sync aims.
+
+The A/V sync audit's controller checks move to the target, and new
+ones check that it is the window's middle, that every release run's
+spread fits about it and not about 0, that a sound level with its
+picture is delayed by the target at once, and that the closed loop of
+the commit before settles with the sound shown within the deadband of
+the target. lint-web.sh (ESLint and tsc), the 16 web client audits
+musescore-web's CI runs, settings-doc --check, rustfmt and codespell
+pass on this tree; no browser has run it.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ crates/selkies/src/settings/table.rs    |   2 +-
+ docs/settings.md                        |   2 +-
+ tests/tools/av_sync_audit.ts            | 106 +++++++++++------
+ web/selkies-web-core/lib/av-sync.ts     | 151 +++++++++++++++---------
+ web/selkies-web-core/selkies-ws-core.ts |  18 ++-
+ 5 files changed, 178 insertions(+), 101 deletions(-)
+
+diff --git a/crates/selkies/src/settings/table.rs b/crates/selkies/src/settings/table.rs
+index 2353b968..81ebb484 100644
+--- a/crates/selkies/src/settings/table.rs
++++ b/crates/selkies/src/settings/table.rs
+@@ -527,7 +527,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
+         name: "av_sync",
+         kind: Kind::Bool,
+         default: "False",
+-        help: "Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds back whichever of the two would play first by as much as the other arrives later, its picture by a few display refreshes at most, so playback keeps time with what the screen shows at the cost of that much more audio or video latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself.",
++        help: "Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds back the sound or the picture so the sound plays 15 ms after its picture, the middle of the window broadcast practice accepts (ATSC IS-191), the picture by a few display refreshes at most, so playback keeps time with what the screen shows at the cost of that much more audio or video latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself.",
+         env_vars: &[],
+         allowed: &[],
+         value_range: None,
+diff --git a/docs/settings.md b/docs/settings.md
+index edc62cef..9baee188 100644
+--- a/docs/settings.md
++++ b/docs/settings.md
+@@ -68,7 +68,7 @@ Server-to-client audio and the microphone uplink.
+ | `--audio-frame-duration-ms`<br>`SELKIES_AUDIO_FRAME_DURATION_MS` | `10`<br>enum: one of `2.5`, `5`, `10`, `20`, `40`, `60` | Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent, and the client buffers a fixed number of frames) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value. |
+ | `--audio-redundancy`<br>`SELKIES_AUDIO_REDUNDANCY` | `true`<br>bool | Enable Opus RED (RFC 2198) audio redundancy to cut dropouts/concealment under packet loss. On by default; carries prior frames as redundancy on WebRTC (browsers de-RED natively, plain-opus fallback for peers that decline) and, on WebSocket, is gated on every client supporting it. |
+ | `--audio-redundancy-distance`<br>`SELKIES_AUDIO_REDUNDANCY_DISTANCE` | `2`<br>int, 0 to 4 | Number of prior Opus frames carried as RED redundancy when audio_redundancy is enabled (0-4; higher survives longer loss bursts at proportionally more bandwidth). |
+-| `--av-sync`<br>`SELKIES_AV_SYNC` | `false`<br>bool | Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds back whichever of the two would play first by as much as the other arrives later, its picture by a few display refreshes at most, so playback keeps time with what the screen shows at the cost of that much more audio or video latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself. |
++| `--av-sync`<br>`SELKIES_AV_SYNC` | `false`<br>bool | Keep sound in time with the picture on the WebSockets transport: the server sends each audio and video frame behind the instant it was captured, and the page holds back the sound or the picture so the sound plays 15 ms after its picture, the middle of the window broadcast practice accepts (ATSC IS-191), the picture by a few display refreshes at most, so playback keeps time with what the screen shows at the cost of that much more audio or video latency. Off, the two streams play as soon as each arrives. WebRTC lines the two up by itself. |
+ | `--backpressure-queue-size`<br>`SELKIES_BACKPRESSURE_QUEUE_SIZE` | `120`<br>int, 1 to 100000 | Audio capture broadcast queue depth in packets, clamped to 1-65536 and rounded up to a power of two; lagging receivers lose overwritten packets. Applies to WebSockets and WebRTC audio, not video. Higher values tolerate longer consumer stalls at the cost of latency. |
+ | `--microphone-enabled`<br>`SELKIES_MICROPHONE_ENABLED` | `false`<br>bool | Enable client-to-server microphone forwarding. |
+ 
+diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
+index 65b1c1de..800ec52a 100644
+--- a/tests/tools/av_sync_audit.ts
++++ b/tests/tools/av_sync_audit.ts
+@@ -13,14 +13,17 @@
+  * framing can break is refused with what broke it rather than guessed past,
+  * while a capture at or before the clock's origin hands the whole message back
+  * with the fault named and no capture. The
+- * controller raises its offset by the skew where the picture runs behind the
+- * sound, delaying the sound, holds it while the picture's lag jitters by a
+- * refresh either way and while its median moves by 3 ms either way, as the
+- * medians did between readings in the release tests, follows a median that
+- * steps by one refresh and stays there, and lowers it only once the sound has
+- * stayed behind by more than the deadband for a whole window: shedding the
+- * delay, and past 0 holding the picture back, as the release tests needed
+- * once the picture's presentation stepped down by a refresh. It decides
++ * controller aims the sound `SYNC_TARGET_MS` behind its picture, the middle
++ * of ATSC IS-191's window, where its deadband and each release run's spread
++ * of bars stay inside the window and a level aim would not. It raises
++ * its offset at once where the sound comes earlier than its aim, delaying the
++ * sound, holds it while the picture's lag jitters by a refresh either way and
++ * while its median moves by 3 ms either way, as the medians did between
++ * readings in the release tests, follows a median that steps by one refresh
++ * and stays there, and lowers it only once the sound has stayed later than
++ * its aim by more than the deadband for a whole window: shedding the delay,
++ * and past 0 holding the picture back, as the release tests needed once the
++ * picture's presentation stepped down by a refresh. It decides
+  * nothing short of lags on both sides, lets a hold on the picture go at once
+  * when the sound stops while a delay on the sound stays, stops at either
+  * ceiling and says which, and reads the sound's own lag, so a delay still
+@@ -39,14 +42,14 @@
+  * With the loop closed on a picture shown at refreshes, off timers that run
+  * late, the sync's skew is the one shown, where a lag less each frame's whole
+  * wait reads the picture sooner than it is shown, and the hold settles with
+- * the sound within the deadband of level with its picture.
++ * the sound within the deadband of its aim.
+  *
+  * Prints one PASS/FAIL line per check and exits non-zero if any failed.
+  * @module
+  */
+ import {
+   AvSyncController, OutputClock, SYNC_DEADBAND_MS, SYNC_LOWER_AFTER_MS, SYNC_MAX_DELAY_MS, SYNC_MAX_HOLD_MS, SYNC_MIN_SAMPLES,
+-  median, unwrapTimedMedia,
++  SYNC_TARGET_MS, median, unwrapTimedMedia,
+ } from '../../web/selkies-web-core/lib/av-sync.ts';
+ import type { AvSyncReading } from '../../web/selkies-web-core/lib/av-sync.ts';
+ import { createPictureHold } from '../../web/selkies-web-core/lib/picture-hold.ts';
+@@ -113,6 +116,7 @@ check('the median of an even count is the mean of its middle two', median([4, 1,
+ // server's clock and the page's, which only their difference cancels.
+ const OFFSET = 1_700_000_000_000;
+ const FRAME = 1000 / 60;
++const TARGET = SYNC_TARGET_MS;
+ let now = 0;
+ /**
+  * Feeds `ms` of lags: a frame every 1/60 s whose lag `videoLag(i)` gives, and
+@@ -136,9 +140,9 @@ const c = new AvSyncController();
+ let r = run(c, 300, () => 80, 20);
+ check('short of lags on a side, nothing is decided', last(r).neededMs === null && c.delayMs === 0 && c.holdMs === 0, last(r));
+ r = run(c, 2000, () => 80, 20);
+-check('a picture 60 ms behind its sound raises the delay by the skew', Math.abs(c.delayMs - 60) < 1e-9 && c.holdMs === 0
+-  && last(r).capped === null, last(r));
+-check('the reading says the picture caught up', Math.abs(last(r).skewMs ?? NaN) < 1e-9, last(r));
++check(`a picture 60 ms behind its sound raises the delay by that and the ${TARGET} ms the sync aims the sound behind it`,
++  Math.abs(c.delayMs - (60 + TARGET)) < 1e-9 && c.holdMs === 0 && last(r).capped === null, last(r));
++check('the reading says the sound now comes that much behind its picture', Math.abs((last(r).skewMs ?? NaN) + TARGET) < 1e-9, last(r));
+ 
+ // The picture's lag jitters by a refresh either way of 110 ms, and its median
+ // moves by 3 ms either way: the delay stays. Its median then steps by one
+@@ -164,34 +168,40 @@ r = run(c, 2000, () => 30, 20);
+ const early = r.filter((x) => x.delayMs !== raised).length;
+ check(`a picture ahead of its sound lowers nothing within ${SYNC_LOWER_AFTER_MS} ms`, early === 0, r.map((x) => x.delayMs));
+ r = run(c, 3000, () => 30, 20);
+-check('it lowers the delay once the picture has stayed ahead a window', Math.abs(c.delayMs - 10) < 1e-9, last(r));
++check('it lowers the delay once the picture has stayed ahead a window', Math.abs(c.delayMs - (10 + TARGET)) < 1e-9, last(r));
+ r = run(c, 1500, () => 0, 20);
+ check('a picture that gets ahead of its sound with a delay held lowers nothing within the window either',
+-  r.every((x) => Math.abs(x.delayMs - 10) < 1e-9 && x.holdMs === 0), r.map((x) => [x.delayMs, x.holdMs]));
++  r.every((x) => Math.abs(x.delayMs - (10 + TARGET)) < 1e-9 && x.holdMs === 0), r.map((x) => [x.delayMs, x.holdMs]));
+ r = run(c, 3500, () => 0, 20);
+-check('then it sheds the delay and holds the picture back by the rest, the one offset crossing 0',
+-  c.delayMs === 0 && Math.abs(c.holdMs - 20) < 1e-9 && Math.abs(last(r).skewMs ?? NaN) < 1e-9, last(r));
++check('then it sheds the delay and holds the picture back by what the target leaves, the one offset crossing 0',
++  c.delayMs === 0 && Math.abs(c.holdMs - (20 - TARGET)) < 1e-9 && Math.abs((last(r).skewMs ?? NaN) + TARGET) < 1e-9, last(r));
+ r = run(c, 5000, () => 5, 20);
+-check('a sound that comes back within the deadband leaves the hold where it is', Math.abs(c.holdMs - 20) < 1e-9
+-  && r.every((x) => Math.abs(x.holdMs - 20) < 1e-9 && x.delayMs === 0), r.map((x) => x.holdMs));
++check('a sound that comes back within the deadband of the target leaves the hold where it is',
++  Math.abs(c.holdMs - (20 - TARGET)) < 1e-9 && r.every((x) => Math.abs(x.holdMs - (20 - TARGET)) < 1e-9 && x.delayMs === 0),
++  r.map((x) => x.holdMs));
+ r = run(c, 1500, () => 40, 20);
+ check('a picture that falls behind again lets go of the hold once its median moves, and delays the sound by the rest',
+-  c.holdMs === 0 && Math.abs(c.delayMs - 20) < 1e-9, last(r));
++  c.holdMs === 0 && Math.abs(c.delayMs - (20 + TARGET)) < 1e-9, last(r));
+ 
+ // The release tests: the picture's presentation steps down by a refresh at
+ // some moment and stays there, its lag with it. Before the step the sound is
+-// 2 ms behind its picture, after it 2 ms plus a refresh: the picture is held
+-// back by that, once the sound has stayed behind for a window.
++// 2 ms behind its picture, and is delayed by the rest of the target; after it
++// the sound is 2 ms plus a refresh behind, past the target by more than the
++// deadband, and the delay goes, the picture held back by what is left, once
++// the sound has stayed late for a window.
+ const step = new AvSyncController();
+ r = run(step, 10_000, jittered(78), 80);
+-check('a sound 2 ms behind its picture holds nothing either way', step.delayMs === 0 && step.holdMs === 0
+-  && r.every((x) => x.delayMs === 0 && x.holdMs === 0), last(r));
++check('a sound 2 ms behind its picture is delayed by the rest of the target, at once',
++  Math.abs(step.delayMs - (TARGET - 2)) < 1e-9 && step.holdMs === 0 && r.filter((x) => x.delayMs !== step.delayMs).length <= 2,
++  last(r));
++const aimedDelay = step.delayMs;
+ r = run(step, 1500, jittered(78 - FRAME), 80);
+-check(`a picture whose presentation steps down by a refresh holds nothing back within ${SYNC_LOWER_AFTER_MS} ms`,
+-  r.every((x) => x.holdMs === 0 && x.delayMs === 0), r.map((x) => x.skewMs));
++check(`a picture whose presentation steps down by a refresh moves nothing within ${SYNC_LOWER_AFTER_MS} ms`,
++  r.every((x) => x.holdMs === 0 && x.delayMs === aimedDelay), r.map((x) => x.skewMs));
+ r = run(step, 3000, jittered(78 - FRAME), 80);
+-check('then it holds the picture back by what the sound is behind', Math.abs(step.holdMs - (2 + FRAME)) < 1e-3
+-  && step.delayMs === 0 && Math.abs(last(r).skewMs ?? NaN) < 1e-3 && last(r).capped === null, last(r));
++check('then it sheds the delay and holds the picture back by what the sound is behind past the target',
++  Math.abs(step.holdMs - (2 + FRAME - TARGET)) < 1e-3 && step.delayMs === 0 && Math.abs((last(r).skewMs ?? NaN) + TARGET) < 1e-3
++  && last(r).capped === null, last(r));
+ const holding = step.holdMs;
+ r = [...run(step, 3000, jittered(78 - FRAME + 3), 80), ...run(step, 3000, jittered(78 - FRAME - 3), 80)];
+ check('which 3 ms of variation either way leaves where it is', r.every((x) => x.holdMs === holding), r.map((x) => x.holdMs));
+@@ -201,9 +211,9 @@ r = run(step, 3000, () => 0, 100);
+ check(`a sound past the hold's ceiling holds the picture at ${SYNC_MAX_HOLD_MS} ms and says which ceiling binds`,
+   step.holdMs === SYNC_MAX_HOLD_MS && step.delayMs === 0 && last(r).capped === 'hold'
+   && Math.abs((last(r).skewMs ?? NaN) + (100 - SYNC_MAX_HOLD_MS)) < 1e-9, last(r));
+-r = run(step, 3000, () => 55, 100);
++r = run(step, 3000, () => 40, 100);
+ check('within the deadband of the ceiling it holds there, the ceiling no longer binding',
+-  step.holdMs === SYNC_MAX_HOLD_MS && last(r).capped === null && Math.abs((last(r).skewMs ?? NaN) - 5) < 1e-9, last(r));
++  step.holdMs === SYNC_MAX_HOLD_MS && last(r).capped === null && Math.abs((last(r).skewMs ?? NaN) + 10) < 1e-9, last(r));
+ 
+ // The sound stops: nothing is heard, so a hold on the picture only costs every
+ // click and key its latency, and goes at once. A delay on the sound stays
+@@ -234,9 +244,9 @@ check('a delay on the sound stays where it is while the sound is stopped', delay
+ r = run(c, 3000, () => 300, 20);
+ check(`a picture past the ceiling holds the delay at ${SYNC_MAX_DELAY_MS} ms and says which ceiling binds`,
+   c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped === 'delay' && (last(r).skewMs ?? 0) > 0, last(r));
+-r = run(c, 3000, () => 165, 20);
++r = run(c, 3000, () => 150, 20);
+ check('within the deadband below the ceiling it holds there, the ceiling no longer binding',
+-  c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped === null && Math.abs((last(r).skewMs ?? NaN) + 5) < 1e-9, last(r));
++  c.delayMs === SYNC_MAX_DELAY_MS && last(r).capped === null && Math.abs((last(r).skewMs ?? NaN) + 20) < 1e-9, last(r));
+ 
+ // The sound's own lag decides: a packet measured while 40 ms of delay was held
+ // is handed over without it, so the delay settles once rather than climbing.
+@@ -247,7 +257,7 @@ for (; now < end; now += 10) {
+   if (now % 50 < 10) for (let k = 0; k < 3; k++) d.noteVideo(now, OFFSET + 60);
+   if (now % 500 === 0) d.update(now);
+ }
+-check('a held delay is not counted twice', Math.abs(d.delayMs - 40) < 1e-9, d.reading);
++check('a held delay is not counted twice', Math.abs(d.delayMs - (40 + TARGET)) < 1e-9, d.reading);
+ 
+ // The window: lags older than it are gone, so stale ones never decide.
+ const w = new AvSyncController();
+@@ -470,9 +480,35 @@ check('the sync\'s skew is the one shown: the shown picture\'s median lag less t
+   { reading: loopReading.skewMs, shown: shownSkew });
+ check('while a lag less the whole wait would read the picture at least the timers\' 2 ms sooner than it is shown',
+   wholeWaitSkew <= shownSkew - 2, { wholeWait: wholeWaitSkew, shown: shownSkew });
+-check('and the hold settles with the sound shown within the deadband of level with its picture',
+-  Math.abs(shownSkew) <= SYNC_DEADBAND_MS && loopHolds.filter(([t]) => t > lastChange).length >= 10,
++check(`and the hold settles with the sound shown within the deadband of the ${TARGET} ms it is aimed behind its picture`,
++  Math.abs(-shownSkew - TARGET) <= SYNC_DEADBAND_MS && loopHolds.filter(([t]) => t > lastChange).length >= 10,
+   { soundLate: -shownSkew, holds: loopHolds.map(([, ms]) => ms) });
+ 
++// The target: the middle of ATSC IS-191's window, the sound from 15 ms ahead
++// of its picture to 45 ms behind, which leans late as ITU-R BT.1359's
++// thresholds of detectability do (45 ms ahead, 125 ms behind). Each release
++// run's bars, about their median: the 10th percentile below it, the 90th
++// above, and how much earlier against its picture the median put the sound
++// than the sync's reading did with the hold on. Aimed at the target, with the
++// deadband either side, every run's bars stay inside the window; aimed at 0,
++// they would not.
++const ATSC_AHEAD_MS = 15;
++const ATSC_BEHIND_MS = 45;
++const RELEASE_RUNS = [
++  { run: 'amd64 48379064197', below: 13.7, above: 12.6, earlier: 4.3 },
++  { run: 'amd64 48385260725', below: 10.9, above: 11.6, earlier: 6.3 },
++  { run: 'arm64 48379064197', below: 11.9, above: 11.2, earlier: 6.4 },
++];
++const reach = (aim: number): [string, number, number][] => RELEASE_RUNS.map(({ run, below, above, earlier }) =>
++  [run, aim - SYNC_DEADBAND_MS - earlier - below, aim + SYNC_DEADBAND_MS - earlier + above]);
++check(`the target is the middle of ATSC IS-191's window (${TARGET} ms behind)`, TARGET === (ATSC_BEHIND_MS - ATSC_AHEAD_MS) / 2);
++check("aimed there, the deadband and each release run's spread keep the bars inside the window, and aimed at 0 they would not",
++  reach(TARGET).every(([, early, late]) => early >= -ATSC_AHEAD_MS && late <= ATSC_BEHIND_MS)
++  && reach(0).some(([, early]) => early < -ATSC_AHEAD_MS), { aimed: reach(TARGET), atZero: reach(0) });
++const level = new AvSyncController();
++r = run(level, 2500, () => 50, 50);
++check('a sound level with its picture is delayed by the target at once, the reading\'s skew at minus it',
++  Math.abs(level.delayMs - TARGET) < 1e-9 && Math.abs((last(r).skewMs ?? NaN) + TARGET) < 1e-9, last(r));
++
+ console.log(`[av-sync] ${passed} passed, ${failed} failed`);
+ process.exit(failed ? 1 : 0);
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+index 87ff749a..7a695ba2 100644
+--- a/web/selkies-web-core/lib/av-sync.ts
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -5,9 +5,9 @@
+  */
+ 
+ /**
+- * Opt-in audio and video sync for the WebSockets transport: whichever of the
+- * sound and the picture would leave the page first is held back just enough
+- * to leave it together with the other.
++ * Opt-in audio and video sync for the WebSockets transport: the sound or the
++ * picture is held back just enough that the sound leaves the page
++ * `SYNC_TARGET_MS` after its picture, the middle of what viewers accept.
+  *
+  * Selkies plays each stream the moment it can, and neither waits on the other.
+  * Where the server's video encode falls behind, the picture then reaches the
+@@ -89,7 +89,7 @@
+  * decided as `window.selkiesAvSync` (`AvSyncDiagnostics`), and while a
+  * dashboard has its stats open each sample carries the delay held, the hold
+  * on the picture and the skew left (`av_sync_ms`, `av_hold_ms`,
+- * `av_skew_ms`).
++ * `av_skew_ms`), which the sync aims at the sound `SYNC_TARGET_MS` behind.
+  * @module
+  */
+ import { fitLine } from './line-fit.ts';
+@@ -168,19 +168,43 @@ export const SYNC_WINDOW_MS = 2000;
+ export const SYNC_MIN_SAMPLES = 10;
+ 
+ /**
+- * How far, in ms, the needed offset may stray from the one held before the
+- * held one follows it. In the release tests the controller's medians varied
+- * by about 3 ms either way from one reading to the next, while the picture's
+- * presentation moved by one display refresh (16.7 ms at 60 Hz) and stayed
+- * there: Chrome expects a `<video>` frame on the screen a moving average of
+- * its compositor's receive-to-present time after the frame is submitted, and
+- * that average stepped down by a refresh at some moment 10 to 30 s into
+- * playback, taking the picture's median lag down by 18 to 22 ms for good,
+- * all of it between the decoder's output and the expected display time. A
+- * frame also reaches the screen only at a refresh, so a lag can move in such
++ * Where the sync aims the sound, in ms behind its picture as both leave the
++ * page: the middle of the window ATSC IS-191 accepts, from the sound 15 ms
++ * ahead of its picture to 45 ms behind it. The window leans late because a
++ * sound ahead of its picture is noticed sooner: ITU-R BT.1359 puts the
++ * thresholds of detectability at 45 ms ahead and 125 ms behind. Aiming at the
++ * middle leaves room either way for what the controller does not hold: the
++ * `SYNC_DEADBAND_MS` it lets the sound stray by, and how each moment on the
++ * screen varies about the medians it decides on. A moment on the screen waits
++ * up to one refresh for the next capture, which no lag measured from a capture
++ * sees, and is shown at a refresh. In three release runs that spread the bars'
++ * sound about 12 ms either way of their median (the 10th percentile 10.9 to
++ * 13.7 ms below it, the 90th 11.2 to 12.6 above), and put their median sound
++ * earlier against its picture than the sync's reading did: by about 3 ms
++ * before any hold (2.8 and 3.1 on amd64), and by 4.3 to 6.4 ms with the hold
++ * on, its late timers included (lib/picture-hold.ts). Aimed at 0, a sync
++ * resting within its deadband put a tenth of the bars more than 15 ms early on
++ * amd64 (the 10th percentile 19.6 and 18.7 ms ahead). Aimed at 15, each run's
++ * bars would have come from 13 ms ahead of their picture at worst to 33 ms
++ * behind it, inside the window.
++ */
++export const SYNC_TARGET_MS = 15;
++
++/**
++ * How far, in ms, the sound may stray from `SYNC_TARGET_MS` behind its picture
++ * before the offset follows it. In the release tests the controller's medians
++ * varied by about 3 ms either way from one reading to the next, while the
++ * picture's presentation moved by one display refresh (16.7 ms at 60 Hz) and
++ * stayed there: Chrome expects a `<video>` frame on the screen a moving
++ * average of its compositor's receive-to-present time after the frame is
++ * submitted, and that average stepped down by a refresh at some moment 10 to
++ * 30 s into playback, taking the picture's median lag down by 18 to 22 ms for
++ * good, all of it between the decoder's output and the expected display time.
++ * A frame also reaches the screen only at a refresh, so a lag can move in such
+  * steps with no change in the stream at all. Ten is past the medians' own
+  * variation and below one refresh, so such a move is followed and the
+- * variation is not. It is well inside what viewers tolerate: EBU R37 allows a
++ * variation is not. About the target it lets the sound run from 5 ms to 25 ms
++ * behind its picture, well inside what viewers tolerate: EBU R37 allows a
+  * sound 40 ms ahead of its picture or 60 ms behind it, and ITU-R BT.1359 puts
+  * the threshold of detectability at 45 ms ahead and 125 ms behind.
+  */
+@@ -197,24 +221,26 @@ export const SYNC_DEADBAND_MS = 10;
+ export const SYNC_MAX_DELAY_MS = 150;
+ 
+ /**
+- * The most, in ms, the sync holds the picture back. Three refreshes at 60 Hz,
+- * a little over twice the largest hold the release tests needed (22 ms, the
+- * sound behind a picture whose presentation had stepped down by a refresh).
+- * Holding the picture delays everything on the screen, the answer to every
+- * click and key with it, so the hold stays small; where the needed one is
+- * past it, the hold stays at it and the reading says so (`capped`).
++ * The most, in ms, the sync holds the picture back: three refreshes at 60 Hz,
++ * enough to bring a sound up to 65 ms behind its picture, past the 60 ms EBU
++ * R37 allows, back to `SYNC_TARGET_MS`. The release tests needed 7 ms of it:
++ * their sound ran 22 ms behind a picture whose presentation had stepped down
++ * by a refresh. Holding the picture delays everything on the screen, the
++ * answer to every click and key with it, so the hold stays small; where the
++ * needed one is past it, the hold stays at it and the reading says so
++ * (`capped`).
+  */
+ export const SYNC_MAX_HOLD_MS = 50;
+ 
+ /**
+- * How long, in ms, the sound must stay behind the picture by more than the
+- * deadband before the offset comes down, shedding delay from the sound or
+- * holding the picture back further: one window, so that every lag the
+- * decision reads postdates the change. The offset goes up at once, since a
+- * sound ahead of its picture is what viewers notice first and a hold on the
+- * picture costs every click and key its latency, and comes down only once the
+- * sound has proved later, since a sound behind its picture by a little more
+- * than the deadband for a window is still well within the 60 ms EBU R37
++ * How long, in ms, the sound must stay later than `SYNC_TARGET_MS` behind its
++ * picture by more than the deadband before the offset comes down, shedding
++ * delay from the sound or holding the picture back further: one window, so
++ * that every lag the decision reads postdates the change. The offset goes up
++ * at once, since a sound ahead of its picture is what viewers notice first and
++ * a hold on the picture costs every click and key its latency, and comes down
++ * only once the sound has proved later, since a sound a little more than 25 ms
++ * behind its picture for a window is still well within the 60 ms EBU R37
+  * allows.
+  */
+ export const SYNC_LOWER_AFTER_MS = SYNC_WINDOW_MS;
+@@ -226,13 +252,18 @@ export interface AvSyncReading {
+   /** How long each timed video frame is held before it is decoded, in ms (lib/picture-hold.ts); 0 while the sound is delayed instead. */
+   holdMs: number;
+   /**
+-   * The offset the lags call for: the picture's own median lag less the
+-   * sound's own, a delay for the sound where positive and a hold for the
+-   * picture by its magnitude where negative; null short of `SYNC_MIN_SAMPLES`
+-   * on either side.
++   * The offset that would put the two level: the picture's own median lag
++   * less the sound's own, a delay for the sound where positive and a hold
++   * for the picture by its magnitude where negative; null short of
++   * `SYNC_MIN_SAMPLES` on either side. The sync aims at `SYNC_TARGET_MS`
++   * more than it.
+    */
+   neededMs: number | null;
+-  /** How far the picture is behind the sound as both now leave the page, `neededMs` less the offset held (`delayMs - holdMs`): positive where the picture is later. */
++  /**
++   * How far the picture is behind the sound as both now leave the page,
++   * `neededMs` less the offset held (`delayMs - holdMs`): positive where the
++   * picture is later. The sync aims it at `-SYNC_TARGET_MS`.
++   */
+   skewMs: number | null;
+   /** The picture's own median lag in the window, without the hold, in ms, offset by the unknown distance between the two clocks. */
+   videoLagMs: number | null;
+@@ -242,9 +273,9 @@ export interface AvSyncReading {
+   audioSamples: number;
+   /**
+    * Which ceiling binds, if one does: `delay` where the sound is held back by
+-   * `SYNC_MAX_DELAY_MS` and the picture stays behind it by the rest, `hold`
+-   * where the picture is held back by `SYNC_MAX_HOLD_MS` and the sound stays
+-   * behind it by the rest; null where neither does.
++   * `SYNC_MAX_DELAY_MS` and still comes earlier than the sync aims it, `hold`
++   * where the picture is held back by `SYNC_MAX_HOLD_MS` and the sound still
++   * comes later; null where neither does.
+    */
+   capped: 'delay' | 'hold' | null;
+ }
+@@ -275,21 +306,23 @@ type Lag = [at: number, lag: number];
+  * The decision compares the medians of the window's own lags: the picture's
+  * (each frame's lag as shown less the hold the sync gave that very frame) and
+  * the sound's (each packet's measured lag less the delay held when it was
+- * measured). Their difference is the offset needed; less the offset held, it
+- * is the skew, how far the picture is behind the sound as both now leave the
+- * page. A skew past `SYNC_DEADBAND_MS` raises the offset to the needed one at
+- * once (more delay on the sound, or less hold on the picture); a skew below
+- * `-SYNC_DEADBAND_MS` for `SYNC_LOWER_AFTER_MS` lowers it to the needed one
+- * (less delay on the sound, or more hold on the picture). Either way the
+- * offset stays between `-SYNC_MAX_HOLD_MS` and `SYNC_MAX_DELAY_MS`, and one
+- * held at either end while the needed one lies past it is reported as
+- * `capped`, naming the end. Reading the streams' own lags, rather than the
+- * lags they leave at, decides on what the streams do and not on how far the
+- * worklet or the hold has got with the last offset they were handed, so a
+- * change still taking effect is never counted twice. Only what the sync
+- * itself added comes off: whatever else a held frame met on its way to the
+- * screen stays in its lag, so the skew is the one shown, and the loop closes
+- * on it.
++ * measured). Their difference is the offset that would put the two level; less
++ * the offset held, it is the skew, how far the picture is behind the sound as
++ * both now leave the page, and the sync aims the skew at `-SYNC_TARGET_MS`,
++ * the offset at the level one plus `SYNC_TARGET_MS`. Where the sound comes
++ * earlier than that by more than `SYNC_DEADBAND_MS`, the offset goes up to the
++ * aimed one at once (more delay on the sound, or less hold on the picture);
++ * where it comes later by more than that for `SYNC_LOWER_AFTER_MS`, the offset
++ * comes down to it (less delay on the sound, or more hold on the picture).
++ * Either way the offset stays between `-SYNC_MAX_HOLD_MS` and
++ * `SYNC_MAX_DELAY_MS`, and one held at either end while the aimed one lies
++ * past it is reported as `capped`, naming the end. Reading the streams' own
++ * lags, rather than the lags they leave at, decides on what the streams do and
++ * not on how far the worklet or the hold has got with the last offset they
++ * were handed, so a change still taking effect is never counted twice. Only
++ * what the sync itself added comes off: whatever else a held frame met on its
++ * way to the screen stays in its lag, so the skew is the one shown, and the
++ * loop closes on it.
+  *
+  * With too few of the sound's lags nothing is heard, and a hold on the
+  * picture is let go at once: it would cost every click and key its latency
+@@ -360,12 +393,14 @@ export class AvSyncController {
+     const videoLag = median(this._video.map(([, lag]) => lag));
+     const audioLag = median(this._audio.map(([, lag]) => lag));
+     const needed = videoLag - audioLag;
+-    const skew = needed - this._offset;
+-    const wanted = Math.min(SYNC_MAX_DELAY_MS, Math.max(-SYNC_MAX_HOLD_MS, needed));
+-    if (skew > SYNC_DEADBAND_MS) {
++    const aimed = needed + SYNC_TARGET_MS;
++    // How much earlier the sound comes than the sync aims it.
++    const early = aimed - this._offset;
++    const wanted = Math.min(SYNC_MAX_DELAY_MS, Math.max(-SYNC_MAX_HOLD_MS, aimed));
++    if (early > SYNC_DEADBAND_MS) {
+       this._offset = wanted;
+       this._lowerSince = null;
+-    } else if (skew < -SYNC_DEADBAND_MS) {
++    } else if (early < -SYNC_DEADBAND_MS) {
+       if (this._lowerSince === null) this._lowerSince = now;
+       if (now - this._lowerSince >= SYNC_LOWER_AFTER_MS) {
+         this._offset = wanted;
+@@ -374,8 +409,8 @@ export class AvSyncController {
+     } else {
+       this._lowerSince = null;
+     }
+-    const capped = this._offset === SYNC_MAX_DELAY_MS && needed > SYNC_MAX_DELAY_MS ? 'delay'
+-      : this._offset === -SYNC_MAX_HOLD_MS && needed < -SYNC_MAX_HOLD_MS ? 'hold' : null;
++    const capped = this._offset === SYNC_MAX_DELAY_MS && aimed > SYNC_MAX_DELAY_MS ? 'delay'
++      : this._offset === -SYNC_MAX_HOLD_MS && aimed < -SYNC_MAX_HOLD_MS ? 'hold' : null;
+     this._reading = {
+       delayMs: this.delayMs, holdMs: this.holdMs, neededMs: needed, skewMs: needed - this._offset, videoLagMs: videoLag,
+       audioLagMs: audioLag, videoSamples: this._video.length, audioSamples: this._audio.length, capped,
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index d75d4cfa..71e20b3b 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -166,7 +166,7 @@ import { createStripeClock } from './lib/stripe-clock.ts';
+ import { createChunkStamp } from './lib/chunk-stamp.ts';
+ import { createFrameFit } from './lib/fit-frame.ts';
+ import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
+-import { AvSyncController, OutputClock, OUTPUT_STAMP_MS, SYNC_MAX_DELAY_MS, SYNC_MAX_HOLD_MS, unwrapTimedMedia } from './lib/av-sync.ts';
++import { AvSyncController, OutputClock, OUTPUT_STAMP_MS, SYNC_MAX_DELAY_MS, SYNC_MAX_HOLD_MS, SYNC_TARGET_MS, unwrapTimedMedia } from './lib/av-sync.ts';
+ import { createPictureHold } from './lib/picture-hold.ts';
+ import type { PictureHold } from './lib/picture-hold.ts';
+ import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
+@@ -1551,7 +1551,7 @@ function noteTimedMedia(): void {
+   tellPictureHold();
+   followVideo();
+   publishAvSync();
+-  console.info(`[Selkies] A/V sync on: the sound is held back to the picture, by at most ${SYNC_MAX_DELAY_MS} ms, or the picture to the sound, by at most ${SYNC_MAX_HOLD_MS} ms.`);
++  console.info(`[Selkies] A/V sync on: the sound is aimed ${SYNC_TARGET_MS} ms behind the picture, held back by at most ${SYNC_MAX_DELAY_MS} ms, or the picture by at most ${SYNC_MAX_HOLD_MS} ms.`);
+ }
+ 
+ /** Ends the sync with its connection: the worklet sheds the delay it holds, the picture is held no more, and nothing more is measured. */
+@@ -1664,10 +1664,16 @@ function updateAvSync(): void {
+   if (reading.capped !== avSync.capped) {
+     const was = avSync.capped;
+     avSync.capped = reading.capped;
+-    if (reading.capped === 'delay') {
+-      console.warn(`[Selkies] A/V sync: the picture runs ${Math.round(reading.neededMs!)} ms behind the sound; holding the sound back by the most allowed, ${SYNC_MAX_DELAY_MS} ms, the picture stays ${Math.round(reading.skewMs!)} ms behind.`);
+-    } else if (reading.capped === 'hold') {
+-      console.warn(`[Selkies] A/V sync: the sound runs ${Math.round(-reading.neededMs!)} ms behind the picture; holding the picture back by the most allowed, ${SYNC_MAX_HOLD_MS} ms, the sound stays ${Math.round(-reading.skewMs!)} ms behind.`);
++    if (reading.capped !== null) {
++      // A ceiling binds only on a reading that decided, so its lags are known.
++      // How much sooner the sound comes than the sync aims it: what the
++      // ceiling leaves.
++      const early = reading.skewMs! + SYNC_TARGET_MS;
++      if (reading.capped === 'delay') {
++        console.warn(`[Selkies] A/V sync: the picture runs ${Math.round(reading.neededMs!)} ms behind the sound; holding the sound back by the most allowed, ${SYNC_MAX_DELAY_MS} ms, the sound comes ${Math.round(early)} ms sooner than the ${SYNC_TARGET_MS} ms behind the picture it is aimed at.`);
++      } else {
++        console.warn(`[Selkies] A/V sync: the sound runs ${Math.round(-reading.neededMs!)} ms behind the picture; holding the picture back by the most allowed, ${SYNC_MAX_HOLD_MS} ms, the sound comes ${Math.round(-early)} ms later than the ${SYNC_TARGET_MS} ms behind the picture it is aimed at.`);
++      }
+     } else if (was === 'delay') {
+       console.info('[Selkies] A/V sync: the picture is back within the delay the sound may be held by.');
+     } else {

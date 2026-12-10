@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Start one MuseScore instance: its own Selkies session (X display, sound
+# server, buses, printer) on a Unix socket, behind the front proxy at /s/<id>/.
+#
+# Started by the session manager (musescore-web-sessiond) as the application
+# user, with the container environment plus MSW_INSTANCE_ID and
+# MSW_INSTANCE_DIR. This is the only place the Selkies command line is written.
+# It follows the base image's svc-selkies/run, whose reviewed content the image
+# build pins by hash (reviewed_launch in the Dockerfile), with these differences:
+#   - a Unix socket instead of TCP ports: no port, no HTTPS and no login of its
+#     own, because the front proxy terminates HTTPS and the login;
+#   - the instance's own runtime directory, CUPS socket and print spool
+#     instead of the container-wide ones (the session makes its own
+#     Xauthority, buses and sound server in that runtime directory);
+#   - no DISPLAY, which the session would otherwise try first: Xvfb takes the
+#     first free display;
+#   - the web client with the tab guard (/usr/share/musescore-web/client).
+# Before the session it starts the instance's MIDI sequencer, seqd (src/seqemu/README.md), which
+# MuseScore reads browser MIDI from.
+set -euo pipefail
+
+die() {
+    echo "musescore-web-instance: $*" >&2
+    exit 1
+}
+
+[[ $# -eq 1 ]] || die "usage: musescore-web-instance <instance id>"
+readonly ID="$1"
+[[ "${ID}" =~ ^[0-9a-f]{32}$ ]] || die "invalid instance id '${ID}'"
+readonly DIR="/run/musescore-web/instances/${ID}"
+[[ "${MSW_INSTANCE_ID:-}" == "${ID}" ]] || die "MSW_INSTANCE_ID is '${MSW_INSTANCE_ID:-}', expected ${ID}"
+[[ "${MSW_INSTANCE_DIR:-}" == "${DIR}" ]] || die "MSW_INSTANCE_DIR is '${MSW_INSTANCE_DIR:-}', expected ${DIR}"
+for sub in "" xdg tmp print seqemu; do
+    [[ -d "${DIR}/${sub}" ]] || die "${DIR}/${sub} is missing; the session manager creates it before starting an instance"
+done
+
+# Everything the session prints goes to the container log, each line marked
+# with the instance, and to the instance's own log, where the manager reads why
+# a start failed. Not through the manager: the session must outlive a manager
+# restart, and a pipe to a restarted manager would be broken. Each line has to pass at once: GNU sed
+# -u reads and writes line by line (Debian's awk, mawk, reads a pipe in blocks of several kilobytes,
+# and would hold every line back until a block is full).
+exec > >(exec sed -u "s/^/[msw ${ID:0:8}] /" | tee -a "${DIR}/instance.log") 2>&1
+
+# The instance's MIDI sequencer: MuseScore's /dev/snd/seq (start-musescore preloads libseqemu.so),
+# fed by the pages through the session manager (sessiond/midi.py). It is up before the session
+# starts, so before MuseScore. It stays in this process group, so the group's SIGTERM at a stop ends
+# it with the rest, and it is restarted if it stops while the instance runs; one that stops within
+# SEQD_STEADY_SECONDS of its start is not, so that a seqd that cannot run does not loop.
+readonly SEQD=/usr/local/lib/musescore-web/seqemu/seqd
+readonly SEQD_DIR="${DIR}/seqemu"
+readonly SEQD_STEADY_SECONDS=10
+supervise_seqd() {
+    local started status
+    while :; do
+        started=${SECONDS}
+        status=0
+        "${SEQD}" "${SEQD_DIR}" || status=$?
+        if (( status == 0 )); then
+            return 0  # it was told to stop
+        fi
+        if (( SECONDS - started < SEQD_STEADY_SECONDS )); then
+            echo "seqd stopped (status ${status}) within ${SEQD_STEADY_SECONDS}s of its start;" \
+                "browser MIDI no longer reaches this instance's MuseScore"
+            return 1
+        fi
+        echo "seqd stopped (status ${status}); starting it again"
+    done
+}
+supervise_seqd &
+readonly SEQD_SUPERVISOR=$!
+for (( wait = 0; wait < 100; wait++ )); do
+    [[ -S "${SEQD_DIR}/control.sock" && -S "${SEQD_DIR}/feeder.sock" ]] && break
+    kill -0 "${SEQD_SUPERVISOR}" 2>/dev/null || die "seqd did not start (its error is above)"
+    sleep 0.05
+done
+[[ -S "${SEQD_DIR}/control.sock" && -S "${SEQD_DIR}/feeder.sock" ]] || die "seqd did not open its sockets within 5s"
+
+# interposers are for session apps, keep them out of the server and drop by
+# value (as svc-selkies/run does)
+if [[ -n "${LD_PRELOAD:-}" ]]; then
+    kept_preload=""
+    IFS=':' read -ra preloads <<< "${LD_PRELOAD}"
+    for preload in "${preloads[@]}"; do
+        case "${preload}" in
+            ""|"${SELKIES_INTERPOSER:-}"|"${SELKIES_WEBCAM_INTERPOSER:-}"|"${FAKE_UDEV_LIB:-}"|/opt/lib/libudev.so.1.0.0-fake) ;;
+            *) kept_preload="${kept_preload:+${kept_preload}:}${preload}" ;;
+        esac
+    done
+    if [[ -n "${kept_preload}" ]]; then
+        export LD_PRELOAD="${kept_preload}"
+    else
+        unset LD_PRELOAD
+    fi
+fi
+
+# nothing container-wide may decide where this instance listens or which
+# display, runtime directory or printer it uses
+unset DISPLAY WAYLAND_DISPLAY SELKIES_ADDR SELKIES_PORT CUSTOM_WS_PORT SELKIES_HTTPS_PORT \
+    SELKIES_UNIX_SOCKET SELKIES_SUBFOLDER SUBFOLDER
+export XDG_RUNTIME_DIR="${DIR}/xdg"
+export CUPS_SERVER="${DIR}/xdg/selkies-cups/cups.sock"
+export SELKIES_PRINT_SPOOL_PATH="${DIR}/print"
+export SELKIES_WEB_ROOT=/usr/share/musescore-web/client
+
+echo "starting the session for /s/${ID}/"
+exec selkies session \
+    --runtime-dir="${XDG_RUNTIME_DIR}" \
+    --session="bash /defaults/startwm.sh" \
+    --wayland-session="bash /defaults/startwm_wayland.sh" \
+    --unix-socket="${DIR}/selkies.sock" \
+    --port= \
+    --https-port= \
+    --enable-https=false \
+    --enable-basic-auth=false \
+    --subfolder="/s/${ID}/"

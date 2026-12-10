@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""MuseScore Web session manager: see /usr/local/lib/musescore-web/sessiond/."""
+
+import sys
+
+sys.path.insert(0, "/usr/local/lib/musescore-web")
+
+from sessiond.main import main  # noqa: E402
+
+sys.exit(main())

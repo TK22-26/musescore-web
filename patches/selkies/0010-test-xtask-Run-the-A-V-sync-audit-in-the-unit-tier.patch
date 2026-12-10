@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:45:53 -0500
+Subject: [PATCH 10/16] test(xtask): Run the A/V sync audit in the unit tier
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ crates/xtask/src/suites/table.rs | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/crates/xtask/src/suites/table.rs b/crates/xtask/src/suites/table.rs
+index 5471b49d..3a6c8c50 100644
+--- a/crates/xtask/src/suites/table.rs
++++ b/crates/xtask/src/suites/table.rs
+@@ -135,6 +135,7 @@ pub static SUITES: &[Suite] = &[
+     suite("tools/stream_density_audit.ts", "unit", 120),
+     suite("tools/slider_stops_audit.ts", "unit", 120),
+     suite("tools/display_refresh_audit.ts", "unit", 120),
++    suite("tools/av_sync_audit.ts", "unit", 120),
+     suite("tools/dpi_default_mirror_audit.ts", "unit", 120),
+     suite("tools/ts_static_audit.ts", "unit", 120),
+     suite("tools/dashboard_no_lazy_chunks_audit.ts", "unit", 120),

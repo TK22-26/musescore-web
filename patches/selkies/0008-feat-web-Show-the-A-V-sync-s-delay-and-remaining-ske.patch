@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tim Kostka <254768757+TK22-26@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:45:39 -0500
+Subject: [PATCH 08/16] feat(web): Show the A/V sync's delay and remaining skew
+ in the stream stats
+
+While the sync is on, each WebSockets sample carries the delay the sound is
+held back by (av_sync_ms) and, once the controller has lags on both sides,
+how far the picture is still behind the sound (av_skew_ms, negative where
+it is ahead). The two tiles follow the transport's fixed set where the
+sample carries the delay, which a synced connection's does for as long as
+it lasts, so an unsynced page and WebRTC show the set they always did.
+
+The labels are translated into every dashboard locale, and the i18n audit
+counts a synced sample's tiles among those that need a label.
+
+Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
+---
+ tests/tools/i18n_audit.ts                     |  5 ++-
+ tests/tools/stream_stats_audit.ts             |  7 ++++
+ web/selkies-dashboard/src/translations.ts     | 38 +++++++++++++++++++
+ web/selkies-web-core/lib/av-sync.ts           |  5 ++-
+ web/selkies-web-core/lib/stream-stats-view.ts | 24 ++++++++----
+ web/selkies-web-core/selkies-ws-core.ts       |  5 +++
+ 6 files changed, 74 insertions(+), 10 deletions(-)
+
+diff --git a/tests/tools/i18n_audit.ts b/tests/tools/i18n_audit.ts
+index 3b7f6d62..92bc5c8c 100644
+--- a/tests/tools/i18n_audit.ts
++++ b/tests/tools/i18n_audit.ts
+@@ -121,9 +121,10 @@ for (const key of enKeys) {
+   if (off.length) punctuation[key] = off;
+ }
+ // The stats figures are worded by their key at render time, which the scan
+-// above cannot see, so every figure either transport shows needs its label.
++// above cannot see, so every figure either transport shows needs its label,
++// the A/V sync's included, which a sample from a synced connection brings.
+ const shown = new Set((["websockets", "webrtc"] as const).flatMap((transport) =>
+-  statsView.streamTiles(null, transport).map((tile) => tile.key)));
++  [null, { av_sync_ms: 0 }].flatMap((latest) => statsView.streamTiles(latest, transport).map((tile) => tile.key))));
+ const tiles = { shown: shown.size, unlabeled: [...shown].filter((key) => !has(dict.en, `sections.stats.tiles.${key}`)) };
+ // A key the resolver names must exist.
+ const misrouted: Record<string, string> = {};
+diff --git a/tests/tools/stream_stats_audit.ts b/tests/tools/stream_stats_audit.ts
+index 19cffb7e..a8c925f5 100644
+--- a/tests/tools/stream_stats_audit.ts
++++ b/tests/tools/stream_stats_audit.ts
+@@ -315,6 +315,13 @@ check('both transports show how long a frame took to the screen and how many nev
+   (['websockets', 'webrtc'] as const).every((transport) => ['present_ms', 'frames_not_shown']
+     .every((key) => streamTiles(null, transport).some((tile) => tile.key === key))));
+ check('WebRTC adds what it measures of the link', streamTiles(null, 'webrtc').some((tile) => tile.key === 'packet_loss_percent'));
++const synced = streamTiles({ ...latest, av_sync_ms: 42, av_skew_ms: -3 }, 'websockets');
++check('a synced WebSockets connection shows the delay the sound is held back by and the skew left, after the rest',
++  synced.length === 14 && synced.slice(12).map((tile) => `${tile.key}=${tile.value}`).join() === 'av_sync_ms=42 ms,av_skew_ms=-3 ms',
++  JSON.stringify(synced.slice(12)));
++check('an unsynced one shows neither, nor does WebRTC, which never syncs',
++  !tiles.some((tile) => tile.key.startsWith('av_'))
++  && !streamTiles({ ...latest, av_sync_ms: 42 }, 'webrtc').some((tile) => tile.key.startsWith('av_')));
+ check('a memory meter reads as its amounts and carries no bar, the share going to the hover',
+   streamMeters(latest)[1].text === '1.0 GiB / 4.0 GiB' && streamMeters(latest)[1].detail === '25%'
+   && streamMeters(latest)[1].bar === false);
+diff --git a/web/selkies-dashboard/src/translations.ts b/web/selkies-dashboard/src/translations.ts
+index bf23b3d9..f0e47867 100644
+--- a/web/selkies-dashboard/src/translations.ts
++++ b/web/selkies-dashboard/src/translations.ts
+@@ -141,6 +141,8 @@ const en: Dictionary = {
+                 present_ms: "Arrival to screen",
+                 jitter_buffer_ms: "Jitter buffer",
+                 audio_buffer_ms: "Audio buffer",
++                av_sync_ms: "Sound held back",
++                av_skew_ms: "Picture behind sound",
+                 video_mbps: "Video rate",
+                 peak_mbps: "Peak, 250 ms",
+                 packet_loss_percent: "Packet loss",
+@@ -561,6 +563,8 @@ const es: Dictionary = {
+                 present_ms: "De llegada a pantalla",
+                 jitter_buffer_ms: "Búfer de fluctuación",
+                 audio_buffer_ms: "Búfer de audio",
++                av_sync_ms: "Sonido retenido",
++                av_skew_ms: "Imagen tras el sonido",
+                 video_mbps: "Tasa de vídeo",
+                 peak_mbps: "Pico, 250 ms",
+                 packet_loss_percent: "Pérdida de paquetes",
+@@ -981,6 +985,8 @@ const zh_cn: Dictionary = {
+                 present_ms: "接收到显示",
+                 jitter_buffer_ms: "抖动缓冲",
+                 audio_buffer_ms: "音频缓冲",
++                av_sync_ms: "声音延后",
++                av_skew_ms: "画面落后于声音",
+                 video_mbps: "视频码率",
+                 peak_mbps: "峰值（250 毫秒）",
+                 packet_loss_percent: "丢包",
+@@ -1401,6 +1407,8 @@ const zh_tw: Dictionary = {
+                 present_ms: "接收至顯示",
+                 jitter_buffer_ms: "抖動緩衝",
+                 audio_buffer_ms: "音訊緩衝",
++                av_sync_ms: "聲音延後",
++                av_skew_ms: "畫面落後於聲音",
+                 video_mbps: "視訊位元率",
+                 peak_mbps: "峰值（250 毫秒）",
+                 packet_loss_percent: "封包遺失",
+@@ -1821,6 +1829,8 @@ const hi: Dictionary = {
+                 present_ms: "आगमन से स्क्रीन तक",
+                 jitter_buffer_ms: "जिटर बफ़र",
+                 audio_buffer_ms: "ऑडियो बफ़र",
++                av_sync_ms: "रोकी गई ध्वनि",
++                av_skew_ms: "ध्वनि से पीछे चित्र",
+                 video_mbps: "वीडियो दर",
+                 peak_mbps: "शिखर, 250 ms",
+                 packet_loss_percent: "पैकेट हानि",
+@@ -2241,6 +2251,8 @@ const pt: Dictionary = {
+                 present_ms: "Da chegada à tela",
+                 jitter_buffer_ms: "Buffer de jitter",
+                 audio_buffer_ms: "Buffer de áudio",
++                av_sync_ms: "Som retido",
++                av_skew_ms: "Imagem atrás do som",
+                 video_mbps: "Taxa de vídeo",
+                 peak_mbps: "Pico, 250 ms",
+                 packet_loss_percent: "Perda de pacotes",
+@@ -2661,6 +2673,8 @@ const fr: Dictionary = {
+                 present_ms: "De l'arrivée à l'écran",
+                 jitter_buffer_ms: "Tampon de gigue",
+                 audio_buffer_ms: "Tampon audio",
++                av_sync_ms: "Son retenu",
++                av_skew_ms: "Retard de l'image sur le son",
+                 video_mbps: "Débit vidéo",
+                 peak_mbps: "Pic, 250 ms",
+                 packet_loss_percent: "Perte de paquets",
+@@ -3081,6 +3095,8 @@ const ru: Dictionary = {
+                 present_ms: "От приёма до экрана",
+                 jitter_buffer_ms: "Буфер джиттера",
+                 audio_buffer_ms: "Аудиобуфер",
++                av_sync_ms: "Задержка звука",
++                av_skew_ms: "Отставание картинки от звука",
+                 video_mbps: "Битрейт видео",
+                 peak_mbps: "Пик, 250 мс",
+                 packet_loss_percent: "Потеря пакетов",
+@@ -3501,6 +3517,8 @@ const de: Dictionary = {
+                 present_ms: "Ankunft bis Bildschirm",
+                 jitter_buffer_ms: "Jitter-Puffer",
+                 audio_buffer_ms: "Audiopuffer",
++                av_sync_ms: "Ton zurückgehalten",
++                av_skew_ms: "Bild hinter dem Ton",
+                 video_mbps: "Videorate",
+                 peak_mbps: "Spitze, 250 ms",
+                 packet_loss_percent: "Paketverlust",
+@@ -3921,6 +3939,8 @@ const tr: Dictionary = {
+                 present_ms: "Varıştan ekrana",
+                 jitter_buffer_ms: "Titreşim arabelleği",
+                 audio_buffer_ms: "Ses arabelleği",
++                av_sync_ms: "Geciktirilen ses",
++                av_skew_ms: "Görüntünün sesten gecikmesi",
+                 video_mbps: "Video hızı",
+                 peak_mbps: "Tepe, 250 ms",
+                 packet_loss_percent: "Paket kaybı",
+@@ -4341,6 +4361,8 @@ const it: Dictionary = {
+                 present_ms: "Dall'arrivo allo schermo",
+                 jitter_buffer_ms: "Buffer di jitter",
+                 audio_buffer_ms: "Buffer audio",
++                av_sync_ms: "Audio trattenuto",
++                av_skew_ms: "Immagine in ritardo sull'audio",
+                 video_mbps: "Velocità video",
+                 peak_mbps: "Picco, 250 ms",
+                 packet_loss_percent: "Perdita di pacchetti",
+@@ -4761,6 +4783,8 @@ const nl: Dictionary = {
+                 present_ms: "Aankomst tot scherm",
+                 jitter_buffer_ms: "Jitterbuffer",
+                 audio_buffer_ms: "Audiobuffer",
++                av_sync_ms: "Geluid tegengehouden",
++                av_skew_ms: "Beeld achter geluid",
+                 video_mbps: "Videosnelheid",
+                 peak_mbps: "Piek, 250 ms",
+                 packet_loss_percent: "Pakketverlies",
+@@ -5181,6 +5205,8 @@ const ar: Dictionary = {
+                 present_ms: "من الوصول إلى الشاشة",
+                 jitter_buffer_ms: "مخزن الارتعاش المؤقت",
+                 audio_buffer_ms: "مخزن الصوت المؤقت",
++                av_sync_ms: "تأخير الصوت",
++                av_skew_ms: "تأخر الصورة عن الصوت",
+                 video_mbps: "معدل الفيديو",
+                 peak_mbps: "الذروة، 250 مللي ثانية",
+                 packet_loss_percent: "فقدان الحزم",
+@@ -5601,6 +5627,8 @@ const ko: Dictionary = {
+                 present_ms: "수신부터 화면까지",
+                 jitter_buffer_ms: "지터 버퍼",
+                 audio_buffer_ms: "오디오 버퍼",
++                av_sync_ms: "소리 지연",
++                av_skew_ms: "소리보다 늦은 화면",
+                 video_mbps: "비디오 비트레이트",
+                 peak_mbps: "최대, 250ms",
+                 packet_loss_percent: "패킷 손실",
+@@ -6021,6 +6049,8 @@ const ja: Dictionary = {
+                 present_ms: "受信から表示",
+                 jitter_buffer_ms: "ジッターバッファー",
+                 audio_buffer_ms: "オーディオバッファー",
++                av_sync_ms: "音声の遅延",
++                av_skew_ms: "音声に対する映像の遅れ",
+                 video_mbps: "映像レート",
+                 peak_mbps: "ピーク（250 ms）",
+                 packet_loss_percent: "パケットロス",
+@@ -6441,6 +6471,8 @@ const vi: Dictionary = {
+                 present_ms: "Từ lúc nhận đến màn hình",
+                 jitter_buffer_ms: "Bộ đệm jitter",
+                 audio_buffer_ms: "Bộ đệm âm thanh",
++                av_sync_ms: "Âm thanh được giữ lại",
++                av_skew_ms: "Hình chậm hơn tiếng",
+                 video_mbps: "Tốc độ video",
+                 peak_mbps: "Đỉnh, 250 ms",
+                 packet_loss_percent: "Mất gói",
+@@ -6861,6 +6893,8 @@ const th: Dictionary = {
+                 present_ms: "รับถึงหน้าจอ",
+                 jitter_buffer_ms: "บัฟเฟอร์จิตเตอร์",
+                 audio_buffer_ms: "บัฟเฟอร์เสียง",
++                av_sync_ms: "เสียงที่หน่วงไว้",
++                av_skew_ms: "ภาพช้ากว่าเสียง",
+                 video_mbps: "อัตราวิดีโอ",
+                 peak_mbps: "สูงสุด, 250 ms",
+                 packet_loss_percent: "แพ็กเก็ตสูญหาย",
+@@ -7281,6 +7315,8 @@ const fil: Dictionary = {
+                 present_ms: "Mula pagdating hanggang screen",
+                 jitter_buffer_ms: "Jitter buffer",
+                 audio_buffer_ms: "Audio buffer",
++                av_sync_ms: "Pinigil na tunog",
++                av_skew_ms: "Pagkahuli ng larawan sa tunog",
+                 video_mbps: "Bilis ng video",
+                 peak_mbps: "Pinakamataas, 250 ms",
+                 packet_loss_percent: "Nawalang packet",
+@@ -7701,6 +7737,8 @@ const da: Dictionary = {
+                 present_ms: "Ankomst til skærm",
+                 jitter_buffer_ms: "Jitterbuffer",
+                 audio_buffer_ms: "Lydbuffer",
++                av_sync_ms: "Lyd holdt tilbage",
++                av_skew_ms: "Billede efter lyd",
+                 video_mbps: "Videohastighed",
+                 peak_mbps: "Top, 250 ms",
+                 packet_loss_percent: "Pakketab",
+diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
+index 56cd9ef7..1e50284c 100644
+--- a/web/selkies-web-core/lib/av-sync.ts
++++ b/web/selkies-web-core/lib/av-sync.ts
+@@ -64,7 +64,10 @@
+  * The controller (`AvSyncController`) compares the medians of the two lags
+  * over `SYNC_WINDOW_MS` and decides the delay the worklet holds; the worklet
+  * lays it into its queue at a quiet moment (the playback worklet's docblock in
+- * the WebSockets core).
++ * the WebSockets core). The page publishes what it decided as
++ * `window.selkiesAvSync` (`AvSyncDiagnostics`), and while a dashboard has its
++ * stats open each sample carries the delay held and the skew left
++ * (`av_sync_ms`, `av_skew_ms`).
+  * @module
+  */
+ import { fitLine } from './line-fit.ts';
+diff --git a/web/selkies-web-core/lib/stream-stats-view.ts b/web/selkies-web-core/lib/stream-stats-view.ts
+index 7eee4fd4..53cc977e 100644
+--- a/web/selkies-web-core/lib/stream-stats-view.ts
++++ b/web/selkies-web-core/lib/stream-stats-view.ts
+@@ -179,6 +179,8 @@ const TILES: Record<string, [string, string]> = {
+   present_ms: ['Arrival to screen', 'ms'],
+   jitter_buffer_ms: ['Jitter buffer', 'ms'],
+   audio_buffer_ms: ['Audio buffer', 'ms'],
++  av_sync_ms: ['Sound held back', 'ms'],
++  av_skew_ms: ['Picture behind sound', 'ms'],
+   video_mbps: ['Video rate', 'Mbps'],
+   peak_mbps: ['Peak, 250 ms', 'Mbps'],
+   packet_loss_percent: ['Packet loss', '%'],
+@@ -200,6 +202,9 @@ const TRANSPORT_TILES: Record<string, string[]> = {
+     'frames_dropped', 'frames_not_shown', 'freezes', 'nacks', 'keyframe_requests'],
+ };
+ 
++/** The A/V sync's figures (lib/av-sync.ts), which a WebSockets connection that turned it on shows after the rest. */
++const SYNC_TILES = ['av_sync_ms', 'av_skew_ms'];
++
+ /** The server's least and most of a time over the same second, by the time's key. */
+ const RANGES: Record<string, [string, string]> = { pipeline_ms: ['pipeline_min_ms', 'pipeline_max_ms'], send_ms: ['send_min_ms', 'send_max_ms'] };
+ 
+@@ -270,19 +275,24 @@ export interface StreamTile extends TileFigure {
+ 
+ /**
+  * The figures under the graphs: one fixed set per transport, so the layout
+- * holds still. A time is the last second's, its range under it where the
+- * server measured one, and the video rate the last ten seconds' against the
+- * CBR target with its fullest quarter second beside it; everything else counts
+- * from the opening: the data received, the packet loss, and each drop and
+- * repair. A figure with nothing measured this second keeps its place: a time
+- * reads its last measurement for a while (`figure`), and the rest a dash.
++ * holds still, and over WebSockets the A/V sync's two after them where the
++ * sample carries the delay it holds, which a connection that turned the sync
++ * on does for as long as it lasts. A time is the last second's, its range
++ * under it where the server measured one, and the video rate the last ten
++ * seconds' against the CBR target with its fullest quarter second beside it;
++ * everything else counts from the opening: the data received, the packet
++ * loss, and each drop and repair. A figure with nothing measured this second
++ * keeps its place: a time reads its last measurement for a while (`figure`),
++ * and the rest a dash.
+  * @param latest
+  * @param transport
+  * @param history What the time figures fall back on.
+  * @returns
+  */
+ export function streamTiles(latest: StreamSample | null, transport: 'websockets' | 'webrtc', history: StreamSample[] | null = null): StreamTile[] {
+-  return (TRANSPORT_TILES[transport] || TRANSPORT_TILES.websockets).map((key) => (
++  const keys = TRANSPORT_TILES[transport] || TRANSPORT_TILES.websockets;
++  const synced = transport === 'websockets' && !!latest && typeof latest.av_sync_ms === 'number';
++  return (synced ? [...keys, ...SYNC_TILES] : keys).map((key) => (
+     { key, label: TILES[key][0], ...figure(latest, key, history) }));
+ }
+ 
+diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
+index 7197c1f6..5f232daa 100644
+--- a/web/selkies-web-core/selkies-ws-core.ts
++++ b/web/selkies-web-core/selkies-ws-core.ts
+@@ -1758,6 +1758,11 @@ function takeStreamSample(worker: {bytes: number, decodeMs: number, frames: numb
+   };
+   if (sum('delays') > 0) figures.present_ms = Math.round(sum('delaySum') / sum('delays') * 100) / 100;
+   if (isAudioPipelineActive) figures.audio_buffer_ms = Math.round(window.currentAudioBufferDuration || 0);
++  if (avSync.on) {
++    figures.av_sync_ms = Math.round(avSync.controller.delayMs);
++    const skew = avSync.controller.reading.skewMs;
++    if (skew !== null) figures.av_skew_ms = Math.round(skew);
++  }
+   if (isMicrophoneActive) figures.mic = `Opus, ${Math.round(MIC_BITRATE / 1000)} kbps`;
+   if (isWebcamActive && webcamCapture) {
+     figures.webcam = `${String(webcamCapture.codec || '').toUpperCase()} ${webcamCapture.width}x${webcamCapture.height} at ${webcamCapture.fps} fps`;
