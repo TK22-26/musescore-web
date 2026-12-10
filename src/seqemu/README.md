@@ -13,7 +13,9 @@ seqemu has three parts:
   exactly `/dev/snd/seq`, it gets a socket connected to seqd instead of the
   kernel device. The library contains no sequencer logic. It forwards every
   `ioctl()` and `write()` on that descriptor to seqd, and reads whole events
-  from the socket.
+  from the socket. Above alsa-lib, it keeps a closed input handle safe for
+  MuseScore's input thread, which reads its handle after closing it (see
+  [Closed input handles](#closed-input-handles)).
 - **`seqd <directory>`** runs once per MuseScore instance. It emulates the
   kernel sequencer for MuseScore: clients, ports, subscriptions, the System
   client (Timer and Announce ports), and the permanent Browser MIDI client.
@@ -66,6 +68,7 @@ The phases are:
 | rate | The rate cap. |
 | capacity | Queue overflow. |
 | blocking | Blocking reads, and poll() waking up when an event arrives. |
+| closed-handles | MuseScore's input thread reading a handle it closed: the client ends, later reads get `EBADFD`, a read in progress completes first, and handles that never receive are freed. |
 | alsa-utils | `aconnect -l` and `aseqdump -p "Browser MIDI"`, both compared byte for byte. |
 | replug | A seqd restart gives Browser MIDI a new client number. |
 | shutdown | Held notes are released when seqd shuts down. |
@@ -116,6 +119,37 @@ does not flood the log. Once seqd answers again, the library prints
 | `dup()`, `dup2()`, `dup3()`, `fcntl(F_DUPFD*)` | Fail with `ENOTSUP` and a message. |
 
 All library messages start with `libseqemu: ` and go to stderr.
+
+### Closed input handles
+
+MuseScore reads MIDI input on a thread that calls `snd_seq_event_input()`
+every 2 ms through the handle pointer it keeps (`alsamidiinport.cpp:267-347`).
+`AlsaMidiInPort::disconnect()` closes the handle before `stop()` ends that
+thread (`alsamidiinport.cpp:195-212`;
+[MuseScore issue 35998](https://github.com/musescore/MuseScore/issues/35998)).
+alsa-lib frees the handle and its input buffer in `snd_seq_close()`, so a
+read in between writes into freed memory. MuseScore is always connected to
+Browser MIDI, so this can happen at every quit.
+
+The library therefore also interposes five alsa-lib functions
+(`src/seqemu/libseqemu_guard.c`). It finds alsa-lib's own versions at run
+time and does not link alsa-lib.
+
+| Call | Behaviour |
+|---|---|
+| `snd_seq_open()`, `snd_seq_open_lconf()` | A handle opened for input is tracked. Handles opened only for output are not. |
+| `snd_seq_connect_from()`, `snd_seq_event_input()` | Mark the tracked handle as *receiving*. MuseScore subscribes before it starts its input thread. On a closed handle, both answer `-EBADFD` without entering alsa-lib, and `snd_seq_event_input()` sets the event pointer to `NULL`. |
+| `snd_seq_close()` | On a receiving handle, it closes the handle's descriptor, so seqd destroys the client. While a `snd_seq_event_input()` on the handle is in progress, the descriptor is closed when that call returns instead. The handle's memory is kept until the process exits: 500 input events of 32 bytes, plus the handle. A second `snd_seq_close()` answers `-EBADFD`. Other handles are closed by alsa-lib as usual. |
+
+MuseScore keeps one handle when it quits, and one each time its MIDI input
+device changes. It opens a handle every 5 s to list the devices, but never
+subscribes or reads with it, so alsa-lib frees that handle at once.
+
+The first call on a closed handle prints one line:
+
+```
+libseqemu: snd_seq_event_input() on sequencer client <n> after its snd_seq_close(); answered EBADFD, as is every later call on it (...)
+```
 
 ### `seqd <directory>`
 
@@ -403,12 +437,17 @@ Repeat these checks when MuseScore, alsa-lib or the kernel headers change:
 
 1. **MuseScore.** Diff `src/framework/midi/internal/platform/lin/` against
    v4.7.8. Look for new `snd_seq_*` calls, and check the device filter in
-   `availableDevices()`. Grep the whole tree for `snd_seq_` to find new
+   `availableDevices()`. If `AlsaMidiInPort::disconnect()` now calls `stop()`
+   before `snd_seq_close()` (issue 35998 fixed), remove
+   `libseqemu_guard.c` and its tests. Grep the whole tree for `snd_seq_` to find new
    sequencer users, such as fluidsynth's ALSA driver being added to
    `fluidsynth.cmake`.
 2. **alsa-lib.** Diff `src/seq/seq_hw.c` (`snd_seq_hw_open`) and
    `src/seq/seqmid.c` against v1.2.14. Check whether `snd_seq_hw_open` issues
-   a new request, and whether a version gate (1.0.2/1.0.3) moved.
+   a new request, and whether a version gate (1.0.2/1.0.3) moved. Diff
+   `snd_seq_close()` and `snd_seq_event_input()` in `src/seq/seq.c` too:
+   `libseqemu_guard.c` relies on the handle's descriptor being its only
+   connection, and on reads going through `snd_seq_event_input()`.
 3. **Kernel headers.** Build: every static assert in
    `src/seqemu/seqd_kernel.c:39-66` must still hold. A new
    `SNDRV_SEQ_VERSION` major or minor fails the build on purpose.

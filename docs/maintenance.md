@@ -116,6 +116,11 @@ diagnostics' `crashes/dumps.tsv` (`FAULT` is the file and the address, as `file+
 cause from the backtrace and the upstream source, and report it upstream first. Remove an entry once the
 image moves to another build of that file, since it can no longer match.
 
+A defect that corrupts memory has no fixed faulting address, so it cannot be listed here and has to be
+contained instead. [musescore/MuseScore#35998](https://github.com/musescore/MuseScore/issues/35998)
+(MuseScore's MIDI input thread reads its sequencer handle after closing it) is contained in
+`src/seqemu/libseqemu_guard.c`; see [Closed input handles](../src/seqemu/README.md#closed-input-handles).
+
 ### The pinned Selkies launch
 
 Each instance's Selkies session is started by `root/usr/local/bin/musescore-web-instance`, which follows

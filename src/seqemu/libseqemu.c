@@ -22,6 +22,11 @@
  * device is open. alsa-lib's snd_seq_event_input() returns a stale event
  * when read() returns 0, so a vanished seqd must look like a device that
  * has no events, not like end of file.
+ *
+ * This file is the layer under alsa-lib. The library's other layer,
+ * libseqemu_guard.c, sits above alsa-lib: it keeps a closed input handle
+ * safe for MuseScore's MIDI input thread, which reads its handle after
+ * closing it.
  */
 #define _GNU_SOURCE
 /* This file defines open() and friends; the fortify inline wrappers would clash. */
@@ -49,6 +54,7 @@
 
 #include <sound/asequencer.h>
 
+#include "libseqemu.h"
 #include "seqemu_proto.h"
 
 static_assert(sizeof(struct snd_seq_event) == SEQEMU_EVENT_SIZE,
@@ -158,9 +164,7 @@ static void emit(const char *text, size_t len)
 	}
 }
 
-/* One line on stderr, written with a single write() where possible. Keeps errno. */
-static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void say(const char *fmt, ...)
+void say(const char *fmt, ...)
 {
 	char line[640];
 	const size_t prefix = sizeof SAY_PREFIX - 1;
@@ -184,7 +188,7 @@ static void say(const char *fmt, ...)
 /* ------------------------------------------------------------------ */
 /* setup                                                               */
 
-static void *resolve(const char *name)
+void *resolve(const char *owner, const char *name)
 {
 	void *sym;
 
@@ -192,8 +196,8 @@ static void *resolve(const char *name)
 	sym = dlsym(RTLD_NEXT, name);
 	if (sym == NULL) {
 		const char *why = dlerror();
-		say("cannot find the C library's %s(): %s; libseqemu.so cannot work in this process",
-		    name, why != NULL ? why : "no such symbol");
+		say("cannot find %s %s(): %s; libseqemu.so cannot work in this process",
+		    owner, name, why != NULL ? why : "no such symbol");
 		abort();
 	}
 	return sym;
@@ -234,23 +238,23 @@ static void atfork_child(void)
 
 static void init(void)
 {
-	real.write = (write_fn)resolve("write");
-	real.read = (read_fn)resolve("read");
-	real.close = (close_fn)resolve("close");
-	real.open = (open_fn)resolve("open");
-	real.open64 = (open_fn)resolve("open64");
-	real.openat = (openat_fn)resolve("openat");
-	real.openat64 = (openat_fn)resolve("openat64");
-	real.open_2 = (open2_fn)resolve("__open_2");
-	real.open64_2 = (open2_fn)resolve("__open64_2");
-	real.openat_2 = (openat2_fn)resolve("__openat_2");
-	real.openat64_2 = (openat2_fn)resolve("__openat64_2");
-	real.ioctl = (ioctl_fn)resolve("ioctl");
-	real.dup = (dup_fn)resolve("dup");
-	real.dup2 = (dup2_fn)resolve("dup2");
-	real.dup3 = (dup3_fn)resolve("dup3");
-	real.fcntl = (fcntl_fn)resolve("fcntl");
-	real.fcntl64 = (fcntl_fn)resolve("fcntl64");
+	real.write = (write_fn)resolve("the C library's", "write");
+	real.read = (read_fn)resolve("the C library's", "read");
+	real.close = (close_fn)resolve("the C library's", "close");
+	real.open = (open_fn)resolve("the C library's", "open");
+	real.open64 = (open_fn)resolve("the C library's", "open64");
+	real.openat = (openat_fn)resolve("the C library's", "openat");
+	real.openat64 = (openat_fn)resolve("the C library's", "openat64");
+	real.open_2 = (open2_fn)resolve("the C library's", "__open_2");
+	real.open64_2 = (open2_fn)resolve("the C library's", "__open64_2");
+	real.openat_2 = (openat2_fn)resolve("the C library's", "__openat_2");
+	real.openat64_2 = (openat2_fn)resolve("the C library's", "__openat64_2");
+	real.ioctl = (ioctl_fn)resolve("the C library's", "ioctl");
+	real.dup = (dup_fn)resolve("the C library's", "dup");
+	real.dup2 = (dup2_fn)resolve("the C library's", "dup2");
+	real.dup3 = (dup3_fn)resolve("the C library's", "dup3");
+	real.fcntl = (fcntl_fn)resolve("the C library's", "fcntl");
+	real.fcntl64 = (fcntl_fn)resolve("the C library's", "fcntl64");
 
 	for (int i = 0; i < SEQEMU_MAX_DEVICES; i++) {
 		struct device *d = &devices[i];

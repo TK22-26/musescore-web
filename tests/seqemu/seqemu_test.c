@@ -16,9 +16,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1311,6 +1315,244 @@ static int cmd_blocking(int bm)
 }
 
 /* ------------------------------------------------------------------ */
+/* closed handles (libseqemu_guard.c)                                  */
+
+static bool client_exists(snd_seq_t *insp, int client)
+{
+	snd_seq_client_info_t *ci;
+	int err;
+
+	snd_seq_client_info_alloca(&ci);
+	err = snd_seq_get_any_client_info(insp, client, ci);
+	CHECK(err == 0 || err == -ENOENT, "client info of client %d returned %d (%s)", client, err, snd_strerror(err));
+	return err == 0;
+}
+
+static void wait_client_gone(snd_seq_t *insp, int client, const char *what)
+{
+	const long long deadline = now_ms() + EVENT_TIMEOUT_MS;
+
+	while (client_exists(insp, client)) {
+		CHECK(now_ms() < deadline, "%s: client %d still exists after %d ms", what, client, EVENT_TIMEOUT_MS);
+		sleep_ms(5);
+	}
+}
+
+/*
+ * AlsaMidiInPort::doProcess(): reads the handle every 2 ms while running,
+ * through the pointer it keeps, also after disconnect() closed the handle
+ * and until stop() ends the thread.
+ */
+struct musescore_input {
+	snd_seq_t *seq;
+	atomic_bool running;  /* AlsaMidiInPort::m_running */
+	atomic_bool closed;   /* snd_seq_close() has returned */
+	atomic_int reads;
+	atomic_int late;      /* reads that began after snd_seq_close() returned */
+	/* written by the thread, read after it is joined */
+	int wrong;            /* late reads that did not answer -EBADFD with no event */
+	int first_wrong_err;
+	bool first_wrong_event;
+};
+
+static void *musescore_input_thread(void *arg)
+{
+	struct musescore_input *in = arg;
+	snd_seq_event_t sentinel;
+
+	while (atomic_load(&in->running)) {
+		const bool late = atomic_load(&in->closed);
+		snd_seq_event_t *ev = &sentinel; /* the call must clear it */
+		int err = snd_seq_event_input(in->seq, &ev);
+
+		if (late) {
+			if ((err != -EBADFD || ev != NULL) && in->wrong++ == 0) {
+				in->first_wrong_err = err;
+				in->first_wrong_event = ev != NULL;
+			}
+			atomic_fetch_add(&in->late, 1);
+		}
+		atomic_fetch_add(&in->reads, 1);
+		sleep_ms(2);
+	}
+	return NULL;
+}
+
+static void wait_count(atomic_int *count, int target, const char *what)
+{
+	const long long deadline = now_ms() + EVENT_TIMEOUT_MS;
+
+	while (atomic_load(count) < target) {
+		CHECK(now_ms() < deadline, "%s: %d of %d within %d ms", what, atomic_load(count), target, EVENT_TIMEOUT_MS);
+		sleep_ms(2);
+	}
+}
+
+/* MuseScore's disconnect(): the handle is closed while its input thread still reads it (MuseScore issue 35998). */
+static int cmd_close_while_reading(int bm)
+{
+	struct musescore_input in = { 0 };
+	struct reader ms;
+	snd_seq_t *insp;
+	pthread_t thread;
+	int err;
+
+	musescore_connect(&ms, "MuseScore", bm);
+	in.seq = ms.seq;
+	atomic_init(&in.running, true);
+	atomic_init(&in.closed, false);
+	atomic_init(&in.reads, 0);
+	atomic_init(&in.late, 0);
+	CHECK(pthread_create(&thread, NULL, musescore_input_thread, &in) == 0, "pthread_create failed");
+	wait_count(&in.reads, 5, "reads by the input thread before the close");
+
+	insp = open_inspector();
+	musescore_disconnect(&ms, bm);
+	atomic_store(&in.closed, true);
+	wait_client_gone(insp, ms.client, "after snd_seq_close");
+	CHECK(read_use(insp, bm, 0) == 0, "Browser MIDI still has subscribers after MuseScore closed");
+	wait_count(&in.late, 20, "reads by the input thread after the close");
+
+	/* stop(): only now does the thread end */
+	atomic_store(&in.running, false);
+	CHECK(pthread_join(thread, NULL) == 0, "pthread_join failed");
+	CHECK(in.wrong == 0,
+	      "%d of %d reads after snd_seq_close were not answered -EBADFD with no event; the first returned %d (%s) and %s",
+	      in.wrong, atomic_load(&in.late), in.first_wrong_err, snd_strerror(in.first_wrong_err),
+	      in.first_wrong_event ? "an event" : "no event");
+
+	/* the handle is still valid memory: closing it again is refused, not a second free */
+	err = snd_seq_close(in.seq);
+	CHECK(err == -EBADFD, "a second snd_seq_close of the handle returned %d (%s), not -EBADFD", err, snd_strerror(err));
+	check_alsa(snd_seq_close(insp), "snd_seq_close(inspector)");
+	printf("close-while-reading: ok\n");
+	return 0;
+}
+
+/* A blocking read in progress while another thread closes the handle. */
+struct blocked_read {
+	snd_seq_t *seq;
+	atomic_int tid;
+	/* written by the thread, read after it is joined */
+	int err;
+	bool got;
+	snd_seq_event_t event; /* copied out of the handle's input buffer, after the close */
+	int late_err;
+	snd_seq_event_t *late_ev;
+};
+
+static void *blocked_read_thread(void *arg)
+{
+	struct blocked_read *b = arg;
+	snd_seq_event_t *ev = NULL;
+
+	atomic_store(&b->tid, (int)gettid());
+	b->err = snd_seq_event_input(b->seq, &ev); /* blocks in recv() until the feeder sends */
+	if (b->err >= 0 && ev != NULL) {
+		b->event = *ev;
+		b->got = true;
+	}
+	b->late_ev = &b->event;
+	b->late_err = snd_seq_event_input(b->seq, &b->late_ev);
+	return NULL;
+}
+
+/* The system call a thread of this process is blocked in; -1 while it runs. */
+static long blocked_syscall(int tid)
+{
+	char path[64];
+	char line[256];
+	long nr = -1;
+	FILE *f;
+
+	snprintf(path, sizeof path, "/proc/self/task/%d/syscall", tid);
+	f = fopen(path, "r");
+	CHECK(f != NULL, "cannot open %s: %s", path, strerror(errno));
+	if (fgets(line, sizeof line, f) == NULL || sscanf(line, "%ld", &nr) != 1)
+		nr = -1; /* "running" */
+	fclose(f);
+	return nr;
+}
+
+static int cmd_close_during_read(int bm)
+{
+	struct blocked_read b = { 0 };
+	snd_seq_event_t want;
+	struct reader r;
+	struct timespec until;
+	snd_seq_t *insp;
+	pthread_t thread;
+	long long deadline;
+	long long t0;
+	int tid;
+	int err;
+	int f;
+
+	check_alsa(snd_seq_open(&r.seq, "default", SND_SEQ_OPEN_INPUT, 0), "snd_seq_open(\"default\", INPUT, blocking)");
+	check_alsa(snd_seq_set_client_name(r.seq, "blocked"), "snd_seq_set_client_name");
+	r.port = snd_seq_create_simple_port(r.seq, "in", SND_SEQ_PORT_CAP_WRITE, SND_SEQ_PORT_TYPE_MIDI_GENERIC);
+	check_alsa(r.port, "snd_seq_create_simple_port");
+	check_alsa(snd_seq_connect_from(r.seq, r.port, bm, 0), "snd_seq_connect_from");
+	r.client = snd_seq_client_id(r.seq);
+	b.seq = r.seq;
+	atomic_init(&b.tid, 0);
+	CHECK(pthread_create(&thread, NULL, blocked_read_thread, &b) == 0, "pthread_create failed");
+	deadline = now_ms() + EVENT_TIMEOUT_MS;
+	while ((tid = atomic_load(&b.tid)) == 0 || blocked_syscall(tid) != SYS_recvfrom) {
+		CHECK(now_ms() < deadline, "the reading thread was not blocked in recvfrom() within %d ms", EVENT_TIMEOUT_MS);
+		sleep_ms(5);
+	}
+
+	t0 = now_ms();
+	err = snd_seq_close(r.seq);
+	CHECK(err == 0, "snd_seq_close during a read returned %d (%s)", err, snd_strerror(err));
+	CHECK(now_ms() - t0 < 1000, "snd_seq_close waited %lld ms for the read in progress", now_ms() - t0);
+	insp = open_inspector();
+	CHECK(client_exists(insp, r.client), "client %d was destroyed while a read on it was in progress", r.client);
+
+	f = feeder_connect();
+	feeder_send(f, (const unsigned char[]){ 0x90, 0x3c, 0x64 }, 3, "note on");
+	CHECK(clock_gettime(CLOCK_REALTIME, &until) == 0, "clock_gettime failed");
+	until.tv_sec += EVENT_TIMEOUT_MS / 1000;
+	err = pthread_timedjoin_np(thread, NULL, &until);
+	CHECK(err == 0, "the read in progress did not return within %d ms of the event (%s)", EVENT_TIMEOUT_MS,
+	      strerror(err));
+	CHECK(b.err >= 0 && b.got, "the read in progress returned %d (%s) and %s", b.err, snd_strerror(b.err),
+	      b.got ? "an event" : "no event");
+	note_event(&want, SND_SEQ_EVENT_NOTEON, bm, &r, 0, 60, 100);
+	CHECK(events_equal(&b.event, &want), "the read in progress returned the wrong event");
+	CHECK(b.late_err == -EBADFD && b.late_ev == NULL,
+	      "the read after it returned %d (%s) and %s; expected -EBADFD and no event", b.late_err,
+	      snd_strerror(b.late_err), b.late_ev != NULL ? "an event" : "no event");
+	wait_client_gone(insp, r.client, "once the read in progress returned");
+	close(f);
+	check_alsa(snd_seq_close(insp), "snd_seq_close(inspector)");
+	printf("close-during-read: ok\n");
+	return 0;
+}
+
+/* AlsaMidiInPort::availableDevices() every 5 s: a handle that never receives is freed when it is closed. */
+static int cmd_device_lists(void)
+{
+	const unsigned int cap = SND_SEQ_PORT_CAP_SUBS_READ | SND_SEQ_PORT_CAP_READ;
+	const int lists = 200;
+	struct device devices[8];
+	struct mallinfo2 before;
+	struct mallinfo2 after;
+
+	musescore_devices(SND_SEQ_OPEN_INPUT, cap, devices, 8); /* alsa-lib reads its configuration once */
+	before = mallinfo2();
+	for (int i = 0; i < lists; i++)
+		musescore_devices(SND_SEQ_OPEN_INPUT, cap, devices, 8);
+	after = mallinfo2();
+	CHECK(after.uordblks <= before.uordblks + 64 * 1024,
+	      "the heap grew by %zu bytes over %d device lists; a handle kept after its close holds a 16000-byte input buffer",
+	      after.uordblks - before.uordblks, lists);
+	printf("device-lists: ok\n");
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* helpers for run-tests.sh                                            */
 
 /* A MuseScore-like client that stays connected until SIGTERM. */
@@ -1466,6 +1708,9 @@ static void usage(void)
 		"       seqemu-test rate <browser-midi-client>\n"
 		"       seqemu-test capacity <browser-midi-client>\n"
 		"       seqemu-test blocking <browser-midi-client>\n"
+		"       seqemu-test close-while-reading <browser-midi-client>\n"
+		"       seqemu-test close-during-read <browser-midi-client>\n"
+		"       seqemu-test device-lists\n"
 		"       seqemu-test hold <browser-midi-client> <ready-file>\n"
 		"       seqemu-test wait-readers <browser-midi-client> <count>\n"
 		"       seqemu-test feed <hex:hex[:hex]>...\n"
@@ -1499,6 +1744,12 @@ int main(int argc, char **argv)
 		return cmd_capacity(parse_int(argv[2], "client"));
 	if (strcmp(cmd, "blocking") == 0 && argc == 3)
 		return cmd_blocking(parse_int(argv[2], "client"));
+	if (strcmp(cmd, "close-while-reading") == 0 && argc == 3)
+		return cmd_close_while_reading(parse_int(argv[2], "client"));
+	if (strcmp(cmd, "close-during-read") == 0 && argc == 3)
+		return cmd_close_during_read(parse_int(argv[2], "client"));
+	if (strcmp(cmd, "device-lists") == 0 && argc == 2)
+		return cmd_device_lists();
 	if (strcmp(cmd, "hold") == 0 && argc == 4)
 		return cmd_hold(parse_int(argv[2], "client"), argv[3]);
 	if (strcmp(cmd, "wait-readers") == 0 && argc == 4)
