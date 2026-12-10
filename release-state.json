@@ -23,11 +23,15 @@
           "status": "pass"
         },
         {
+          "check": "auth",
+          "status": "pass"
+        },
+        {
           "check": "origin",
           "status": "pass"
         },
         {
-          "check": "auth",
+          "check": "csrf",
           "status": "pass"
         },
         {
@@ -36,6 +40,10 @@
         },
         {
           "check": "hardening",
+          "status": "pass"
+        },
+        {
+          "check": "instance-dirs",
           "status": "pass"
         },
         {
@@ -63,15 +71,23 @@
           "status": "pass"
         },
         {
-          "check": "browser",
-          "status": "pass"
-        },
-        {
           "check": "settings",
           "status": "pass"
         },
         {
-          "check": "app-close",
+          "check": "handover",
+          "status": "pass"
+        },
+        {
+          "check": "av-sync",
+          "status": "pass"
+        },
+        {
+          "check": "midi",
+          "status": "pass"
+        },
+        {
+          "check": "shutdown",
           "status": "pass"
         },
         {
@@ -79,11 +95,39 @@
           "status": "pass"
         },
         {
-          "check": "scores-guard",
+          "check": "tabs",
           "status": "pass"
         },
         {
-          "check": "instances",
+          "check": "tab-isolation",
+          "status": "pass"
+        },
+        {
+          "check": "app-close",
+          "status": "pass"
+        },
+        {
+          "check": "shared-score",
+          "status": "pass"
+        },
+        {
+          "check": "manager-restart",
+          "status": "pass"
+        },
+        {
+          "check": "browser",
+          "status": "pass"
+        },
+        {
+          "check": "instance-end",
+          "status": "pass"
+        },
+        {
+          "check": "profile",
+          "status": "pass"
+        },
+        {
+          "check": "restart-rescue",
           "status": "pass"
         },
         {
@@ -91,7 +135,27 @@
           "status": "pass"
         },
         {
+          "check": "scores-guard",
+          "status": "pass"
+        },
+        {
+          "check": "settings-guard",
+          "status": "pass"
+        },
+        {
+          "check": "deployments",
+          "status": "pass"
+        },
+        {
+          "check": "lan",
+          "status": "pass"
+        },
+        {
           "check": "inventory",
+          "status": "pass"
+        },
+        {
+          "check": "crashes",
           "status": "pass"
         }
       ],
@@ -117,11 +181,15 @@
           "status": "pass"
         },
         {
+          "check": "auth",
+          "status": "pass"
+        },
+        {
           "check": "origin",
           "status": "pass"
         },
         {
-          "check": "auth",
+          "check": "csrf",
           "status": "pass"
         },
         {
@@ -130,6 +198,10 @@
         },
         {
           "check": "hardening",
+          "status": "pass"
+        },
+        {
+          "check": "instance-dirs",
           "status": "pass"
         },
         {
@@ -157,15 +229,23 @@
           "status": "pass"
         },
         {
-          "check": "browser",
-          "status": "pass"
-        },
-        {
           "check": "settings",
           "status": "pass"
         },
         {
-          "check": "app-close",
+          "check": "handover",
+          "status": "pass"
+        },
+        {
+          "check": "av-sync",
+          "status": "pass"
+        },
+        {
+          "check": "midi",
+          "status": "pass"
+        },
+        {
+          "check": "shutdown",
           "status": "pass"
         },
         {
@@ -173,11 +253,39 @@
           "status": "pass"
         },
         {
-          "check": "scores-guard",
+          "check": "tabs",
           "status": "pass"
         },
         {
-          "check": "instances",
+          "check": "tab-isolation",
+          "status": "pass"
+        },
+        {
+          "check": "app-close",
+          "status": "pass"
+        },
+        {
+          "check": "shared-score",
+          "status": "pass"
+        },
+        {
+          "check": "manager-restart",
+          "status": "pass"
+        },
+        {
+          "check": "browser",
+          "status": "pass"
+        },
+        {
+          "check": "instance-end",
+          "status": "pass"
+        },
+        {
+          "check": "profile",
+          "status": "pass"
+        },
+        {
+          "check": "restart-rescue",
           "status": "pass"
         },
         {
@@ -185,25 +293,45 @@
           "status": "pass"
         },
         {
+          "check": "scores-guard",
+          "status": "pass"
+        },
+        {
+          "check": "settings-guard",
+          "status": "pass"
+        },
+        {
+          "check": "deployments",
+          "status": "pass"
+        },
+        {
+          "check": "lan",
+          "status": "pass"
+        },
+        {
           "check": "inventory",
+          "status": "pass"
+        },
+        {
+          "check": "crashes",
           "status": "pass"
         }
       ]
     },
     "image": {
-      "digest": "sha256:7cd926fb51e2dc934a994e6aed5fa0938bcb93f606448fd15a15c0ccd6ccb596",
+      "digest": "sha256:8dce362b1a1fe5dbe200efa36be024391e121d3e8929af93385de2c592729a47",
       "name": "ghcr.io/tk22-26/musescore-web",
       "platforms": {
-        "linux/amd64": "sha256:ec5eec71653d53af56d68765d074d0d656dce91f57873f53375ab4c4a9b5b7b0",
-        "linux/arm64": "sha256:0250b02fac4300b06530862182abe714badeddba20405e402964c9ab9ab895d7"
+        "linux/amd64": "sha256:cc1a86177bb359504f7afb91563ae0fd7c5f8f49a815a771144379de7b0a4cc1",
+        "linux/arm64": "sha256:816f3e4db1a9d0e57e9408bddfb90052412e50bba6363c2efc69b0e6e72316e9"
       },
       "tags": [
         "4.7.8",
-        "4.7.8-build.48151490129.1",
+        "4.7.8-build.48585546147.1",
         "latest"
       ]
     },
-    "input_id": "fd7302c827f25466a6b3105ae462b9d48aefc208f69feefdadcde21fe4b6aa24",
+    "input_id": "1f23f50e1db15477b28d58dfb979bc65cd94eb6615aac11822b904ba6aaa8421",
     "inputs": {
       "base_image": {
         "digest": "sha256:a6358fc735908de98a673a832c80b359958cc54594d33b6f8d60adc6da71c8d7",
@@ -212,7 +340,7 @@
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
       },
-      "packaging_inputs_sha256": "d73cc00dbcf87c8c108613552e0a80f9be1369c86e008a8ab57bae49356b3457",
+      "packaging_inputs_sha256": "0788e8171a0cf387bf7586fe9b2ca8168724dece7dab61f33eabd20ea06439aa",
       "platforms": [
         {
           "appimage_arch": "x86_64",
@@ -251,9 +379,9 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-08T20:25:51+00:00",
+    "published_at": "2026-12-10T16:26:34+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48151490129"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48585546147"
   },
   "schema": 1
 }
