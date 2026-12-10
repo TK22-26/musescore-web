@@ -173,8 +173,12 @@ printed_number() {
 phase exports
 symbols=$(nm -D --defined-only "$LIB" | awk '$2 == "T" { print $3 }')
 for s in open open64 openat openat64 __open_2 __open64_2 __openat_2 __openat64_2 \
-	ioctl close read write dup dup2 dup3 fcntl fcntl64; do
+	ioctl close read write dup dup2 dup3 fcntl fcntl64 \
+	snd_seq_open snd_seq_open_lconf snd_seq_connect_from snd_seq_event_input snd_seq_close; do
 	grep -qxF "$s" <<<"$symbols" || fail "libseqemu.so does not define $s"
+done
+for s in say resolve; do
+	! grep -qxF "$s" <<<"$symbols" || fail "libseqemu.so exports its internal $s"
 done
 
 # ----------------------------------------------------------------------
@@ -298,6 +302,28 @@ new_dir blocking
 start_seqd "$DIR"
 run_test client blocking "$BM"
 stop_seqd 0 0 0 0
+
+# ----------------------------------------------------------------------
+phase closed-handles
+# expect_said_once <text>: the test's output holds exactly one libseqemu line, and it contains <text>
+expect_said_once() {
+	local n
+	n=$(count_text "$TEST_OUT" "libseqemu: ")
+	[ "$n" -eq 1 ] || fail "${TEST_OUT##*/} holds $n libseqemu lines, not 1"
+	expect_text "$TEST_OUT" "$1"
+}
+late="after its snd_seq_close(); answered EBADFD, as is every later call on it"
+new_dir closed
+start_seqd "$DIR"
+run_test while-reading close-while-reading "$BM"
+expect_said_once "libseqemu: snd_seq_event_input() on sequencer client 129 $late"
+run_test during-read close-during-read "$BM"
+expect_said_once "libseqemu: snd_seq_event_input() on sequencer client 129 $late"
+run_test device-lists device-lists
+[ "$(count_text "$TEST_OUT" "libseqemu: ")" -eq 0 ] || fail "device-lists made libseqemu say something"
+stop_seqd 0 0 0 0
+expect_text "$SEQD_LOG" "(MuseScore) port 0 subscribed to Browser MIDI"
+expect_text "$SEQD_LOG" "(blocked) port 0 subscribed to Browser MIDI"
 
 # ----------------------------------------------------------------------
 phase alsa-utils

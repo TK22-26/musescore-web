@@ -1,6 +1,7 @@
 # Userspace ALSA sequencer: seqd and libseqemu.so (see README.md).
 #
-#   make                 build $(O)/seqd and $(O)/libseqemu.so
+#   make                 build $(O)/seqd and $(O)/libseqemu.so (needs
+#                        libasound2-dev for alsa-lib's headers)
 #   make test            also build $(O)/seqemu-test (needs libasound2-dev)
 #                        and run ../../tests/seqemu/run-tests.sh (needs
 #                        alsa-utils)
@@ -36,11 +37,16 @@ $(O):
 $(O)/seqd: $(SEQD_SOURCES) $(SEQD_HEADERS) | $(O)
 	$(CC) $(SEQEMU_CFLAGS) -o $@ $(SEQD_SOURCES) $(LDFLAGS)
 
-$(O)/libseqemu.so: $(SRCDIR)/libseqemu.c $(SRCDIR)/seqemu_proto.h | $(O)
-	$(CC) $(SEQEMU_CFLAGS) -fPIC -shared -pthread -Wl,-z,defs -o $@ $(SRCDIR)/libseqemu.c $(LDFLAGS) -ldl
+LIB_SOURCES := $(SRCDIR)/libseqemu.c $(SRCDIR)/libseqemu_guard.c
+LIB_HEADERS := $(SRCDIR)/libseqemu.h $(SRCDIR)/seqemu_proto.h
+
+# alsa-lib's headers (libasound2-dev) declare what libseqemu_guard.c interposes;
+# the library does not link alsa-lib, it finds it at run time.
+$(O)/libseqemu.so: $(LIB_SOURCES) $(LIB_HEADERS) | $(O)
+	$(CC) $(SEQEMU_CFLAGS) -fPIC -shared -pthread -Wl,-z,defs -o $@ $(LIB_SOURCES) $(LDFLAGS) -ldl
 
 $(O)/seqemu-test: $(TESTDIR)/seqemu_test.c $(SRCDIR)/seqemu_proto.h | $(O)
-	$(CC) $(SEQEMU_CFLAGS) -I$(SRCDIR) -o $@ $(TESTDIR)/seqemu_test.c $(LDFLAGS) -lasound
+	$(CC) $(SEQEMU_CFLAGS) -pthread -I$(SRCDIR) -o $@ $(TESTDIR)/seqemu_test.c $(LDFLAGS) -lasound
 
 test: all $(O)/seqemu-test
 	bash $(TESTDIR)/run-tests.sh $(abspath $(O))
