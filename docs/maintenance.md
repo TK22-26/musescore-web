@@ -83,6 +83,7 @@ no spare, a limit of 3 and a 20-second grace period for the tab checks.
 | TLS | Every MuseScore session of the run logs Qt's OpenSSL backend as active (Qt loads OpenSSL at run time; the image's OpenSSL 3 serves both platforms), so MuseScore's online features have HTTPS |
 | Scores guard, settings guard | A missing or unwritable `/scores` mount, or `EXIT_ON_APP_CLOSE=true`, stops the container with an explicit message |
 | Deployments | A second deployment from its own directory and port runs beside the first |
+| Local network | That second deployment is published with `MUSESCORE_BIND` set to the runner's network address: Docker publishes it there alone, and `127.0.0.1` refuses the connection. Chrome opening that address is given the ready spare and renders it (the stream's and instance API's same-origin checks accept the network address without `MUSESCORE_ORIGIN`); a stream request naming another address of the host is refused with 403 |
 | Inventory | Qt version, Debian package list, bundled libraries and notices recorded for compliance |
 | Crashes | No process of the image dumped core at any point of the test, whether or not a gate depended on it, other than a known upstream crash (below). The test hands every core dump on the machine to `tests/core-handler.sh` while it runs. The diagnostics' `crashes/` folder lists each dump with where it faulted (`dumps.tsv`) and has a gdb backtrace of each dump from the image |
 

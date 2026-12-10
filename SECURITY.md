@@ -13,7 +13,7 @@ The defaults are chosen so that a fresh deployment is not reachable from the net
 
 | Default | Why |
 | --- | --- |
-| Port published on `127.0.0.1:3001` only | Reach it through an SSH tunnel, a VPN, or an authenticated reverse proxy on the same host |
+| Port published on `127.0.0.1:3001` only | Reach it through an SSH tunnel, a VPN, or an authenticated reverse proxy on the same host. `MUSESCORE_BIND` publishes it on the server's address on a local network instead, and there only; verified by the release tests |
 | `PASSWORD` is required by `compose.yaml` | Basic authentication is always on, in the front proxy, for every page, the instance list and every MuseScore. It is defence in depth, not an internet-grade login |
 | One port, TLS in the front proxy | nginx terminates HTTPS on port 3001 and is the only TCP listener. Each MuseScore's Selkies session listens on a Unix socket that only the proxy and the session manager use. Verified by the release tests |
 | The instance API acts only for its own pages | Browsers send a cached login with requests from other sites, so the session manager refuses to start or stop a MuseScore unless the request comes from the page's own origin (or `MUSESCORE_ORIGIN`). Verified by the release tests |
@@ -26,8 +26,12 @@ The defaults are chosen so that a fresh deployment is not reachable from the net
 | MuseScore runs as the unprivileged `abc` user (your `PUID`/`PGID`) | Verified by the release tests |
 | No Docker-in-Docker, Steam, gamepad or webcam shims | `START_DOCKER=false`, `NO_STEAM`, `NO_GAMEPAD`, `NO_WEBCAM` |
 
-Do **not** publish port 3001 to the internet. For remote access beyond an SSH tunnel, use
-WireGuard/Tailscale or a reverse proxy with real authentication (OIDC, client certificates). If the proxy
+Do **not** publish port 3001 to the internet. On a local network, name the server's address there in
+`MUSESCORE_BIND`, not `0.0.0.0`: `0.0.0.0` publishes on every interface, a public one included, and
+Docker forwards published ports before host firewalls such as ufw or firewalld see the traffic
+([Docker and ufw](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)).
+Everyone on that network who has the password can use every score. For remote access beyond an SSH
+tunnel, use WireGuard/Tailscale or a reverse proxy with real authentication (OIDC, client certificates). If the proxy
 rewrites the `Host` header, set `MUSESCORE_ORIGIN` to the address users open. See the
 [Selkies security guide](https://docs.linuxserver.io/selkies/user-guide/security/) and
 [reverse-proxy guide](https://docs.linuxserver.io/selkies/user-guide/reverse-proxy/).

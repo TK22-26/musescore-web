@@ -25,9 +25,16 @@ docker compose logs --tail 200 musescore
 
 - Is the container running and initialised? `docker compose ps`, then look for `[ls.io-init] done.` in the
   log.
-- The port is bound to the server's loopback address only. Connect through the SSH tunnel
-  (`ssh -N -L 3001:127.0.0.1:3001 user@server`) and open `https://localhost:3001`. Plain `http://` to port
-  3001 does not work.
+- By default the port is bound to the server's loopback address only. Connect through the SSH tunnel
+  (`ssh -N -L 3001:127.0.0.1:3001 user@server`) and open `https://localhost:3001`, or publish it on your
+  local network ([deployment.md](deployment.md#on-your-local-network)). Plain `http://` to port 3001 does
+  not work.
+- **From another device on your network**: the address you open must be the one `MUSESCORE_BIND` names,
+  with `https://` and the port. `docker compose port musescore 3001` shows where the deployment is
+  published.
+- **The container does not start, and Docker reports `cannot assign requested address`**: the server no
+  longer has the address `MUSESCORE_BIND` names (a new DHCP lease, for example). Set its current address
+  and run `docker compose up -d`, and give the server a fixed address.
 - A certificate warning is expected with the self-signed certificate. Verify the fingerprint as described in
   [deployment.md](deployment.md#certificate).
 - A repeated login prompt means the username or password is wrong. Both come from `.env`. Recreate the
