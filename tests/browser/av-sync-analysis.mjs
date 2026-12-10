@@ -35,20 +35,30 @@
 //   - ATSC IS-191: sound never more than 15 ms ahead of the picture, nor more
 //     than 45 ms behind it. The middle 80 % of bars (p10 to p90) must be within
 //     this: single bars vary by a video frame or two (17 ms at 60 fps) as the
-//     cursor is captured, encoded and presented;
+//     cursor is captured, encoded and presented. It must hold throughout the
+//     run, not on average: each third of the measured bars, in order, is judged
+//     on its own, so an offset that leaves the window towards the end fails;
 //   - ITU-R BT.1359: viewers detect sound 45 ms ahead or 125 ms behind. No bar
-//     may be beyond that;
-//   - and the offset must not wander: its fitted change from the first
-//     measured bar to the last, over at least 50 bars (about a minute), within
-//     15 ms. With the jitter of single bars, fewer bars or a tighter limit
-//     would fail on noise instead of on drift.
+//     may be beyond that.
+// How far the offset changes over the run is reported (drift, the fitted
+// change from the first measured bar to the last) but not judged: the page's
+// lip sync changes it on purpose. The sync lets the offset rest anywhere in
+// its deadband (10 ms either way of its aim, 15 ms late) and moves it in a
+// step when it follows the picture: 10 to 30 s into playback, Chrome's
+// expected display time steps down by a refresh, and the sync then trades its
+// delay on the sound for a hold on the picture. A line fitted through such a
+// step reads it as drift. In the 8 CI recordings since the sync aims 15 ms
+// late, the fitted change over the run was -15.3 to -0.9 ms, while over each
+// stretch of 28 bars or more in which the sync held still it was -5.4 to 6.1
+// ms. An offset that creeps out of the window fails in the third where it
+// leaves it.
 export const GATE = Object.freeze({
   barMs: 1000,
   windowMinMs: -15, // ATSC IS-191 (positive: sound late)
   windowMaxMs: 45,
   detectableMinMs: -45, // ITU-R BT.1359
   detectableMaxMs: 125,
-  maxDriftMs: 15, // fitted change of delta over the measured bars
+  parts: 3, // the IS-191 window is judged in each third of the measured bars
   minValidBars: 50,
   minJoinRate: 0.9, // presented frames whose mediaTime is a decoded frame's timestamp
   skipBars: 3, // start-up transient
@@ -297,12 +307,24 @@ export function analyse(raw, { bars, baselineEnd }) {
   const m = metrics.deltaMs;
   m.min = round(sorted[0]);
   m.max = round(sorted[sorted.length - 1]);
-  if (m.p10 < GATE.windowMinMs || m.p90 > GATE.windowMaxMs) {
-    fail(`the middle 80 % of bars are ${m.p10} to ${m.p90} ms, outside ${GATE.windowMinMs} to ${GATE.windowMaxMs} ms (ATSC IS-191; positive: sound late)`);
+  metrics.parts = [];
+  for (let p = 0; p < GATE.parts; p++) {
+    const part = deltas.slice(Math.round((p * deltas.length) / GATE.parts),
+      Math.round(((p + 1) * deltas.length) / GATE.parts));
+    const values = part.map((d) => d.deltaMs).sort((a, b) => a - b);
+    metrics.parts.push({
+      bars: `${part[0].bar}-${part[part.length - 1].bar}`,
+      median: round(percentile(values, 0.5)),
+      p10: round(percentile(values, 0.1)),
+      p90: round(percentile(values, 0.9)),
+    });
+  }
+  const outside = metrics.parts.filter((q) => q.p10 < GATE.windowMinMs || q.p90 > GATE.windowMaxMs);
+  if (outside.length > 0) {
+    fail(`the middle 80 % of the bars is outside ${GATE.windowMinMs} to ${GATE.windowMaxMs} ms (ATSC IS-191; positive: sound late) in ${outside.length} of the run's ${GATE.parts} thirds: ${outside.map((q) => `bars ${q.bars} are ${q.p10} to ${q.p90} ms`).join(', ')}`);
   }
   if (m.min < GATE.detectableMinMs || m.max > GATE.detectableMaxMs) {
     fail(`bars range from ${m.min} to ${m.max} ms, beyond the detectable ${GATE.detectableMinMs} to ${GATE.detectableMaxMs} ms (ITU-R BT.1359)`);
   }
-  if (Math.abs(m.drift) > GATE.maxDriftMs) fail(`offset drifts by ${m.drift} ms over the run, more than ${GATE.maxDriftMs} ms`);
   return done();
 }

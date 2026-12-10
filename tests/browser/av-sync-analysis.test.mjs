@@ -126,11 +126,23 @@ test('fails on a single bar out of sync enough to notice', () => {
   assert.match(result.problems.join(' '), /beyond the detectable -45 to 125 ms \(ITU-R BT.1359\)/);
 });
 
-test('fails when the offset wanders over the run', () => {
-  const { raw, baselineEnd } = recording({ deltaMs: 0, extraMs: (k) => 0.5 * k });
+test('fails when the offset wanders out of the window late in the run, though the run as a whole is inside it', () => {
+  // 0 ms rising to 57 ms, seen a frame apart: the middle 80 % of all bars is 2 to 35 ms, of the
+  // last third 35 to 51 ms
+  const { raw, baselineEnd } = recording({ deltaMs: 0, extraMs: (k) => 0.9 * k });
   const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.ok(result.metrics.deltaMs.p90 <= GATE.windowMaxMs, JSON.stringify(result.metrics.deltaMs));
   assert.equal(result.passed, false);
-  assert.match(result.problems.join(' '), /drifts by/);
+  assert.deepEqual(result.problems.length, 1, result.problems.join('; '));
+  assert.match(result.problems[0], /outside -15 to 45 ms \(ATSC IS-191; positive: sound late\) in 1 of the run's 3 thirds: bars 4\d-64 are/);
+});
+
+test('passes a step the lip sync makes within the window, which a fitted line reads as drift', () => {
+  // the sync shedding a delay on the sound for a hold on the picture: 25 ms late, then 10
+  const { raw, baselineEnd } = recording({ deltaMs: 10, extraMs: (k) => (k < 15 ? 15 : 0) });
+  const result = analyse(raw, { bars: BARS, baselineEnd });
+  assert.deepEqual(result.problems, []);
+  assert.ok(result.metrics.deltaMs.drift < -15, JSON.stringify(result.metrics.deltaMs));
 });
 
 test('fails on a missing note onset instead of mispairing bars', () => {

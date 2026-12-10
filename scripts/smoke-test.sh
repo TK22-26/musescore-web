@@ -751,7 +751,7 @@ log "CPU while playing: $(head -1 "${OUT}/av-sync-cpu.txt"); the busiest: $(sed 
         (inst == "-" ? "" : " [" inst "]"), $1; sep = ", "}')"
 (( browser_status == 0 )) \
     || fail av-sync "$(jq -r '.error // "the browser check failed"' "${OUT}/browser-result-avsync.json" 2>/dev/null) (see av-sync.json, browser-avsync-playing.png)"
-pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms and the picture \(.lipSync.holdMs.min) to \(.lipSync.holdMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
+pass av-sync "$(jq -r '.metrics | "sound after cursor: median \(.deltaMs.median) ms, p10 \(.deltaMs.p10), p90 \(.deltaMs.p90), from \(.deltaMs.min) to \(.deltaMs.max), middle 80 % by third \([.parts[] | "\(.p10) to \(.p90)"] | join(", ")), drift \(.deltaMs.drift) over \(.validBars) bars; lip sync on, holding the sound back \(.lipSync.delayMs.min) to \(.lipSync.delayMs.max) ms and the picture \(.lipSync.holdMs.min) to \(.lipSync.holdMs.max) ms; \(.video.size) at \(.video.frameRate) fps; output device latency \(.audio.outputLatencyMs) ms, not counted"' "${OUT}/av-sync.json")"
 
 # ---- browser MIDI: a keyboard on the user's computer plays into MuseScore ----------
 # The browser plays C4, E4, G4 and C5 on a stand-in Web MIDI keyboard (tests/browser/midi-hooks.js)
@@ -1014,6 +1014,10 @@ K="$(jq -r .id <<< "${created% *}")"
 wait_for "MuseScore running in ${K:0:8}" 120 musescore_running "${K}" || fail restart-rescue "no MuseScore in ${K:0:8}"
 as_app cp "${SHARED}" "${STATE}/instances/${K}/data/MuseScore/MuseScore4/new_project.mscz"
 docker kill "${CONTAINER}" > /dev/null
+# docker kill returns once the signal is sent: until the container has exited, compose up finds it
+# running and leaves it, and a killed container counts as stopped by hand, so its restart policy
+# (unless-stopped) does not start it again
+docker wait "${CONTAINER}" > /dev/null
 compose up -d --no-build --pull never
 wait_for "web endpoint answering" 120 https_up || fail restart-rescue "HTTPS endpoint did not come back"
 wait_for "session manager answering" 120 manager_up || fail restart-rescue "the session manager did not come back"

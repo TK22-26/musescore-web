@@ -113,5 +113,5 @@ await run.run(async (browser) => {
     throw new Error(analysis.problems.join('; '));
   }
   const m = analysis.metrics.deltaMs;
-  run.step(`sound after cursor: median ${m.median} ms (p10 ${m.p10}, p90 ${m.p90}, drift ${m.drift}) over ${analysis.metrics.validBars} bars`);
+  run.step(`sound after cursor: median ${m.median} ms (p10 ${m.p10}, p90 ${m.p90}; by third ${analysis.metrics.parts.map((q) => `${q.p10} to ${q.p90}`).join(', ')}; drift ${m.drift}) over ${analysis.metrics.validBars} bars`);
 });
