@@ -918,6 +918,10 @@ K="$(jq -r .id <<< "${created% *}")"
 wait_for "MuseScore running in ${K:0:8}" 120 musescore_running "${K}" || fail restart-rescue "no MuseScore in ${K:0:8}"
 as_app cp "${SHARED}" "${STATE}/instances/${K}/data/MuseScore/MuseScore4/new_project.mscz"
 docker kill "${CONTAINER}" > /dev/null
+# docker kill returns once the signal is sent: until the container has exited, compose up finds it
+# running and leaves it, and a killed container counts as stopped by hand, so its restart policy
+# (unless-stopped) does not start it again
+docker wait "${CONTAINER}" > /dev/null
 compose up -d --no-build --pull never
 wait_for "web endpoint answering" 120 https_up || fail restart-rescue "HTTPS endpoint did not come back"
 wait_for "session manager answering" 120 manager_up || fail restart-rescue "the session manager did not come back"
