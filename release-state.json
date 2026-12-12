@@ -319,23 +319,23 @@
       ]
     },
     "image": {
-      "digest": "sha256:8dce362b1a1fe5dbe200efa36be024391e121d3e8929af93385de2c592729a47",
+      "digest": "sha256:6023478d2a964cf66864e0abfb0f76351e90c05c8904906fd28ea55d6707dbb2",
       "name": "ghcr.io/tk22-26/musescore-web",
       "platforms": {
-        "linux/amd64": "sha256:cc1a86177bb359504f7afb91563ae0fd7c5f8f49a815a771144379de7b0a4cc1",
-        "linux/arm64": "sha256:816f3e4db1a9d0e57e9408bddfb90052412e50bba6363c2efc69b0e6e72316e9"
+        "linux/amd64": "sha256:7951955c7cb857b5b6779d3f49208dca32d94af4c809b4babea9d2e9b382b316",
+        "linux/arm64": "sha256:ab3b0e49a7d79d2d86e93327c4a5d42c45ed1c3a4ac8b0026073033435fa4c40"
       },
       "tags": [
         "4.7.8",
-        "4.7.8-build.48585546147.1",
+        "4.7.8-build.49031677556.1",
         "latest"
       ]
     },
-    "input_id": "1f23f50e1db15477b28d58dfb979bc65cd94eb6615aac11822b904ba6aaa8421",
+    "input_id": "5cf80b922dd3090b9e5a60d7fd4b138efca1893c8e95a81b6f900d3bcca7c51f",
     "inputs": {
       "base_image": {
-        "digest": "sha256:a6358fc735908de98a673a832c80b359958cc54594d33b6f8d60adc6da71c8d7",
-        "reference": "ghcr.io/linuxserver/baseimage-selkies:debiantrixie@sha256:a6358fc735908de98a673a832c80b359958cc54594d33b6f8d60adc6da71c8d7",
+        "digest": "sha256:eb20152fcf002a3dcbe1af86277b42af9c03d6fad31d03666dac63ec793b4103",
+        "reference": "ghcr.io/linuxserver/baseimage-selkies:debiantrixie@sha256:eb20152fcf002a3dcbe1af86277b42af9c03d6fad31d03666dac63ec793b4103",
         "registry": "ghcr.io",
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
@@ -379,9 +379,9 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-10T16:26:34+00:00",
+    "published_at": "2026-12-12T22:30:49+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/48585546147"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/49031677556"
   },
   "schema": 1
 }
