@@ -31,7 +31,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oci_registry import INDEX_MEDIA_TYPES, Registry, RegistryError, http  # noqa: E402
+from oci_registry import INDEX_MEDIA_TYPES, Registry, RegistryAccessDenied, RegistryError, http  # noqa: E402
 
 UPSTREAM_REPO = "musescore/MuseScore"
 GITHUB_API = "https://api.github.com"
@@ -247,8 +247,17 @@ def resolve_platform_assets(release: dict, version: str) -> list[dict]:
 # Registry access (GHCR)
 # --------------------------------------------------------------------------
 
-def resolve_base_image() -> dict:
-    found = Registry(f"{BASE_REGISTRY}/{BASE_REPOSITORY}").manifest(BASE_TAG)
+def resolve_base_image(credentials: tuple[str, str] | None = None) -> dict:
+    image = f"{BASE_REGISTRY}/{BASE_REPOSITORY}"
+    log(f"Resolving {image}:{BASE_TAG} ({'authenticated' if credentials else 'anonymous'})")
+    try:
+        found = Registry(image, credentials).manifest(BASE_TAG)
+    except RegistryAccessDenied:
+        if not credentials:
+            raise
+        # Only this public third-party image can fall back if the job token lacks access.
+        log(f"Access denied with job credentials, retrying {image} anonymously")
+        found = Registry(image).manifest(BASE_TAG)
     if found is None:
         raise DiscoveryError(f"base image {BASE_REGISTRY}/{BASE_REPOSITORY}:{BASE_TAG} not found")
     digest, media_type, raw = found
@@ -398,7 +407,10 @@ def main() -> int:
     version = tag[1:]
     commit = resolve_tag_commit(tag)
     platforms = resolve_platform_assets(release, version)
-    base_image = resolve_base_image()
+    actor = os.environ.get("GITHUB_ACTOR")
+    token = os.environ.get("GITHUB_TOKEN")
+    credentials = (actor, token) if actor and token else None
+    base_image = resolve_base_image(credentials)
     packaging_sha256, packaging_files = packaging_hash(args.repo_root.resolve())
 
     inputs = {
@@ -420,11 +432,6 @@ def main() -> int:
     if args.no_registry_check:
         build, reason = True, "validation build (registry state not consulted)"
     else:
-        credentials = None
-        token = os.environ.get("GITHUB_TOKEN", "")
-        actor = os.environ.get("GITHUB_ACTOR", "")
-        if token and actor:
-            credentials = (actor, token)
         latest = load_state(args.repo_root / args.state)
         build, reason = decide(latest, record, force=args.force, historical=historical,
                                image=args.image, credentials=credentials)

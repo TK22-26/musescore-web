@@ -98,6 +98,9 @@ jobs:
     name: Resolve inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
     outputs:
       record: ${{ steps.discover.outputs.record }}
       version: ${{ steps.discover.outputs.version }}
