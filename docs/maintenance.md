@@ -44,6 +44,18 @@ This page is for whoever maintains the repository. Users only need [updating.md]
 platform stops the run before anything is pushed. A failure after the build tags are pushed leaves `latest`
 on the previous good digest; the next scheduled run sees that the state is unchanged and rebuilds.
 
+### Registry rate limits
+
+CI and release discovery use the job's read-only package access to resolve the Selkies base image.
+Without credentials, or if GHCR denies the job token access to that public image, discovery tries
+an anonymous pull of its manifest. The published image check keeps its own credentials and
+`verify-public` always runs anonymously.
+
+On HTTP 429 the Python registry client waits 15, 30, 60 and 120 seconds between attempts, adding
+up to five seconds of jitter each time. It respects longer `Retry-After` values within an eight-minute
+sleep budget per request. If throttling persists, discovery fails before building. A normal release
+run will check the inputs again after the limit clears.
+
 ### What the release gates prove
 
 Every gate runs on each platform, natively, against that platform's image. The candidate is deployed
