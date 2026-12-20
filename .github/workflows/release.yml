@@ -27,11 +27,13 @@ on:
       - LICENSE
       - THIRD_PARTY_NOTICES.md
       - SOURCE_COMPLIANCE.md
+      - 'patches/**'
       - 'root/**'
       - 'scripts/**'
       - 'tests/**'
       - .github/workflows/release.yml
       - .github/workflows/build-test.yml
+      - .github/workflows/selkies.yml
       - .github/workflows/source.yml
 
 permissions: {}

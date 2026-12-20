@@ -13,10 +13,10 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  1 file changed, 6 insertions(+)
 
 diff --git a/crates/pcmflux/src/lib.rs b/crates/pcmflux/src/lib.rs
-index 74949752..02cfd5b2 100644
+index 125ac41b..bfeaad03 100644
 --- a/crates/pcmflux/src/lib.rs
 +++ b/crates/pcmflux/src/lib.rs
-@@ -628,6 +628,12 @@ impl AudioFrame {
+@@ -638,6 +638,12 @@ impl AudioFrame {
      pub fn channels(&self) -> u8 {
          self.channels
      }
