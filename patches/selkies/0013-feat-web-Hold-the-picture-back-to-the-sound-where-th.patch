@@ -86,14 +86,14 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  web/selkies-web-core/lib/av-sync.ts       | 190 ++++--
  web/selkies-web-core/lib/present-meter.ts |  37 +-
  web/selkies-web-core/selkies-wr-core.ts   |   1 +
- web/selkies-web-core/selkies-ws-core.ts   | 794 +++++++++++++---------
- 12 files changed, 873 insertions(+), 453 deletions(-)
+ web/selkies-web-core/selkies-ws-core.ts   | 792 +++++++++++++---------
+ 12 files changed, 872 insertions(+), 452 deletions(-)
 
 diff --git a/crates/selkies/src/settings/table.rs b/crates/selkies/src/settings/table.rs
-index eeabf93f..2353b968 100644
+index 04abf020..06e61084 100644
 --- a/crates/selkies/src/settings/table.rs
 +++ b/crates/selkies/src/settings/table.rs
-@@ -527,7 +527,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
+@@ -555,7 +555,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
          name: "av_sync",
          kind: Kind::Bool,
          default: "False",
@@ -103,10 +103,10 @@ index eeabf93f..2353b968 100644
          allowed: &[],
          value_range: None,
 diff --git a/crates/selkies/src/ws/protocol.rs b/crates/selkies/src/ws/protocol.rs
-index 005b1217..4d5649a4 100644
+index c04de8e8..46aca9f7 100644
 --- a/crates/selkies/src/ws/protocol.rs
 +++ b/crates/selkies/src/ws/protocol.rs
-@@ -25,7 +25,7 @@
+@@ -30,7 +30,7 @@
  //! is its screen capture, an audio frame's the capture of its first sample
  //! (`crate::audio::CaptureClock`); a frame the server holds no capture instant for goes out
  //! unwrapped. Only the difference between the two streams means anything to the page, which
@@ -116,10 +116,10 @@ index 005b1217..4d5649a4 100644
  use std::io::Read;
  
 diff --git a/docs/settings.md b/docs/settings.md
-index 4b58a63b..edc62cef 100644
+index 85c1c74e..94689e95 100644
 --- a/docs/settings.md
 +++ b/docs/settings.md
-@@ -68,7 +68,7 @@ Server-to-client audio and the microphone uplink.
+@@ -69,7 +69,7 @@ Server-to-client audio and the microphone uplink.
  | `--audio-frame-duration-ms`<br>`SELKIES_AUDIO_FRAME_DURATION_MS` | `10`<br>enum: one of `2.5`, `5`, `10`, `20`, `40`, `60` | Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent, and the client buffers a fixed number of frames) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value. |
  | `--audio-redundancy`<br>`SELKIES_AUDIO_REDUNDANCY` | `true`<br>bool | Enable Opus RED (RFC 2198) audio redundancy to cut dropouts/concealment under packet loss. On by default; carries prior frames as redundancy on WebRTC (browsers de-RED natively, plain-opus fallback for peers that decline) and, on WebSocket, is gated on every client supporting it. |
  | `--audio-redundancy-distance`<br>`SELKIES_AUDIO_REDUNDANCY_DISTANCE` | `2`<br>int, 0 to 4 | Number of prior Opus frames carried as RED redundancy when audio_redundancy is enabled (0-4; higher survives longer loss bursts at proportionally more bandwidth). |
@@ -129,7 +129,7 @@ index 4b58a63b..edc62cef 100644
  | `--microphone-enabled`<br>`SELKIES_MICROPHONE_ENABLED` | `false`<br>bool | Enable client-to-server microphone forwarding. |
  
 diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
-index 56d79ad2..dd891259 100644
+index 8dab5997..2f2ec05a 100644
 --- a/tests/tools/av_sync_audit.ts
 +++ b/tests/tools/av_sync_audit.ts
 @@ -13,15 +13,18 @@
@@ -361,10 +361,10 @@ index 3408ae08..1a2ba2c0 100644
  /** Module sources a worker splices in whole, by their `?raw` import name. */
  const RAW_SOURCES: Record<string, () => string> = {
 diff --git a/tests/tools/socket_worker_audio_audit.ts b/tests/tools/socket_worker_audio_audit.ts
-index 20034c22..b4297877 100644
+index 9e2f5673..8b8cd438 100644
 --- a/tests/tools/socket_worker_audio_audit.ts
 +++ b/tests/tools/socket_worker_audio_audit.ts
-@@ -18,7 +18,13 @@
+@@ -20,7 +20,13 @@
   * carries timed and bare messages both takes each as it came. A malformed one
   * is logged and goes nowhere; one whose capture is at or before the clock's
   * origin is logged and its message routed untimed. Every byte count takes a
@@ -379,7 +379,7 @@ index 20034c22..b4297877 100644
   *
   * Prints one PASS/FAIL line per check and exits non-zero if any failed.
   * @module
-@@ -43,6 +49,7 @@ class FakeWebSocket {
+@@ -45,6 +51,7 @@ class FakeWebSocket {
    bufferedAmount = 0;
    sent: unknown[] = [];
    onmessage: ((event: { data: unknown }) => void) | null = null;
@@ -387,7 +387,7 @@ index 20034c22..b4297877 100644
    constructor() { FakeWebSocket.last = this; }
    send(d: unknown): void { this.sent.push(d); }
    close(): void {}
-@@ -132,5 +139,86 @@ socket.onmessage({ data: new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0, 1, 0x07, 0x0
+@@ -175,5 +182,86 @@ socket.onmessage({ data: new Uint8Array([0x0a, 0, 0, 0, 0, 0, 0, 0, 1, 0x07, 0x0
  console.error = logError;
  check('a malformed timed message is logged and goes nowhere',
    errors.length === 1 && toPage.length + toDecoder.length + toVideo.length === before, errors);
@@ -612,7 +612,7 @@ index d0600476..60912a2a 100644
  console.log(`[track-generator] ${passed}/${passed + failed} passed`);
  process.exit(failed ? 1 : 0);
 diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
-index 47182d9f..8cac5cb6 100644
+index a6f7b748..8a7fedcf 100644
 --- a/web/selkies-web-core/lib/av-sync.ts
 +++ b/web/selkies-web-core/lib/av-sync.ts
 @@ -5,18 +5,22 @@
@@ -645,7 +645,7 @@ index 47182d9f..8cac5cb6 100644
 + * nothing here runs and the wire is unchanged.
   *
   * The wire. A page that plays audio (the primary display's, where workers
-  * run) sends `_avsync,1` on the first `server_settings` of a connection that
+  * run) sends `_avsync,2` on the first `server_settings` of a connection that
 @@ -30,9 +34,12 @@
   * carries both: a bare message is played or shown as without the sync and is
   * absent from the lags, neither counted as zero nor filled in. A timed
@@ -1049,10 +1049,10 @@ index 17f60833..7ec6f081 100644
      if (counted) timer = setTimeout(follow, DELAY_SAMPLE_MS);
      else follow();
 diff --git a/web/selkies-web-core/selkies-wr-core.ts b/web/selkies-web-core/selkies-wr-core.ts
-index 2e66e170..3a15341b 100644
+index e17b9b5c..8d022ec9 100644
 --- a/web/selkies-web-core/selkies-wr-core.ts
 +++ b/web/selkies-web-core/selkies-wr-core.ts
-@@ -2716,6 +2716,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
+@@ -2778,6 +2778,7 @@ export default function webrtc(): {initialize: () => void, cleanup: () => void}
  				presentWatch = watchVideo(videoElement, presentMeter, (frame: VideoFrameCallbackMetadata): ReportedFrame => ({
  					delay: typeof frame.receiveTime === 'number' ? frame.presentationTime - frame.receiveTime : NaN,
  					capture: NaN,
@@ -1061,10 +1061,10 @@ index 2e66e170..3a15341b 100644
  			}
  			return;
 diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
-index 5b3998e1..439a58a5 100644
+index ced17de2..9fe9f3bb 100644
 --- a/web/selkies-web-core/selkies-ws-core.ts
 +++ b/web/selkies-web-core/selkies-ws-core.ts
-@@ -166,7 +166,9 @@ import { createStripeClock } from './lib/stripe-clock.ts';
+@@ -182,7 +182,9 @@ import { createStripeClock } from './lib/stripe-clock.ts';
  import { createChunkStamp } from './lib/chunk-stamp.ts';
  import { createFrameFit } from './lib/fit-frame.ts';
  import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
@@ -1073,9 +1073,9 @@ index 5b3998e1..439a58a5 100644
 +import { createPictureHold } from './lib/picture-hold.ts';
 +import type { PictureHold } from './lib/picture-hold.ts';
  import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
- import { DecodePace } from './lib/decode-pace.ts';
- import { DecodeGate } from './lib/decode-gate.ts';
-@@ -381,7 +383,7 @@ type VideoWorkerMessage = { ack?: boolean } & (
+ import { operatorScalingDpi, screenScopedKey, watchScreen } from './lib/screen-scaling.ts';
+ import type { ScreenWatch } from './lib/screen-scaling.ts';
+@@ -417,7 +419,7 @@ type VideoWorkerMessage = { ack?: boolean } & (
    | { type: 'wireDims'; w: number; h: number }
    | { type: 'mode'; mode: string; jpegDecode?: boolean; track?: MediaStreamTrack }
    | { type: 'videoLag'; at: number; lag: number }
@@ -1084,16 +1084,16 @@ index 5b3998e1..439a58a5 100644
  );
  
  /** What the worker-held socket's worker posts to the page. */
-@@ -428,6 +430,8 @@ interface SessionSocket {
-   connectWebcam?(port: MessagePort): void;
-   /** Starts the worker's frame acknowledgements over. */
+@@ -467,6 +469,8 @@ interface SessionSocket {
    resetVideoAck?(): void;
+   /** Has the worker send a page's ping, numbered on its own counter. */
+   ping?(key: number): void;
 +  /** Sets the A/V sync's hold on the picture the worker holds video by, in ms (lib/picture-hold.ts). */
 +  setPictureHold?(ms: number): void;
  }
  let websocket: SessionSocket | null;
- let clientMode: string | null = null;
-@@ -488,7 +492,7 @@ let sinkPlayRefused = false;
+ const pagePings = createPagePings();
+@@ -542,7 +546,7 @@ let sinkPlayRefused = false;
   * cssText every frame.
   */
  let canvasGeomDirty = true;
@@ -1102,7 +1102,7 @@ index 5b3998e1..439a58a5 100644
  /** JPEG stripes handed to a decoder that have not reached the queue yet. */
  let jpegStripeDecodesPending = 0;
  let isVideoPipelineActive = true;
-@@ -764,6 +768,10 @@ let vncStripeDecoders: Record<string, StripeDecoder> = {};
+@@ -844,6 +848,10 @@ let vncStripeDecoders: Record<string, StripeDecoder> = {};
   * wedging the row for up to half the id space.
   */
  const JPEG_STRIPE_REORDER_WINDOW = 256;
@@ -1113,7 +1113,7 @@ index 5b3998e1..439a58a5 100644
  let stripeDecodeSoftErrors: Record<string, { count: number; last: number }> = {};
  let wakeLockSentinel: WakeLockSentinel | null = null;
  let currentEncoderMode = 'h264enc';
-@@ -1418,13 +1426,19 @@ const pageShown = createPresentMeter((land: () => void): number => requestAnimat
+@@ -1719,13 +1727,19 @@ const pageShown = createPresentMeter((land: () => void): number => requestAnimat
  let videoWatch: VideoWatch | null = null;
  let shownSampledAt = 0, notShown = 0;
  
@@ -1135,7 +1135,7 @@ index 5b3998e1..439a58a5 100644
  /**
   * The most frame stamps kept: a `<video>` reports a frame once every
   * `DELAY_SAMPLE_MS` once its playback quality counts, so the stamps of the
-@@ -1438,11 +1452,12 @@ const STAMPS_KEPT = 256;
+@@ -1739,11 +1753,12 @@ const STAMPS_KEPT = 256;
   * @param timestamp In microseconds.
   * @param arrival Epoch ms, NaN or 0 where unknown.
   * @param capture ms on the server's clock, NaN where unknown.
@@ -1150,7 +1150,7 @@ index 5b3998e1..439a58a5 100644
  }
  
  /**
-@@ -1460,11 +1475,11 @@ function takeStamp(timestamp: number): FrameStamp {
+@@ -1761,11 +1776,11 @@ function takeStamp(timestamp: number): FrameStamp {
   * What is known of the frame the page's `<video>` reports, found by the media
   * time a track generator keeps from the frame's timestamp.
   * @param frame
@@ -1164,7 +1164,7 @@ index 5b3998e1..439a58a5 100644
  };
  
  /** Follows the page's `<video>` from a fresh count while the stats are open or the A/V sync is on, and stops following it otherwise. */
-@@ -1479,17 +1494,18 @@ function followVideo(): void {
+@@ -1780,17 +1795,18 @@ function followVideo(): void {
   * first settings turn it on asks the server for timed media (`requested`),
   * and the sync is `on` from the first timed message (`timed`) until that
   * connection closes, so a server that never wraps leaves the page as it is
@@ -1192,7 +1192,7 @@ index 5b3998e1..439a58a5 100644
  };
  
  /**
-@@ -1529,15 +1545,16 @@ function noteTimedMedia(): void {
+@@ -1830,15 +1846,16 @@ function noteTimedMedia(): void {
    avSync.controller.reset();
    avSync.clock.reset();
    avSync.clockContext = null;
@@ -1212,7 +1212,7 @@ index 5b3998e1..439a58a5 100644
  function endAvSync(): void {
    avSync.requested = false;
    avSync.timed = false;
-@@ -1547,6 +1564,7 @@ function endAvSync(): void {
+@@ -1848,6 +1865,7 @@ function endAvSync(): void {
    avSync.stampTimer = null;
    avSync.controller.reset();
    tellWorkletSync();
@@ -1220,7 +1220,7 @@ index 5b3998e1..439a58a5 100644
    followVideo();
    publishAvSync();
  }
-@@ -1556,6 +1574,35 @@ function tellWorkletSync(): void {
+@@ -1857,6 +1875,35 @@ function tellWorkletSync(): void {
    if (audioWorkletProcessorPort) audioWorkletProcessorPort.postMessage({ type: 'sync', measure: avSync.on, delayMs: avSync.controller.delayMs });
  }
  
@@ -1256,7 +1256,7 @@ index 5b3998e1..439a58a5 100644
  /**
   * Feeds the output clock one timestamp of the running context. A context
   * that is not running plays nothing to date, and a new one plays on a
-@@ -1593,9 +1640,9 @@ function noteAudioStarts(starts: [number, number, number][]): void {
+@@ -1894,9 +1941,9 @@ function noteAudioStarts(starts: [number, number, number][]): void {
  }
  
  /**
@@ -1268,7 +1268,7 @@ index 5b3998e1..439a58a5 100644
   */
  function noteVideoLag(at: number, lag: number): void {
    if (avSync.on) avSync.controller.noteVideo(at, lag);
-@@ -1603,20 +1650,28 @@ function noteVideoLag(at: number, lag: number): void {
+@@ -1904,20 +1951,28 @@ function noteVideoLag(at: number, lag: number): void {
  
  /**
   * The sync's step on the page's metrics tick: the controller decides the
@@ -1303,7 +1303,7 @@ index 5b3998e1..439a58a5 100644
      }
    }
    publishAvSync();
-@@ -2362,23 +2417,28 @@ let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
+@@ -2598,23 +2653,28 @@ let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
  // What reaches the screen from here (lib/present-meter.ts): a canvas draw lands
  // at this thread's next animation frame, and the arrival the socket's thread
  // dated a frame with is kept by its decode timestamp until then, with the
@@ -1342,7 +1342,7 @@ index 5b3998e1..439a58a5 100644
  const stampOf = (timestamp) => {
    const stamp = stamps.get(timestamp);
    stamps.delete(timestamp);
-@@ -2434,22 +2494,23 @@ const sendNeedKey = (reason) => {
+@@ -2670,8 +2730,9 @@ const sendNeedKey = (reason) => {
  };
  const ack = () => self.postMessage({ ack: true });
  // The decoded frame waiting for the canvas, when it arrived and was captured,
@@ -1351,6 +1351,11 @@ index 5b3998e1..439a58a5 100644
 +// what the hold held it, and when the canvas last finished a draw and how
 +// long that draw took.
 +let waiting = null, waitingAt = NaN, waitingCapture = NaN, waitingHeld = 0, drawQueued = false, drawnAt = -Infinity, drawCost = 0;
+ 
+ // Answers the page's tellNextFrame once a frame has gone to the sink.
+ function tellFrame() {
+@@ -2681,18 +2742,18 @@ function tellFrame() {
+ }
  
  // Present one decoded VideoFrame on the active sink, which consumes it; at is
 -// when it arrived and capture when the server captured it, NaN where unknown.
@@ -1380,7 +1385,7 @@ index 5b3998e1..439a58a5 100644
    presentedFrames++;
    if (statsOpen) noteDecoded(f);
    if (mode === 'vtg' && writer && !closed) {
-@@ -2461,7 +2522,7 @@ function present(f, at, capture) {
+@@ -2704,7 +2765,7 @@ function present(f, at, capture) {
        return;
      }
      sinkDrops = 0;
@@ -1388,8 +1393,8 @@ index 5b3998e1..439a58a5 100644
 +    if (capture >= 0) self.postMessage({ type: 'captured', timestamp: f.timestamp, capture, held });
      // write() consumes/closes f on success; on reject (writable errored) it does NOT, so close it here to avoid leaking the frame.
      writer.write(f).catch(() => { try { f.close(); } catch (_) {} closed = true; self.postMessage({ type: 'error' }); });
-     return;
-@@ -2471,6 +2532,7 @@ function present(f, at, capture) {
+     tellFrame();
+@@ -2715,6 +2776,7 @@ function present(f, at, capture) {
    waiting = f;
    waitingAt = at;
    waitingCapture = capture;
@@ -1397,7 +1402,7 @@ index 5b3998e1..439a58a5 100644
    if (drawQueued) return;
    if (performance.now() - drawnAt >= drawCost) { drawWaiting(); return; }
    drawQueued = true;
-@@ -2488,7 +2550,7 @@ function dropWaiting() {
+@@ -2732,7 +2794,7 @@ function dropWaiting() {
  
  function drawWaiting() {
    drawQueued = false;
@@ -1406,16 +1411,16 @@ index 5b3998e1..439a58a5 100644
    if (!f) return;
    waiting = null;
    try {
-@@ -2497,7 +2559,7 @@ function drawWaiting() {
+@@ -2741,7 +2803,7 @@ function drawWaiting() {
      ctx.drawImage(f, 0, 0);
      drawnAt = performance.now();
      drawCost = drawnAt - start;
 -    if (statsOpen || capture >= 0) shown.drawn(at, capture);
 +    if (statsOpen || capture >= 0) shown.drawn(at, capture, held);
+     tellFrame();
      // Tell the page the OffscreenCanvas has real content so it can hide the
      // main canvas (hiding it before this point flashes black).
-     if (!presented) { presented = true; self.postMessage({ type: 'presented' }); }
-@@ -2520,7 +2582,7 @@ function configureDecoder(codec, w, h, software, description) {
+@@ -2765,7 +2827,7 @@ function configureDecoder(codec, w, h, software, description) {
      dec = new VideoDecoder({ output: (f) => {
                                 pace.decoded(); statsFormat = f.format; tellFacts();
                                 const stamp = stampOf(f.timestamp);
@@ -1424,7 +1429,7 @@ index 5b3998e1..439a58a5 100644
                               },
                               error: () => { closeDecoder(); self.postMessage({ type: 'decoderError' }); } });
      // configure() is synchronous, so the next chunk decodes without an async gap and
-@@ -2541,8 +2603,9 @@ function configureDecoder(codec, w, h, software, description) {
+@@ -2786,8 +2848,9 @@ function configureDecoder(codec, w, h, software, description) {
  }
  
  // frameId and reference come off the wire header; a frame that names itself
@@ -1436,7 +1441,7 @@ index 5b3998e1..439a58a5 100644
    if (!dec || dec.state !== 'configured') return;
    const decision = gate.decide(key, frameId, reference, dec.decodeQueueSize);
    pace.decided(dec.decodeQueueSize, decision !== 'decode');
-@@ -2554,7 +2617,7 @@ function decodeChunk(key, data, timestamp, frameId, reference, at, capture) {
+@@ -2799,7 +2862,7 @@ function decodeChunk(key, data, timestamp, frameId, reference, at, capture) {
    if (statsOpen) decodeStarts.set(timestamp, performance.now());
    if ((statsOpen && at > 0) || capture >= 0) {
      if (stamps.size > 64) stamps.clear();
@@ -1445,7 +1450,7 @@ index 5b3998e1..439a58a5 100644
    }
    try { dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: timestamp, data: data })); }
    catch (err) { closeDecoder(); self.postMessage({ type: 'decoderError' }); }
-@@ -2637,8 +2700,12 @@ function stripePresent() {
+@@ -2902,8 +2965,12 @@ function stripePresent() {
    compositeArrival = -Infinity;
    const capture = compositeCapture >= 0 ? compositeCapture : NaN;
    compositeCapture = -Infinity;
@@ -1459,7 +1464,7 @@ index 5b3998e1..439a58a5 100644
    }
    // A shared viewer learns JPEG's geometry from the composite itself.
    if (!stripeGeomKnown && (stripeBack.width !== wireDimsW || stripeBack.height !== wireDimsH)) {
-@@ -2649,7 +2716,7 @@ function stripePresent() {
+@@ -2914,7 +2981,7 @@ function stripePresent() {
      let f = null;
      try { f = new VideoFrame(stripeBack, { timestamp: performance.now() * 1000 }); }
      catch (err) { return; }
@@ -1468,16 +1473,16 @@ index 5b3998e1..439a58a5 100644
      return;
    }
    if (ctx) {
-@@ -2657,7 +2724,7 @@ function stripePresent() {
-       oc.width = stripeBack.width; oc.height = stripeBack.height;
+@@ -2923,7 +2990,7 @@ function stripePresent() {
      }
      try { ctx.drawImage(stripeBack, 0, 0); } catch (err) {}
+     tellFrame();
 -    if (statsOpen || capture >= 0) shown.drawn(at, capture);
 +    if (statsOpen || capture >= 0) shown.drawn(at, capture, held);
      if (!presented) { presented = true; self.postMessage({ type: 'presented' }); }
    }
  }
-@@ -2690,21 +2757,22 @@ function stripeMaybePresent() {
+@@ -2956,21 +3023,22 @@ function stripeMaybePresent() {
  }
  
  // Draws one decoded stripe at its row offset; always consumes the image. at is
@@ -1505,7 +1510,7 @@ index 5b3998e1..439a58a5 100644
    if (buffer.byteLength < 7) return;
    const head = new Uint8Array(buffer, 0, 6);
    const frameId = (head[2] << 8) | head[3];
-@@ -2729,7 +2797,7 @@ function onJpegStripe(buffer, at, capture) {
+@@ -2995,7 +3063,7 @@ function onJpegStripe(buffer, at, capture) {
      jpegLastRowId[y] = frameId;
      const h = image.displayHeight !== undefined ? image.displayHeight : image.height;
      jpegRowHeights[y] = h;
@@ -1514,7 +1519,7 @@ index 5b3998e1..439a58a5 100644
    };
    if (typeof ImageDecoder !== 'undefined') {
      let d = null;
-@@ -2744,19 +2812,21 @@ function onJpegStripe(buffer, at, capture) {
+@@ -3010,19 +3078,21 @@ function onJpegStripe(buffer, at, capture) {
    }
  }
  
@@ -1541,7 +1546,7 @@ index 5b3998e1..439a58a5 100644
      return;
    }
    if (buffer.byteLength < 13) return;
-@@ -2785,7 +2855,7 @@ function onWire(message) {
+@@ -3051,7 +3121,7 @@ function onWire(message) {
      wireCodec = codec; wireW = w; wireH = h; wireDesc = desc; wireRange = wireFullRange;
      self.postMessage({ type: 'wireDims', w: w, h: h });
    }
@@ -1550,7 +1555,7 @@ index 5b3998e1..439a58a5 100644
  }
  
  const jpegCaps = {
-@@ -2819,7 +2889,7 @@ self.onmessage = (e) => {
+@@ -3086,7 +3156,7 @@ self.onmessage = (e) => {
    if (m.type === 'decodeStats') { postDecodeStats(); return; }
    if (m.type === 'chunk') {
      // Not ready yet; the page will resend a keyframe.
@@ -1559,7 +1564,7 @@ index 5b3998e1..439a58a5 100644
      return;
    }
    if (m.type === 'wireIn') {
-@@ -2893,7 +2963,7 @@ self.onmessage = (e) => {
+@@ -3145,7 +3215,7 @@ self.onmessage = (e) => {
    }
    // Fallback: a main-thread-decoded frame transferred in.
    if (m.frame) {
@@ -1568,7 +1573,7 @@ index 5b3998e1..439a58a5 100644
      ack();
    }
  };`;
-@@ -3137,6 +3207,10 @@ function updateVideoDivert(force?: boolean): void {
+@@ -3391,6 +3461,10 @@ function updateVideoDivert(force?: boolean): void {
    // The striped flag is part of the state: a full-frame divert rolling into
    // JPEG's keeps `on` but changes the ack source and the sink upkeep.
    if (on === videoDivertOn && striped === videoDivertStriped && !force) return;
@@ -1579,7 +1584,7 @@ index 5b3998e1..439a58a5 100644
    videoDivertOn = on;
    videoDivertStriped = striped;
    window.videoDivertOn = on;
-@@ -3263,7 +3337,7 @@ function ensureVideoWorker(): boolean {
+@@ -3523,7 +3597,7 @@ function ensureVideoWorker(): boolean {
          return;
        }
        if (m.type === 'captured') {
@@ -1588,7 +1593,7 @@ index 5b3998e1..439a58a5 100644
          return;
        }
        if (m.type === 'decodeFacts') {
-@@ -3474,7 +3548,7 @@ function presentFrameToWorker(frame: VideoFrame): boolean {
+@@ -3738,7 +3812,7 @@ function presentFrameToWorker(frame: VideoFrame): boolean {
    }
    try {
      const stamp = takeStamp(frame.timestamp);
@@ -1597,7 +1602,7 @@ index 5b3998e1..439a58a5 100644
      videoWorkerInFlight++;
    }
    catch (e) { try { frame.close(); } catch (_) {} deactivateVideoWorker(); return true; }
-@@ -3522,9 +3596,10 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
+@@ -3786,9 +3860,10 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
   * @param reference The id of the frame it predicts from.
   * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
   * @param capture When the server captured it, in ms on its clock; NaN for an untimed frame.
@@ -1609,7 +1614,7 @@ index 5b3998e1..439a58a5 100644
    if (workerDecodeFailed) return false;
    if (!ensureVideoWorker()) return false;
    if (!activateWorkerSinkDisplay()) return false;
-@@ -3541,7 +3616,7 @@ function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: n
+@@ -3805,7 +3880,7 @@ function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: n
      if (!isKey) requestKeyframe();
    }
    const data = framed ? annexbToAvcc(new Uint8Array(dataBuf)).buffer : dataBuf;
@@ -1618,7 +1623,7 @@ index 5b3998e1..439a58a5 100644
    catch (e) { return false; }
    if (!streamStarted) startStream();
    return true;
-@@ -4811,7 +4886,7 @@ self.onmessage = (e) => {
+@@ -5142,7 +5217,7 @@ self.onmessage = (e) => {
    }
    if (m.type === 'commit') {
      if (!back) return;
@@ -1627,7 +1632,7 @@ index 5b3998e1..439a58a5 100644
      return;
    }
  };
-@@ -4845,12 +4920,12 @@ function ensureStripeWorker(): boolean {
+@@ -5176,13 +5251,13 @@ function ensureStripeWorker(): boolean {
    }
    console.info('[Selkies] JPEG stripes: compositing on an OffscreenCanvas in a worker.');
    stripeWorker.onerror = (): void => deactivateStripeWorker();
@@ -1637,12 +1642,13 @@ index 5b3998e1..439a58a5 100644
      if (!m || m.type !== 'frame') return;
      if (canvasContext && canvas && canvas.width > 0 && canvas.height > 0) {
        try { canvasContext.drawImage(m.bitmap, 0, 0); } catch (err) { /* ignore */ }
+       resumedFrame.handed();
 -      if (streamStats.open || m.capture >= 0) pageShown.drawn(m.at, m.capture);
 +      if (streamStats.open || m.capture >= 0) pageShown.drawn(m.at, m.capture, m.held);
      }
      try { m.bitmap.close(); } catch (err) { /* ignore */ }
    };
-@@ -4899,28 +4974,37 @@ function stripeCompositeDraw(stripe: StripeImage, yPos: number): void {
+@@ -5231,29 +5306,38 @@ function stripeCompositeDraw(stripe: StripeImage, yPos: number): void {
   * what `window.fps` reports for it. While the stats are open the composite is
   * dated by the arrival of its newest stripe (`compositeArrival`), and where
   * the server times its stripes it carries the newest one's capture
@@ -1658,7 +1664,7 @@ index 5b3998e1..439a58a5 100644
    lastPresentedVideoFrameId = stripePendingFrameId;
 -  lastPresentedVideoFrameAt = performance.now();
 +  lastPresentedVideoFrameAt = performance.now() - stripePendingHeld;
-   const at = compositeArrival > 0 ? compositeArrival : NaN;
+   const at = compositeArrival > 0 ? compositeArrival : Number.NaN;
    compositeArrival = -Infinity;
    const capture = compositeCapture >= 0 ? compositeCapture : NaN;
    compositeCapture = -Infinity;
@@ -1669,6 +1675,7 @@ index 5b3998e1..439a58a5 100644
 +    try { stripeWorker.postMessage({ type: 'commit', at, capture, held }); } catch (e) { /* ignore */ }
    } else if (canvasContext && canvas!.width > 0 && canvas!.height > 0) {
      canvasContext.drawImage(stripeBackCanvas!, 0, 0);
+     resumedFrame.handed();
 -    if (streamStats.open || capture >= 0) pageShown.drawn(at, capture);
 +    if (streamStats.open || capture >= 0) pageShown.drawn(at, capture, held);
    }
@@ -1684,16 +1691,16 @@ index 5b3998e1..439a58a5 100644
  /** Newest JPEG-stripe frame id drawn per row offset, so older out-of-order stripes are skipped. */
  let lastDrawnJpegStripeFrameId: Record<string, number> = {};
  
-@@ -5055,7 +5139,7 @@ function handleDecodedVncStripeFrame(yPos: number, frame: VideoFrame): void {
-     if (canvas && canvasContext && canvas.width > 0 && canvas.height > 0) {
+@@ -5396,7 +5480,7 @@ function handleDecodedVncStripeFrame(yPos: number, frame: VideoFrame): void {
        canvasContext.drawImage(frame, 0, 0);
+       resumedFrame.handed();
        const stamp = takeStamp(frame.timestamp);
 -      if (streamStats.open || stamp.capture >= 0) pageShown.drawn(stamp.arrival, stamp.capture);
 +      if (streamStats.open || stamp.capture >= 0) pageShown.drawn(stamp.arrival, stamp.capture, stamp.held);
      }
      try { frame.close(); } catch (e) {}
    }
-@@ -6901,8 +6985,9 @@ function initWebsockets(): void {
+@@ -7246,8 +7330,9 @@ function initWebsockets(): void {
     * @param frameId
     * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
     * @param capture When the server captured it, in ms on its clock; NaN for an untimed stripe.
@@ -1704,7 +1711,7 @@ index 5b3998e1..439a58a5 100644
      jpegStripeDecodesPending++;
      try {
        let route = jpegRoute;
-@@ -6922,7 +7007,7 @@ function initWebsockets(): void {
+@@ -7267,7 +7352,7 @@ function initWebsockets(): void {
            return;
          }
        }
@@ -1713,7 +1720,7 @@ index 5b3998e1..439a58a5 100644
        schedulePaintVideoFrame();
      } catch (error) {
        console.error('Error decoding JPEG stripe:', error, 'startY:', startY, 'dataLength:', jpegData.byteLength);
-@@ -7027,12 +7112,18 @@ function initWebsockets(): void {
+@@ -7372,12 +7457,18 @@ function initWebsockets(): void {
                    stripeCompositePresent();
                    stripePendingDirty = false;
                  }
@@ -1734,7 +1741,7 @@ index 5b3998e1..439a58a5 100644
                  stripePendingDirty = true;
                } else {
                  try { segment.image.close!(); } catch (closeError) { /* ignore */ }
-@@ -7153,6 +7244,19 @@ let statsOn = false;
+@@ -7507,6 +7598,19 @@ let statsOn = false;
  // ('timed'), which starts its sync.
  const unwrapTimedMedia = ${unwrapTimedMedia.toString()};
  let timedSeen = false;
@@ -1754,7 +1761,7 @@ index 5b3998e1..439a58a5 100644
  
  // Firefox takes each pong's payload off bufferedAmount, though a pong was
  // never counted, and then refuses to take off a message larger than what is
-@@ -7259,11 +7363,15 @@ self.onmessage = (e) => {
+@@ -7618,11 +7722,15 @@ self.onmessage = (e) => {
      videoPort = m.port;
      videoPort.onmessage = (ev) => {
        const pm = ev.data;
@@ -1771,7 +1778,7 @@ index 5b3998e1..439a58a5 100644
      videoDivert = !!m.divert;
      videoAck = !!m.ack;
      videoAckSource = m.ackSource || 'receive';
-@@ -7271,6 +7379,7 @@ self.onmessage = (e) => {
+@@ -7630,6 +7738,7 @@ self.onmessage = (e) => {
      return;
    }
    if (m.type === 'stats') { statsOn = !!m.on; return; }
@@ -1779,7 +1786,7 @@ index 5b3998e1..439a58a5 100644
    if (m.type === 'videoAckReset') {
      // The server's ids restart; the heartbeat must not repeat the old one.
      videoLastId = -1; videoAckedId = -1; videoAckSentAt = 0;
-@@ -7320,6 +7429,8 @@ self.onmessage = (e) => {
+@@ -7680,6 +7789,8 @@ self.onmessage = (e) => {
      ws.onclose = (ev) => {
        self.postMessage({ type: 'close', code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
        ws = null;
@@ -1788,7 +1795,7 @@ index 5b3998e1..439a58a5 100644
      };
      ws.onmessage = (ev) => {
        let d = ev.data;
-@@ -7348,13 +7459,15 @@ self.onmessage = (e) => {
+@@ -7727,13 +7838,15 @@ self.onmessage = (e) => {
        if (videoPort && videoDivert && d instanceof ArrayBuffer && d.byteLength > 6) {
          const t = new Uint8Array(d, 0, 1)[0];
          if (t === 0x03 || (t === 0x04 && d.byteLength > 10)) {
@@ -1808,7 +1815,7 @@ index 5b3998e1..439a58a5 100644
            return;
          }
        }
-@@ -7578,6 +7691,16 @@ class WorkerWebSocket {
+@@ -7970,6 +8083,16 @@ class WorkerWebSocket {
      try { this._worker.postMessage({ type: 'stats', on: !!on }); } catch (e) { /* closing */ }
    }
  
@@ -1825,7 +1832,7 @@ index 5b3998e1..439a58a5 100644
    /**
     * Forgets the frame id the worker acks, for a pipeline reset: the server's
     * ids restart at zero, so the heartbeat must not keep repeating an id from
-@@ -8680,6 +8803,230 @@ class WorkerWebSocket {
+@@ -9156,6 +9279,229 @@ class WorkerWebSocket {
      }
    };
  
@@ -1855,7 +1862,7 @@ index 5b3998e1..439a58a5 100644
 +
 +      if (canProcessJpeg) {
 +        if (jpegDataBuffer.byteLength === 0) return;
-+        decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival, capture, held);
++        void decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival, capture, held);
 +      }
 +      return;
 +    }
@@ -1910,6 +1917,7 @@ index 5b3998e1..439a58a5 100644
 +        }
 +        const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
 +        if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival, capture, held)) {
++            observeDecodedStreamSize(workerDecoderW, workerDecoderH);
 +            return;
 +        }
 +    }
@@ -1945,10 +1953,8 @@ index 5b3998e1..439a58a5 100644
 +                error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
 +            });
 +            if (vncStripeYStart === 0) pageGate.configured();
-+            if (pagePace.cap !== null && !decodeInWorker && decoderInfo
-+                && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
-+                pagePace.reset();
-+                followDecodePace(null);
++            if (vncStripeYStart === 0 && !decodeInWorker) {
++                observeDecodedStreamSize(stripeWidth, stripeHeight);
 +            }
 +            const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
 +            const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
@@ -2056,7 +2062,7 @@ index 5b3998e1..439a58a5 100644
    /**
     * Dispatches one message from the server (see the module docblock for the
     * framing): audio to the decode worker, JPEG stripes to the JPEG decoder,
-@@ -8688,7 +9035,9 @@ class WorkerWebSocket {
+@@ -9164,7 +9510,9 @@ class WorkerWebSocket {
     * on the page hands over is unwrapped first, as the socket's worker does,
     * and dispatched as the message it wraps. Every video chunk clears the
     * START_VIDEO watchdog and bumps `window.videoChunksReceived`, the "encoded
@@ -2067,7 +2073,7 @@ index 5b3998e1..439a58a5 100644
     * @param event
     */
    const __rawWsMessage = (event: SocketMessage): void => {
-@@ -8724,11 +9073,26 @@ class WorkerWebSocket {
+@@ -9204,11 +9552,26 @@ class WorkerWebSocket {
          if (startVideoWatchdogTimer !== null) {
            clearStartVideoWatchdog();
          }
@@ -2099,7 +2105,7 @@ index 5b3998e1..439a58a5 100644
        }
  
        if (dataTypeByte === 1) {
-@@ -8751,226 +9115,6 @@ class WorkerWebSocket {
+@@ -9231,225 +9594,6 @@ class WorkerWebSocket {
            }
          }
  
@@ -2121,7 +2127,7 @@ index 5b3998e1..439a58a5 100644
 -
 -        if (canProcessJpeg) {
 -          if (jpegDataBuffer.byteLength === 0) return;
--          decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival, capture);
+-          void decodeAndQueueJpegStripe(stripe_y_start, jpegDataBuffer, jpegFrameId, arrival, capture);
 -        }
 -
 -      } else if (dataTypeByte === 0x04) {
@@ -2185,6 +2191,7 @@ index 5b3998e1..439a58a5 100644
 -            }
 -            const workerCodec = workerKeyframeCodec || wireCodecString(video_frame_type_byte, null, stripeWidth, stripeHeight);
 -            if (feedWorkerDecoder(isKeyFrame, h264Payload, stripeWidth, stripeHeight, workerCodec, vncFrameID, referenceFrameId, arrival, capture)) {
+-                observeDecodedStreamSize(workerDecoderW, workerDecoderH);
 -                return;
 -            }
 -        }
@@ -2220,10 +2227,8 @@ index 5b3998e1..439a58a5 100644
 -                    error: (e: DOMException): void => handleStripeDecodeError(e, vncStripeYStart)
 -                });
 -                if (vncStripeYStart === 0) pageGate.configured();
--                if (pagePace.cap !== null && !decodeInWorker && decoderInfo
--                    && (decoderInfo.width !== stripeWidth || decoderInfo.height !== stripeHeight)) {
--                    pagePace.reset();
--                    followDecodePace(null);
+-                if (vncStripeYStart === 0 && !decodeInWorker) {
+-                    observeDecodedStreamSize(stripeWidth, stripeHeight);
 -                }
 -                const dynamicCodec = wireCodecString(video_frame_type_byte, h264Payload, stripeWidth, stripeHeight);
 -                const framed = h264Framing() === 'avcc' && dynamicCodec.startsWith('avc1');
@@ -2326,12 +2331,12 @@ index 5b3998e1..439a58a5 100644
        } else {
          console.warn('Unknown binary data payload type received:', dataTypeByte);
        }
-@@ -9778,6 +9922,8 @@ class WorkerWebSocket {
+@@ -10294,6 +10438,8 @@ class WorkerWebSocket {
    const onSocketClose = (event: SocketClose): void => {
      console.log('[websockets] Connection closed', event);
      endAvSync();
 +    // The video still held for the sync belongs to the stream that ended.
 +    pageHold.clear();
      pageVisibilityWanted = false;
-     streamStats.disconnected();
-     // No renewal will come; a rumble playing stops now rather than at its lease.
+     stillOverlay.reset();
+     pagePings.closed();

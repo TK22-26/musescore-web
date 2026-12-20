@@ -1,17 +1,17 @@
 {
   "repository": "https://github.com/selkies-project/selkies.git",
-  "tag": "2.3.0",
-  "commit": "17d85ae9b882af28f238d512124eae129dd1697a",
+  "tag": "2.3.1",
+  "commit": "d671debc46e0bc513ecfd604a670ccbf2b795b3a",
   "release_server_sha256": {
-    "x86_64": "e77e61696c748dfadfd558318ed159bf32055034cc1d0f613794a97c070b9c61",
-    "aarch64": "859203e763d7740ffaec6892c614a3f653896f83b25be8fecb6cfc7572de6625"
+    "x86_64": "31c62d58d616be1858b10b61db46f2d8189dec2954b56a3bb10ae42c2c3efc4c",
+    "aarch64": "91bf7ad226cee5ed91783e2ad75a859387b16bac5b1c47b9aa6c398f0cda931e"
   },
   "toolchain": {
     "repository": "ghcr.io/selkies-project/selkies/bundle-toolchain",
-    "key": "15567cfac6f8b510",
+    "key": "c0453af272a476c5",
     "digest": {
-      "x86_64": "sha256:420672cbd275bf81256e05196c6e2fe8fa8f443600e7e13d4149c9d5bd65a7d4",
-      "aarch64": "sha256:ad7a4e341abf84999d85e17d2b65e4062c9c2e0c61d0ee8f7e9186928e7b838d"
+      "x86_64": "sha256:1ec34a05a3030dbe4221b4bde14befb5220fdb2f735b519180aae0670110f752",
+      "aarch64": "sha256:793c3d45156016947c5a2375dff5a7cb093e2337e3141dc926274bfeeed086dc"
     }
   },
   "node": "26"

@@ -9,7 +9,7 @@ as the picture runs behind it. lib/av-sync.ts holds what the page needs for
 that, apart from the plumbing:
 
 - unwrapTimedMedia reads the server's timed media message,
-  [0x08][i64 capture ns, big-endian][message], into the bare message and its
+  [0x0a][i64 capture ns, big-endian][message], into the bare message and its
   capture in ms. A wrapper cut short, one without a message, one around a
   message the server does not time (anything but 0x01, 0x03 and 0x04) or a
   capture before the clock's origin is malformed, and says why. It references
@@ -39,7 +39,7 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
 
 diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
 new file mode 100644
-index 00000000..ad021b50
+index 00000000..8e9e61bb
 --- /dev/null
 +++ b/tests/tools/av_sync_audit.ts
 @@ -0,0 +1,188 @@
@@ -85,10 +85,10 @@ index 00000000..ad021b50
 +  console.log(`${ok ? 'PASS' : 'FAIL'}  [av-sync] ${label}  ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
 +}
 +
-+/** `[0x08][capture ns][inner]`. */
++/** `[0x0a][capture ns][inner]`. */
 +function timed(captureNs: bigint, inner: number[]): ArrayBuffer {
 +  const out = new Uint8Array(9 + inner.length);
-+  out[0] = 0x08;
++  out[0] = 0x0a;
 +  new DataView(out.buffer).setBigInt64(1, captureNs, false);
 +  out.set(inner, 9);
 +  return out.buffer;
@@ -112,11 +112,11 @@ index 00000000..ad021b50
 +new Uint8Array(outer)[11] = 0x22;
 +check('the message is copied out of the wrapper', 'inner' in copied && new Uint8Array(copied.inner)[2] === 0x11);
 +const refusals: [string, ArrayBuffer][] = [
-+  ['a capture cut short', new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 1]).buffer],
++  ['a capture cut short', new Uint8Array([0x0a, 0, 0, 0, 0, 0, 0, 1]).buffer],
 +  ['a capture with no message behind it', timed(1n, [])],
 +  ['padding', timed(1n, [0x07, 0])],
 +  ['a gzipped control text', timed(1n, [0x05, 0x1f, 0x8b])],
-+  ['a timed message inside a timed message', timed(1n, [0x08, 0, 0, 0, 0, 0, 0, 0, 1, 0x01, 0x00])],
++  ['a timed message inside a timed message', timed(1n, [0x0a, 0, 0, 0, 0, 0, 0, 0, 1, 0x01, 0x00])],
 +  ['a capture before the clock\'s origin', timed(-1n, [0x01, 0x00, 0xfc])],
 +];
 +for (const [what, bytes] of refusals) {
@@ -233,7 +233,7 @@ index 00000000..ad021b50
 +process.exit(failed ? 1 : 0);
 diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
 new file mode 100644
-index 00000000..92bdd20b
+index 00000000..89923265
 --- /dev/null
 +++ b/web/selkies-web-core/lib/av-sync.ts
 @@ -0,0 +1,350 @@
@@ -256,9 +256,9 @@ index 00000000..92bdd20b
 + * here runs and the wire is unchanged.
 + *
 + * The wire. A page that plays audio (the primary display's, where workers
-+ * run) sends `_avsync,1` on the first `server_settings` of a connection that
++ * run) sends `_avsync,2` on the first `server_settings` of a connection that
 + * names `av_sync` true. The server then wraps every `0x01`, `0x03` and `0x04`
-+ * message to that page as `[0x08][i64 capture ns, big-endian][the message,
++ * message to that page as `[0x0a][i64 capture ns, big-endian][the message,
 + * its own opcode first]`: the instant, on the server's CLOCK_MONOTONIC, a
 + * video frame was captured (every stripe of a frame carries the frame's), or
 + * an audio frame's first sample was, or a quiet mark's silence began. The
@@ -320,7 +320,7 @@ index 00000000..92bdd20b
 +}
 +
 +/**
-+ * Unwraps a `0x08` message: `[0x08][i64 capture ns, big-endian][message]`,
++ * Unwraps a `0x0a` message: `[0x0a][i64 capture ns, big-endian][message]`,
 + * the message one of audio (`0x01`), a JPEG stripe (`0x03`) or a video frame
 + * (`0x04`). The message is copied out once here, so every reader after this
 + * one takes a message at offset 0 exactly as it took a bare one; the
@@ -328,7 +328,7 @@ index 00000000..92bdd20b
 + * a double holds exactly for any uptime. Self-contained by design: the socket
 + * worker embeds this function by `toString()`, so it references nothing in
 + * module scope.
-+ * @param buffer The whole binary message, its `0x08` opcode included.
++ * @param buffer The whole binary message, its `0x0a` opcode included.
 + * @returns The message and its capture, or what makes it malformed: a capture
 + *     cut short, no message behind it, a message of a kind the server does not
 + *     time, or a capture before the clock's origin.

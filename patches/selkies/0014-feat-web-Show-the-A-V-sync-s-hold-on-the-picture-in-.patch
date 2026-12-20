@@ -51,10 +51,10 @@ index 9ec55e9b..b4c0dffc 100644
    !tiles.some((tile) => tile.key.startsWith('av_'))
    && !streamTiles({ ...latest, av_sync_ms: 42 }, 'webrtc').some((tile) => tile.key.startsWith('av_')));
 diff --git a/web/selkies-dashboard/src/translations.ts b/web/selkies-dashboard/src/translations.ts
-index f0e47867..b2c75e71 100644
+index 68f267fc..f097eea1 100644
 --- a/web/selkies-dashboard/src/translations.ts
 +++ b/web/selkies-dashboard/src/translations.ts
-@@ -142,6 +142,7 @@ const en: Dictionary = {
+@@ -160,6 +160,7 @@ const en: Dictionary = {
                  jitter_buffer_ms: "Jitter buffer",
                  audio_buffer_ms: "Audio buffer",
                  av_sync_ms: "Sound held back",
@@ -62,7 +62,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Picture behind sound",
                  video_mbps: "Video rate",
                  peak_mbps: "Peak, 250 ms",
-@@ -564,6 +565,7 @@ const es: Dictionary = {
+@@ -621,6 +622,7 @@ const es: Dictionary = {
                  jitter_buffer_ms: "Búfer de fluctuación",
                  audio_buffer_ms: "Búfer de audio",
                  av_sync_ms: "Sonido retenido",
@@ -70,7 +70,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Imagen tras el sonido",
                  video_mbps: "Tasa de vídeo",
                  peak_mbps: "Pico, 250 ms",
-@@ -986,6 +988,7 @@ const zh_cn: Dictionary = {
+@@ -1082,6 +1084,7 @@ const zh_cn: Dictionary = {
                  jitter_buffer_ms: "抖动缓冲",
                  audio_buffer_ms: "音频缓冲",
                  av_sync_ms: "声音延后",
@@ -78,7 +78,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "画面落后于声音",
                  video_mbps: "视频码率",
                  peak_mbps: "峰值（250 毫秒）",
-@@ -1408,6 +1411,7 @@ const zh_tw: Dictionary = {
+@@ -1543,6 +1546,7 @@ const zh_tw: Dictionary = {
                  jitter_buffer_ms: "抖動緩衝",
                  audio_buffer_ms: "音訊緩衝",
                  av_sync_ms: "聲音延後",
@@ -86,7 +86,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "畫面落後於聲音",
                  video_mbps: "視訊位元率",
                  peak_mbps: "峰值（250 毫秒）",
-@@ -1830,6 +1834,7 @@ const hi: Dictionary = {
+@@ -2004,6 +2008,7 @@ const hi: Dictionary = {
                  jitter_buffer_ms: "जिटर बफ़र",
                  audio_buffer_ms: "ऑडियो बफ़र",
                  av_sync_ms: "रोकी गई ध्वनि",
@@ -94,7 +94,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "ध्वनि से पीछे चित्र",
                  video_mbps: "वीडियो दर",
                  peak_mbps: "शिखर, 250 ms",
-@@ -2252,6 +2257,7 @@ const pt: Dictionary = {
+@@ -2465,6 +2470,7 @@ const pt: Dictionary = {
                  jitter_buffer_ms: "Buffer de jitter",
                  audio_buffer_ms: "Buffer de áudio",
                  av_sync_ms: "Som retido",
@@ -102,7 +102,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Imagem atrás do som",
                  video_mbps: "Taxa de vídeo",
                  peak_mbps: "Pico, 250 ms",
-@@ -2674,6 +2680,7 @@ const fr: Dictionary = {
+@@ -2926,6 +2932,7 @@ const fr: Dictionary = {
                  jitter_buffer_ms: "Tampon de gigue",
                  audio_buffer_ms: "Tampon audio",
                  av_sync_ms: "Son retenu",
@@ -110,7 +110,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Retard de l'image sur le son",
                  video_mbps: "Débit vidéo",
                  peak_mbps: "Pic, 250 ms",
-@@ -3096,6 +3103,7 @@ const ru: Dictionary = {
+@@ -3387,6 +3394,7 @@ const ru: Dictionary = {
                  jitter_buffer_ms: "Буфер джиттера",
                  audio_buffer_ms: "Аудиобуфер",
                  av_sync_ms: "Задержка звука",
@@ -118,7 +118,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Отставание картинки от звука",
                  video_mbps: "Битрейт видео",
                  peak_mbps: "Пик, 250 мс",
-@@ -3518,6 +3526,7 @@ const de: Dictionary = {
+@@ -3848,6 +3856,7 @@ const de: Dictionary = {
                  jitter_buffer_ms: "Jitter-Puffer",
                  audio_buffer_ms: "Audiopuffer",
                  av_sync_ms: "Ton zurückgehalten",
@@ -126,7 +126,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Bild hinter dem Ton",
                  video_mbps: "Videorate",
                  peak_mbps: "Spitze, 250 ms",
-@@ -3940,6 +3949,7 @@ const tr: Dictionary = {
+@@ -4309,6 +4318,7 @@ const tr: Dictionary = {
                  jitter_buffer_ms: "Titreşim arabelleği",
                  audio_buffer_ms: "Ses arabelleği",
                  av_sync_ms: "Geciktirilen ses",
@@ -134,7 +134,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Görüntünün sesten gecikmesi",
                  video_mbps: "Video hızı",
                  peak_mbps: "Tepe, 250 ms",
-@@ -4362,6 +4372,7 @@ const it: Dictionary = {
+@@ -4770,6 +4780,7 @@ const it: Dictionary = {
                  jitter_buffer_ms: "Buffer di jitter",
                  audio_buffer_ms: "Buffer audio",
                  av_sync_ms: "Audio trattenuto",
@@ -142,7 +142,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Immagine in ritardo sull'audio",
                  video_mbps: "Velocità video",
                  peak_mbps: "Picco, 250 ms",
-@@ -4784,6 +4795,7 @@ const nl: Dictionary = {
+@@ -5231,6 +5242,7 @@ const nl: Dictionary = {
                  jitter_buffer_ms: "Jitterbuffer",
                  audio_buffer_ms: "Audiobuffer",
                  av_sync_ms: "Geluid tegengehouden",
@@ -150,7 +150,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Beeld achter geluid",
                  video_mbps: "Videosnelheid",
                  peak_mbps: "Piek, 250 ms",
-@@ -5206,6 +5218,7 @@ const ar: Dictionary = {
+@@ -5692,6 +5704,7 @@ const ar: Dictionary = {
                  jitter_buffer_ms: "مخزن الارتعاش المؤقت",
                  audio_buffer_ms: "مخزن الصوت المؤقت",
                  av_sync_ms: "تأخير الصوت",
@@ -158,7 +158,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "تأخر الصورة عن الصوت",
                  video_mbps: "معدل الفيديو",
                  peak_mbps: "الذروة، 250 مللي ثانية",
-@@ -5628,6 +5641,7 @@ const ko: Dictionary = {
+@@ -6153,6 +6166,7 @@ const ko: Dictionary = {
                  jitter_buffer_ms: "지터 버퍼",
                  audio_buffer_ms: "오디오 버퍼",
                  av_sync_ms: "소리 지연",
@@ -166,7 +166,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "소리보다 늦은 화면",
                  video_mbps: "비디오 비트레이트",
                  peak_mbps: "최대, 250ms",
-@@ -6050,6 +6064,7 @@ const ja: Dictionary = {
+@@ -6614,6 +6628,7 @@ const ja: Dictionary = {
                  jitter_buffer_ms: "ジッターバッファー",
                  audio_buffer_ms: "オーディオバッファー",
                  av_sync_ms: "音声の遅延",
@@ -174,7 +174,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "音声に対する映像の遅れ",
                  video_mbps: "映像レート",
                  peak_mbps: "ピーク（250 ms）",
-@@ -6472,6 +6487,7 @@ const vi: Dictionary = {
+@@ -7075,6 +7090,7 @@ const vi: Dictionary = {
                  jitter_buffer_ms: "Bộ đệm jitter",
                  audio_buffer_ms: "Bộ đệm âm thanh",
                  av_sync_ms: "Âm thanh được giữ lại",
@@ -182,7 +182,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Hình chậm hơn tiếng",
                  video_mbps: "Tốc độ video",
                  peak_mbps: "Đỉnh, 250 ms",
-@@ -6894,6 +6910,7 @@ const th: Dictionary = {
+@@ -7536,6 +7552,7 @@ const th: Dictionary = {
                  jitter_buffer_ms: "บัฟเฟอร์จิตเตอร์",
                  audio_buffer_ms: "บัฟเฟอร์เสียง",
                  av_sync_ms: "เสียงที่หน่วงไว้",
@@ -190,7 +190,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "ภาพช้ากว่าเสียง",
                  video_mbps: "อัตราวิดีโอ",
                  peak_mbps: "สูงสุด, 250 ms",
-@@ -7316,6 +7333,7 @@ const fil: Dictionary = {
+@@ -7997,6 +8014,7 @@ const fil: Dictionary = {
                  jitter_buffer_ms: "Jitter buffer",
                  audio_buffer_ms: "Audio buffer",
                  av_sync_ms: "Pinigil na tunog",
@@ -198,7 +198,7 @@ index f0e47867..b2c75e71 100644
                  av_skew_ms: "Pagkahuli ng larawan sa tunog",
                  video_mbps: "Bilis ng video",
                  peak_mbps: "Pinakamataas, 250 ms",
-@@ -7738,6 +7756,7 @@ const da: Dictionary = {
+@@ -8458,6 +8476,7 @@ const da: Dictionary = {
                  jitter_buffer_ms: "Jitterbuffer",
                  audio_buffer_ms: "Lydbuffer",
                  av_sync_ms: "Lyd holdt tilbage",
@@ -207,7 +207,7 @@ index f0e47867..b2c75e71 100644
                  video_mbps: "Videohastighed",
                  peak_mbps: "Top, 250 ms",
 diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
-index 8cac5cb6..51161df0 100644
+index 8a7fedcf..a95f27fc 100644
 --- a/web/selkies-web-core/lib/av-sync.ts
 +++ b/web/selkies-web-core/lib/av-sync.ts
 @@ -84,8 +84,9 @@
@@ -223,7 +223,7 @@ index 8cac5cb6..51161df0 100644
   */
  import { fitLine } from './line-fit.ts';
 diff --git a/web/selkies-web-core/lib/stream-stats-view.ts b/web/selkies-web-core/lib/stream-stats-view.ts
-index 53cc977e..d803b36e 100644
+index 241d6601..8cc56d49 100644
 --- a/web/selkies-web-core/lib/stream-stats-view.ts
 +++ b/web/selkies-web-core/lib/stream-stats-view.ts
 @@ -180,6 +180,7 @@ const TILES: Record<string, [string, string]> = {
@@ -253,10 +253,10 @@ index 53cc977e..d803b36e 100644
   * on does for as long as it lasts. A time is the last second's, its range
   * under it where the server measured one, and the video rate the last ten
 diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
-index 439a58a5..6021a1b8 100644
+index 9fe9f3bb..4ff04b5e 100644
 --- a/web/selkies-web-core/selkies-ws-core.ts
 +++ b/web/selkies-web-core/selkies-ws-core.ts
-@@ -1820,6 +1820,7 @@ function takeStreamSample(worker: {bytes: number, decodeMs: number, frames: numb
+@@ -2124,6 +2124,7 @@ function takeStreamSample(worker: {bytes: number, decodeMs: number, frames: numb
    if (isAudioPipelineActive) figures.audio_buffer_ms = Math.round(window.currentAudioBufferDuration || 0);
    if (avSync.on) {
      figures.av_sync_ms = Math.round(avSync.controller.delayMs);

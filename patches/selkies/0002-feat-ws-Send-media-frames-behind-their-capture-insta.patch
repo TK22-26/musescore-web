@@ -4,8 +4,8 @@ Date: Wed, 9 Dec 2026 09:52:50 -0500
 Subject: [PATCH 02/16] feat(ws): Send media frames behind their capture
  instants for A/V sync
 
-With av_sync on, a page that sends _avsync,1 gets every stamped audio
-and video frame wrapped as 0x08: the instant its content was captured
+With av_sync on, a page that sends _avsync,2 gets every stamped audio
+and video frame wrapped as 0x0a: the instant its content was captured
 on CLOCK_MONOTONIC, then the message as it was. Video frames carry
 pixelflux's capture time; audio frames carry the capture instant of
 their first sample, estimated per capture run from the least delivery
@@ -20,15 +20,15 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  crates/selkies/src/audio/engine.rs        |  38 +++-
  crates/selkies/src/audio/mod.rs           |   5 +-
  crates/selkies/src/settings/table.rs      |  18 ++
- crates/selkies/src/ws/audio.rs            |  60 ++++++-
- crates/selkies/src/ws/client.rs           |  24 ++-
- crates/selkies/src/ws/flight.rs           |  18 +-
+ crates/selkies/src/ws/audio.rs            |  75 +++++++-
+ crates/selkies/src/ws/client.rs           |  60 ++++++-
+ crates/selkies/src/ws/flight.rs           |  19 +-
  crates/selkies/src/ws/handler.rs          |  15 +-
- crates/selkies/src/ws/protocol.rs         |  78 +++++++++
+ crates/selkies/src/ws/protocol.rs         |  86 +++++++++
  crates/selkies/src/ws/relay.rs            |   9 +-
  crates/xtask/src/settings_doc.rs          |   1 +
  docs/settings.md                          |   1 +
- 12 files changed, 455 insertions(+), 14 deletions(-)
+ 12 files changed, 509 insertions(+), 20 deletions(-)
  create mode 100644 crates/selkies/src/audio/capture_clock.rs
 
 diff --git a/crates/selkies/src/audio/capture_clock.rs b/crates/selkies/src/audio/capture_clock.rs
@@ -240,7 +240,7 @@ index 00000000..86461e87
 +    }
 +}
 diff --git a/crates/selkies/src/audio/engine.rs b/crates/selkies/src/audio/engine.rs
-index a7a5aa0d..254f5ed3 100644
+index e88afa0a..235efc50 100644
 --- a/crates/selkies/src/audio/engine.rs
 +++ b/crates/selkies/src/audio/engine.rs
 @@ -20,7 +20,10 @@
@@ -271,7 +271,7 @@ index a7a5aa0d..254f5ed3 100644
  /// How long a page that has sent no settings yet stays out of the RED gate: its settings say
  /// what it decodes, and one that sends none (a viewer) counts as plain-only after this.
  pub const RED_SETTLE: Duration = Duration::from_secs(1);
-@@ -101,6 +108,10 @@ pub struct AudioPacket {
+@@ -137,6 +144,10 @@ pub struct AudioPacket {
      pub pts: u64,
      /// The frame's start on the engine's continuous 48 kHz clock, which never runs backward.
      pub rtp_pts: u64,
@@ -282,7 +282,7 @@ index a7a5aa0d..254f5ed3 100644
      /// Channels the frame's Opus carries.
      pub channels: u8,
      /// A surround capture's stereo fold (`AudioCapture::set_stereo_companion`), sharing its
-@@ -164,7 +175,8 @@ impl PtsClock {
+@@ -200,7 +211,8 @@ impl PtsClock {
              self.epoch_seen = epoch;
              self.offset = match (self.last_pts >= 0, self.last_wall) {
                  (true, Some(last_wall)) => {
@@ -292,7 +292,7 @@ index a7a5aa0d..254f5ed3 100644
                      self.last_pts + self.frame_samples.max(elapsed.round() as i64) - raw
                  }
                  _ => 0,
-@@ -294,6 +306,10 @@ struct Fanout {
+@@ -330,6 +342,10 @@ struct Fanout {
      live: Arc<AtomicBool>,
      epoch: u64,
      capture_channels: u8,
@@ -303,7 +303,7 @@ index a7a5aa0d..254f5ed3 100644
  }
  
  impl AudioSink for Fanout {
-@@ -302,6 +318,7 @@ impl AudioSink for Fanout {
+@@ -338,6 +354,7 @@ impl AudioSink for Fanout {
              return;
          }
          let now = Instant::now();
@@ -311,7 +311,7 @@ index a7a5aa0d..254f5ed3 100644
          self.shared
              .last_frame
              .store(self.shared.millis(now), Ordering::Release);
-@@ -309,10 +326,19 @@ impl AudioSink for Fanout {
+@@ -345,10 +362,19 @@ impl AudioSink for Fanout {
          let channels = frame.channels();
          let companion = self.capture_channels > 2 && channels < self.capture_channels;
          let rtp_pts = self.shared.clock.lock().map(pts, now, self.epoch);
@@ -331,7 +331,7 @@ index a7a5aa0d..254f5ed3 100644
              channels,
              companion,
          });
-@@ -667,10 +693,8 @@ impl AudioEngine {
+@@ -703,10 +729,8 @@ impl AudioEngine {
          if self.channels > 2 {
              capture.set_stereo_companion(p.stereo_companion);
          }
@@ -344,7 +344,7 @@ index a7a5aa0d..254f5ed3 100644
          let epoch = self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1;
          let live = Arc::new(AtomicBool::new(true));
          let sink: Arc<dyn AudioSink> = Arc::new(Fanout {
-@@ -679,6 +703,8 @@ impl AudioEngine {
+@@ -715,6 +739,8 @@ impl AudioEngine {
              live: live.clone(),
              epoch,
              capture_channels: u8::try_from(self.channels).unwrap_or(u8::MAX),
@@ -354,7 +354,7 @@ index a7a5aa0d..254f5ed3 100644
          let (starting, starting_settings) = (capture.clone(), capture_settings.clone());
          let started =
 diff --git a/crates/selkies/src/audio/mod.rs b/crates/selkies/src/audio/mod.rs
-index cc622919..223669aa 100644
+index ae51fac6..841e9668 100644
 --- a/crates/selkies/src/audio/mod.rs
 +++ b/crates/selkies/src/audio/mod.rs
 @@ -23,7 +23,8 @@
@@ -384,10 +384,10 @@ index cc622919..223669aa 100644
      AudioControl, AudioControlError, BackendKind, Connector, ControlBackend, PactlRunner,
      PulseNode, ensure_capture_sink, parse_pactl_list,
 diff --git a/crates/selkies/src/settings/table.rs b/crates/selkies/src/settings/table.rs
-index a457d892..eeabf93f 100644
+index e2aa4eee..04abf020 100644
 --- a/crates/selkies/src/settings/table.rs
 +++ b/crates/selkies/src/settings/table.rs
-@@ -523,6 +523,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
+@@ -551,6 +551,20 @@ pub static DEFINITIONS: &[SettingDef] = &[
          sensitive: false,
          client_excluded: false,
      },
@@ -408,7 +408,7 @@ index a457d892..eeabf93f 100644
      SettingDef {
          name: "audio_redundancy",
          kind: Kind::Bool,
-@@ -2827,6 +2841,10 @@ impl Settings {
+@@ -2953,6 +2967,10 @@ impl Settings {
          self.bool_setting("audio_on_start")
      }
  
@@ -420,10 +420,18 @@ index a457d892..eeabf93f 100644
          self.str_value("microphone_on_start")
      }
 diff --git a/crates/selkies/src/ws/audio.rs b/crates/selkies/src/ws/audio.rs
-index cbdc4ac3..6bc4bdca 100644
+index ccdf4555..2de144f7 100644
 --- a/crates/selkies/src/ws/audio.rs
 +++ b/crates/selkies/src/ws/audio.rs
-@@ -15,7 +15,9 @@
+@@ -8,20 +8,23 @@
+ //!
+ //! The audio engine (`crate::audio::AudioEngine`) owns the capture, its Opus+RED gate, and its
+ //! health; its frames arrive on a broadcast channel, each one's bytes shared with pcmflux's
+-//! buffer. One task reads them and queues each, header and all and never copied, for every
++//! buffer. One task reads them and queues each, header and all, for every
+ //! client the stream serves: every socket but the secondary displays' owners and the pages
+ //! whose audio is off (`WsService::audio_targets`). Every socket's frame is queued before any
+ //! send is awaited, each send then waiting on its own, so a socket's frames leave in order and
  //! a slow or dead socket holds neither the shared stream nor another client's audio; a socket
  //! that stops draining is dropped by `Client::send_live`'s rule. A surround capture's stereo
  //! companion frames are WebRTC's and never go on this wire. A subscriber that falls behind
@@ -431,29 +439,47 @@ index cbdc4ac3..6bc4bdca 100644
 +//! loses the oldest frames: the channel's depth is the bound. A page that asked for capture
 +//! instants gets each stamped frame behind its own (`Client::media_frame`), a copy of a few
 +//! hundred bytes for that page alone.
+ //!
+ //! The capture frames one RED depth for every socket, and a socket whose path cannot carry it
+ //! takes fewer redundant blocks: its own [`RedShed`] sets a lower depth from its display's
+ //! congestion steer (`WsService::backpressure_check`), and its frames go re-framed to that
+ //! depth ([`shed_red`]), the newest blocks kept. A frame of the shared stream stays as it is
+-//! for every other socket, and a socket at the capture's depth is handed the shared bytes.
++//! for every other socket, and a socket at the capture's depth that takes no timestamps
++//! shares its bytes.
  
  use std::sync::Arc;
  
-@@ -24,7 +26,7 @@ use tokio::sync::broadcast;
+@@ -31,7 +34,7 @@ use tokio::sync::broadcast;
  use tokio::sync::broadcast::error::RecvError;
  
- use crate::audio::AudioPacket;
+ use crate::audio::{AudioPacket, red_step};
 -use crate::ws::client::{Client, ClientId, Frame};
 +use crate::ws::client::{Client, ClientId};
  
- /// Who a frame goes to, and who leaves the registry for a dead socket.
- pub trait AudioTargets: Send + Sync + 'static {
-@@ -53,7 +55,8 @@ pub async fn run_fanout<T: AudioTargets>(host: Arc<T>, mut rx: broadcast::Receiv
-                 host.audio_socket_died(client.id);
-                 continue;
-             }
--            let Ok(wait) = client.send_audio_later(Frame::Binary(packet.data.clone())) else {
-+            let frame = client.media_frame(packet.data.clone(), packet.capture_ns);
+ /// The second byte's bit pcmflux sets where a sound ends, apart from the block count.
+ const AUDIO_QUIET: u8 = 0x80;
+@@ -186,7 +189,8 @@ pub async fn run_fanout<T: AudioTargets>(host: Arc<T>, mut rx: broadcast::Receiv
+                 .red_depth()
+                 .and_then(|depth| shed_red(&packet.data, depth))
+                 .unwrap_or_else(|| packet.data.clone());
+-            let Ok(wait) = client.send_audio_later(Frame::Binary(data)) else {
++            let frame = client.media_frame(data, packet.capture_ns);
 +            let Ok(wait) = client.send_audio_later(frame) else {
                  host.audio_socket_died(client.id);
                  continue;
              };
-@@ -119,6 +122,7 @@ mod tests {
+@@ -203,8 +207,8 @@ pub async fn run_fanout<T: AudioTargets>(host: Arc<T>, mut rx: broadcast::Receiv
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::ws::client::Liveness;
+     use crate::ws::client::testing::FakeSocket;
++    use crate::ws::client::{Frame, Liveness};
+     use crate::ws::now;
+     use bytes::Bytes;
+     use parking_lot::Mutex;
+@@ -252,6 +256,7 @@ mod tests {
                  data: Bytes::from(data),
                  pts: 0,
                  rtp_pts: 0,
@@ -461,7 +487,37 @@ index cbdc4ac3..6bc4bdca 100644
                  channels: 2,
                  companion: false,
              });
-@@ -210,6 +214,7 @@ mod tests {
+@@ -536,6 +541,7 @@ mod tests {
+             crate::ws::client::testing::Page::new(2, "viewer"),
+         );
+         {
++            narrow.client.set_av_sync();
+             let mut red = narrow.client.red.lock();
+             let at = now();
+             red.tick(2, 0, Some((16_000.0, false)), None, 16_000.0, at - 0.5);
+@@ -552,6 +558,7 @@ mod tests {
+             data: frame.clone(),
+             pts: 0,
+             rtp_pts: 0,
++            capture_ns: Some(42),
+             channels: 2,
+             companion: false,
+         })
+@@ -561,8 +568,11 @@ mod tests {
+             Some(Frame::Binary(data)) => data.clone(),
+             other => panic!("{other:?}"),
+         };
+-        assert_eq!(got(&narrow)[1], 1);
+-        assert_eq!(got(&narrow).len(), frame.len() - 4 - 3);
++        let timed = got(&narrow);
++        let (capture_ns, shed) = crate::ws::protocol::clock_unwrap(&timed).unwrap();
++        assert_eq!(capture_ns, 42);
++        assert_eq!(shed[1], 1);
++        assert_eq!(shed.len(), frame.len() - 4 - 3);
+         assert_eq!(
+             got(&wide),
+             frame,
+@@ -583,6 +593,7 @@ mod tests {
              data: Bytes::from_static(&[1, 0, 9]),
              pts: 0,
              rtp_pts: 0,
@@ -469,14 +525,13 @@ index cbdc4ac3..6bc4bdca 100644
              channels: 2,
              companion,
          };
-@@ -219,4 +224,53 @@ mod tests {
+@@ -592,4 +603,52 @@ mod tests {
          assert_eq!(page.sent.lock().len(), 1);
          task.abort();
      }
 +
 +    #[tokio::test]
 +    async fn capture_instants_go_to_the_pages_that_asked() {
-+        use crate::ws::client::Frame;
 +        use crate::ws::protocol::clock_unwrap;
 +        let asked = crate::ws::client::testing::Page::new(1, "controller");
 +        asked.client.set_av_sync();
@@ -524,39 +579,39 @@ index cbdc4ac3..6bc4bdca 100644
 +    }
  }
 diff --git a/crates/selkies/src/ws/client.rs b/crates/selkies/src/ws/client.rs
-index a43e6a06..751074bf 100644
+index 39ca2e2d..aba5114c 100644
 --- a/crates/selkies/src/ws/client.rs
 +++ b/crates/selkies/src/ws/client.rs
-@@ -38,7 +38,7 @@ use crate::files::pacing::{SessionPing, UplinkClock};
- use crate::settings::WS_MESSAGE_SIZE_HARD_CAP;
- use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id};
+@@ -42,7 +42,7 @@ use crate::ws::flight::{FLIGHT_LATE_S, Flight, Said, frame_id, key_frame};
  use crate::ws::now;
--use crate::ws::protocol::{WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, gzip_frame};
-+use crate::ws::protocol::{WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, clock_frame, gzip_frame};
+ use crate::ws::protocol::{
+     OPCODE_PIECE, OPCODE_VIDEO, PIECE_FIRST, PIECE_LAST, PIECE_NARROWED, PIECE_STARVES,
+-    WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, gzip_frame,
++    WS_GZIP_MIN_BYTES, WS_GZIP_OFFLOAD_BYTES, clock_frame, gzip_frame, media_payload,
+ };
+ use crate::ws::steer::CongestionSteer;
  use crate::ws::uplink::{Gauge, Uplink};
- 
- /// A connection's identity for the server's lifetime, never reused.
-@@ -328,6 +328,7 @@ pub struct Client {
+@@ -396,6 +396,7 @@ pub struct Client {
      pub uplink: Mutex<Uplink>,
      gz: AtomicBool,
      pad: AtomicBool,
 +    av_sync: AtomicBool,
-     /// The answers of the pings written by `ping_behind_answered`, by counter.
-     pong_answers: Mutex<Vec<(u64, PongAnswer)>>,
-     tx: mpsc::UnboundedSender<Outgoing>,
-@@ -401,6 +402,7 @@ impl Client {
+     /// The page lays the still screen's exact pixels over its video (`_still,1`).
+     still: AtomicBool,
+     /// Whether the page sent `_frag,1` and joins `0x09` pieces back together.
+@@ -487,6 +488,7 @@ impl Client {
              uplink: Mutex::new(Uplink::default()),
              gz: AtomicBool::new(false),
              pad: AtomicBool::new(false),
 +            av_sync: AtomicBool::new(false),
-             pong_answers: Mutex::new(Vec::new()),
-             stale_audio: AtomicU64::new(0),
-             flight: Mutex::new(Flight::default()),
-@@ -459,6 +461,26 @@ impl Client {
-         self.pad.store(true, Ordering::Relaxed);
+             still: AtomicBool::new(false),
+             frag: AtomicBool::new(false),
+             steered: Mutex::new(None),
+@@ -571,6 +573,26 @@ impl Client {
+         !self.still.swap(true, Ordering::Relaxed)
      }
  
-+    /// Whether the page sent `_avsync,1` while the server's `av_sync` was on, and takes its
++    /// Whether the page sent `_avsync,2` while the server's `av_sync` was on, and takes its
 +    /// media frames behind their capture instants.
 +    pub fn av_sync(&self) -> bool {
 +        self.av_sync.load(Ordering::Relaxed)
@@ -579,33 +634,89 @@ index a43e6a06..751074bf 100644
      /// The page sent something (pings and pongs are the browser's own).
      pub fn heard(&self) {
          self.heard_at.store(now().to_bits(), Ordering::Relaxed);
+@@ -1224,7 +1246,7 @@ impl Pieces {
+         let Frame::Binary(data) = &out.frame else {
+             return None;
+         };
+-        if data.first() != Some(&OPCODE_VIDEO) {
++        if media_payload(data).first() != Some(&OPCODE_VIDEO) {
+             return None;
+         }
+         if client.path_drained() {
+@@ -2182,6 +2204,40 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn pieces_keep_the_capture_instant_and_frame_id_on_a_narrow_path() {
++        let page = Page::new(12, "controller");
++        let client = &page.client;
++        client.set_frag();
++        client.set_av_sync();
++        client.flight.lock().pace_at(100_000.0, now());
++        let Frame::Binary(data) = video(17, 5_000) else {
++            unreachable!()
++        };
++        let out = Outgoing {
++            frame: client.media_frame(data.clone(), Some(42)),
++            done: None,
++            stale_at: None,
++            bulk: Some(Arc::new(|| false)),
++            path_ping: false,
++            reply: false,
++        };
++        let mut pieces = Pieces::cut(client, &out).unwrap();
++        assert_eq!(pieces.frame, Some(17));
++        let mut joined = Vec::new();
++        loop {
++            let (piece, _, last) = pieces.next();
++            joined.extend_from_slice(&piece.as_payload()[2..]);
++            if last {
++                break;
++            }
++        }
++        assert_eq!(
++            crate::ws::protocol::clock_unwrap(&joined),
++            Some((42, &data[..]))
++        );
++    }
++
+     /// A video frame that would hold a paced path past `PIECE_S` goes to a page that joins
+     /// pieces as `0x09` pieces at the rate the path delivers, its sender let go at once, and
+     /// the audio and the replies queued meanwhile go between them; the pieces' bytes are the
 diff --git a/crates/selkies/src/ws/flight.rs b/crates/selkies/src/ws/flight.rs
-index 1a4d1a43..52384545 100644
+index 002e6d07..9446669c 100644
 --- a/crates/selkies/src/ws/flight.rs
 +++ b/crates/selkies/src/ws/flight.rs
-@@ -116,6 +116,7 @@
- 
+@@ -117,6 +117,7 @@
  use std::collections::VecDeque;
  
-+use crate::ws::protocol::clock_unwrap;
+ use crate::ws::client::BulkPacing;
++use crate::ws::protocol::media_payload;
  use crate::ws::uplink::FloorHistory;
  
  /// How far past the least round trip a frame stands on its way out before the path is late,
-@@ -167,8 +168,12 @@ const OUT_MAX: usize = 1024;
+@@ -179,8 +180,10 @@ const OUT_MAX: usize = 1024;
  const ARRIVALS_MAX: usize = 64;
  
  /// The frame a binary message carries, as the page names it in its acks: a video frame's or
 -/// a JPEG stripe's id (`selkies-ws-core.ts` reads the same bytes on the message's arrival).
 +/// a JPEG stripe's id (`selkies-ws-core.ts` reads the same bytes on the message's arrival),
-+/// the wrapped frame's for a `0x08` media clock wrapper.
++/// the wrapped frame's for a `0x0a` media clock wrapper.
  pub fn frame_id(data: &[u8]) -> Option<u16> {
-+    if let Some((_, message)) = clock_unwrap(data) {
-+        return frame_id(message);
-+    }
++    let data = media_payload(data);
      let named = match data.first()? {
          0x03 => data.len() > 6,
          0x04 => data.len() > 10,
-@@ -778,6 +783,17 @@ impl Flight {
+@@ -192,6 +195,7 @@ pub fn frame_id(data: &[u8]) -> Option<u16> {
+ /// Whether a binary message is a video key frame: the wire header's frame type
+ /// (`ws::relay` reads the same byte).
+ pub fn key_frame(data: &[u8]) -> bool {
++    let data = media_payload(data);
+     data.len() > 10 && data[0] == 0x04 && data[1] & 0x0F == 0x01
+ }
+ 
+@@ -1017,6 +1021,19 @@ impl Flight {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -615,6 +726,8 @@ index 1a4d1a43..52384545 100644
 +    fn frame_id_reads_through_the_media_clock_wrapper() {
 +        let video = [0x04, 0x01, 0x12, 0x34, 0, 0, 7, 128, 4, 56, 0, 0x33, 9];
 +        let stripe = [0x03, 0x00, 0x56, 0x78, 0, 16, 0xff];
++        assert!(key_frame(&clock_frame(42, &video)));
++        assert!(!key_frame(&clock_frame(42, &stripe)));
 +        assert_eq!(frame_id(&video), Some(0x1234));
 +        assert_eq!(frame_id(&clock_frame(42, &video)), Some(0x1234));
 +        assert_eq!(frame_id(&clock_frame(42, &stripe)), Some(0x5678));
@@ -624,27 +737,34 @@ index 1a4d1a43..52384545 100644
      /// How far the page's clock stands from this one.
      const PAGE_CLOCK: f64 = 5_000.0;
 diff --git a/crates/selkies/src/ws/handler.rs b/crates/selkies/src/ws/handler.rs
-index 24d289d2..9b38acc5 100644
+index 00db55c9..5f6f6c41 100644
 --- a/crates/selkies/src/ws/handler.rs
 +++ b/crates/selkies/src/ws/handler.rs
-@@ -21,7 +21,11 @@
+@@ -21,6 +21,10 @@
  //! `bufferedAmount` still counts of it (Firefox keeps a message counted after it went out when
- //! a pong left during it).
+ //! a pong left during it). It is also a page's round trip (the web core's `lib/page-ping.ts`).
  //!
--//! Dispatch order: `_gz,1`, `_pad,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
-+//! `_avsync,1` asks for media frames behind their capture instants (`ws::protocol`), granted
++//! `_avsync,2` asks for media frames behind their capture instants (`ws::protocol`), granted
 +//! only while the server's `av_sync` is on: the setting is the operator's, and a page cannot
 +//! take on the larger frames and the held-back sound it does not run.
 +//!
-+//! Dispatch order: `_gz,1`, `_pad,1`, `_avsync,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
+ //! The loop never waits on its own page reading a reply: a reply is queued and watched off
+ //! the loop (`Client::reply`), so input, the heartbeat and the abort keep running while a frame
+ //! ahead of it stands in a stalled path. Only the handshake waits on its own sends, watched,
+@@ -29,7 +33,7 @@
+ //! and watched off the loop (`WsService::tell`), so a page that stops reading holds up no
+ //! other page's loop and is still dropped at its own stall bound.
+ //!
+-//! Dispatch order: `_gz,1`, `_pad,1`, `_frag,1`, `_still,1` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
++//! Dispatch order: `_gz,1`, `_pad,1`, `_frag,1`, `_still,1`, `_avsync,2` and `_sent,`; the viewer gate; `SETTINGS,`; `_stats,`;
  //! `CLIENT_FRAME_ACK`; `START_VIDEO`; `PAGE_HIDDEN`/`PAGE_SHOWN`; `STOP_VIDEO`; `DECODE_PACE `;
  //! `LOST_FRAME `; `REQUEST_KEYFRAME`; `START_AUDIO`; `STOP_AUDIO`;
  //! `SET_NATIVE_CURSOR_RENDERING,`; then the gamepad slot gate, the secure-input gate, the
-@@ -605,6 +609,15 @@ impl Connection {
-             self.client.set_pad();
+@@ -631,6 +635,15 @@ impl Connection {
+             }
              return Flow::Continue(());
          }
-+        if message == "_avsync,1" {
++        if message == "_avsync,2" {
 +            if settings().av_sync().on {
 +                self.client.set_av_sync();
 +            } else {
@@ -655,18 +775,18 @@ index 24d289d2..9b38acc5 100644
 +        }
          if let Some(n) = message.strip_prefix("_sent,") {
              if let Ok(n) = n.parse::<u64>() {
-                 say(&self.client, &format!("_sent,{n}")).await;
+                 self.client.reply(Frame::text(format!("_sent,{n}")));
 diff --git a/crates/selkies/src/ws/protocol.rs b/crates/selkies/src/ws/protocol.rs
-index 7bc55234..005b1217 100644
+index 5f89cd90..c04de8e8 100644
 --- a/crates/selkies/src/ws/protocol.rs
 +++ b/crates/selkies/src/ws/protocol.rs
-@@ -17,6 +17,15 @@
- //! as `0x05` frames, small latency-critical messages stay raw, and the server echoes the verb
- //! so the client gzips its own large sends, which the handler inflates back into text before
- //! dispatch, bounded by the per-message ceiling.
+@@ -22,6 +22,15 @@
+ //! or above `WS_GZIP_MIN_BYTES` then goes out as `0x05` frames, small latency-critical messages
+ //! stay raw, and the server echoes the verb so the client gzips its own large sends, which the
+ //! handler inflates back into text before dispatch, bounded by the per-message ceiling.
 +//!
-+//! A page that sends `_avsync,1` while the server runs with `av_sync` on also gets every
-+//! stamped media frame wrapped as `0x08` (`OPCODE_MEDIA_CLOCK`): the opcode, the instant the
++//! A page that sends `_avsync,2` while the server runs with `av_sync` on also gets every
++//! stamped media frame wrapped as `0x0a` (`OPCODE_MEDIA_CLOCK`): the opcode, the instant the
 +//! frame's content was captured as a big-endian `i64` of `CLOCK_MONOTONIC` nanoseconds, then
 +//! the `0x01`, `0x03` or `0x04` message byte for byte (`clock_frame`). A video frame's instant
 +//! is its screen capture, an audio frame's the capture of its first sample
@@ -676,22 +796,29 @@ index 7bc55234..005b1217 100644
  
  use std::io::Read;
  
-@@ -36,6 +45,10 @@ pub const OPCODE_VIDEO: u8 = 0x04;
- pub const OPCODE_GZIP: u8 = 0x05;
- pub const OPCODE_WEBCAM: u8 = 0x06;
+@@ -44,6 +53,7 @@ pub const OPCODE_WEBCAM: u8 = 0x06;
  pub const OPCODE_PADDING: u8 = 0x07;
-+pub const OPCODE_MEDIA_CLOCK: u8 = 0x08;
-+
-+/// Bytes of a `0x08` wrapper ahead of the message it carries: opcode and capture instant.
-+pub const MEDIA_CLOCK_HEADER_LEN: usize = 9;
+ pub const OPCODE_STILL: u8 = 0x08;
+ pub const OPCODE_PIECE: u8 = 0x09;
++pub const OPCODE_MEDIA_CLOCK: u8 = 0x0a;
+ /// A `0x09` piece's flags: the first of its message, and the one that completes it.
+ pub const PIECE_FIRST: u8 = 0x02;
+ pub const PIECE_LAST: u8 = 0x01;
+@@ -55,6 +65,9 @@ pub const PIECE_STARVES: u8 = 0x04;
+ /// it held before the path narrowed.
+ pub const PIECE_NARROWED: u8 = 0x08;
  
++/// Bytes of a `0x0a` wrapper ahead of the message it carries: opcode and capture instant.
++pub const MEDIA_CLOCK_HEADER_LEN: usize = 9;
++
  /// Bytes of a `0x06` webcam frame ahead of its payload: opcode, codec, flags.
  pub const WEBCAM_HEADER_LEN: usize = 3;
-@@ -76,6 +89,30 @@ pub fn gzip_frame(text: &[u8]) -> Bytes {
+ 
+@@ -141,6 +154,36 @@ pub fn gzip_frame(text: &[u8]) -> Bytes {
      Bytes::from(encoder.finish().unwrap_or_default())
  }
  
-+/// A `0x08` frame: `message`, a `0x01`, `0x03` or `0x04` frame, behind the instant its
++/// A `0x0a` frame: `message`, a `0x01`, `0x03` or `0x04` frame, behind the instant its
 +/// content was captured, `CLOCK_MONOTONIC` nanoseconds. The message is copied once, behind the
 +/// nine header bytes, since the page reads the two as one WebSocket message.
 +pub fn clock_frame(capture_ns: i64, message: &[u8]) -> Bytes {
@@ -702,8 +829,8 @@ index 7bc55234..005b1217 100644
 +    Bytes::from(out)
 +}
 +
-+/// The capture instant and the message a `0x08` frame carries; `None` for any other frame, a
-+/// wrapper too short for its header or with nothing behind it, and one wrapping another `0x08`,
++/// The capture instant and the message a `0x0a` frame carries; `None` for any other frame, a
++/// wrapper too short for its header or with nothing behind it, and one wrapping another `0x0a`,
 +/// which the server never sends.
 +pub fn clock_unwrap(data: &[u8]) -> Option<(i64, &[u8])> {
 +    if data.first() != Some(&OPCODE_MEDIA_CLOCK) || data.len() <= MEDIA_CLOCK_HEADER_LEN {
@@ -715,10 +842,16 @@ index 7bc55234..005b1217 100644
 +    (message[0] != OPCODE_MEDIA_CLOCK).then_some((i64::from_be_bytes(instant), message))
 +}
 +
++/// The original header and data for frame classification. The writer splits and counts the
++/// complete wire message, including any capture timestamp.
++pub fn media_payload(data: &[u8]) -> &[u8] {
++    clock_unwrap(data).map_or(data, |(_, message)| message)
++}
++
  /// Inflate a client gzip payload, bounded by the shared message ceiling: the inflated bytes
  /// stand in for a raw text message, which could never exceed `WS_MAX_MESSAGE_BYTES`, so an
  /// unbounded inflate would let one small frame balloon into process memory.
-@@ -366,6 +403,47 @@ mod tests {
+@@ -436,6 +479,49 @@ mod tests {
      use super::*;
      use serde_json::json;
  
@@ -750,6 +883,8 @@ index 7bc55234..005b1217 100644
 +            Some((-5, &audio[..]))
 +        );
 +        assert_eq!(clock_unwrap(&video), None, "an unwrapped frame");
++        assert_eq!(clock_unwrap(&[OPCODE_STILL; 16]), None);
++        assert_eq!(clock_unwrap(&[OPCODE_PIECE; 16]), None);
 +        assert_eq!(
 +            clock_unwrap(&frame[..MEDIA_CLOCK_HEADER_LEN]),
 +            None,
@@ -767,7 +902,7 @@ index 7bc55234..005b1217 100644
      fn gzip_round_trips_and_is_bounded() {
          let text = "SETTINGS,".to_string() + &"x".repeat(100_000);
 diff --git a/crates/selkies/src/ws/relay.rs b/crates/selkies/src/ws/relay.rs
-index 656e20bf..31b0eff3 100644
+index bd576674..3860e895 100644
 --- a/crates/selkies/src/ws/relay.rs
 +++ b/crates/selkies/src/ws/relay.rs
 @@ -6,6 +6,10 @@
@@ -781,7 +916,7 @@ index 656e20bf..31b0eff3 100644
  //! The fan-out offers every encoded chunk synchronously and never awaits a socket; each
  //! relay's own task drains its backlog. One slow client can therefore neither pace the other
  //! clients nor back frames up into the shared pipeline: past its byte budget
-@@ -1058,9 +1062,12 @@ impl VideoRelay {
+@@ -1271,9 +1275,12 @@ impl VideoRelay {
              let ping_behind = self.host.note_send(self.client.id, &self.display_id, &item);
              let what = format!("Video relay for '{}'", self.display_id);
              let data = item.data;
@@ -796,10 +931,10 @@ index 656e20bf..31b0eff3 100644
              {
                  Ok(()) => {
 diff --git a/crates/xtask/src/settings_doc.rs b/crates/xtask/src/settings_doc.rs
-index 92363f8f..4c494399 100644
+index df45eeaf..ec70418a 100644
 --- a/crates/xtask/src/settings_doc.rs
 +++ b/crates/xtask/src/settings_doc.rs
-@@ -94,6 +94,7 @@ const SECTIONS: &[Section] = &[
+@@ -95,6 +95,7 @@ const SECTIONS: &[Section] = &[
              "audio_frame_duration_ms",
              "audio_redundancy",
              "audio_redundancy_distance",
@@ -808,10 +943,10 @@ index 92363f8f..4c494399 100644
              "microphone_enabled",
          ],
 diff --git a/docs/settings.md b/docs/settings.md
-index a5ef8773..4b58a63b 100644
+index 0cfd16b5..85c1c74e 100644
 --- a/docs/settings.md
 +++ b/docs/settings.md
-@@ -68,6 +68,7 @@ Server-to-client audio and the microphone uplink.
+@@ -69,6 +69,7 @@ Server-to-client audio and the microphone uplink.
  | `--audio-frame-duration-ms`<br>`SELKIES_AUDIO_FRAME_DURATION_MS` | `10`<br>enum: one of `2.5`, `5`, `10`, `20`, `40`, `60` | Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent, and the client buffers a fixed number of frames) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value. |
  | `--audio-redundancy`<br>`SELKIES_AUDIO_REDUNDANCY` | `true`<br>bool | Enable Opus RED (RFC 2198) audio redundancy to cut dropouts/concealment under packet loss. On by default; carries prior frames as redundancy on WebRTC (browsers de-RED natively, plain-opus fallback for peers that decline) and, on WebSocket, is gated on every client supporting it. |
  | `--audio-redundancy-distance`<br>`SELKIES_AUDIO_REDUNDANCY_DISTANCE` | `2`<br>int, 0 to 4 | Number of prior Opus frames carried as RED redundancy when audio_redundancy is enabled (0-4; higher survives longer loss bursts at proportionally more bandwidth). |

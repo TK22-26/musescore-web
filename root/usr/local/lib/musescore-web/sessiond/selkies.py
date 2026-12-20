@@ -1,6 +1,6 @@
 """An instance's Selkies server, asked over its Unix socket: is it up, and how many pages use it.
 
-Selkies 2.3.0 runs with --subfolder=/s/<id>/, so its routes are /s/<id>/api/...; /api/health is open
+Selkies runs with --subfolder=/s/<id>/, so its routes are /s/<id>/api/...; /api/health is open
 and /api/sessions answers {"sessions": [...]}, one entry per connected page.
 """
 

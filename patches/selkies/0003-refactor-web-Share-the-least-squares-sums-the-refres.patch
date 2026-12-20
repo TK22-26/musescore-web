@@ -19,7 +19,7 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  create mode 100644 web/selkies-web-core/lib/line-fit.ts
 
 diff --git a/web/selkies-web-core/lib/display-refresh.ts b/web/selkies-web-core/lib/display-refresh.ts
-index 68409286..bb689996 100644
+index ec33b43e..1afdc63c 100644
 --- a/web/selkies-web-core/lib/display-refresh.ts
 +++ b/web/selkies-web-core/lib/display-refresh.ts
 @@ -39,6 +39,7 @@
