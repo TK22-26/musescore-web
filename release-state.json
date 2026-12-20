@@ -319,28 +319,28 @@
       ]
     },
     "image": {
-      "digest": "sha256:d8482d6c847d68d9991fbc6dc9bb33eb80929bf1790b2d20f4c5633e414d0e6d",
+      "digest": "sha256:0f335f267804e359786924eca48db59591d22b207f2b48523d72ae17469b158b",
       "name": "ghcr.io/tk22-26/musescore-web",
       "platforms": {
-        "linux/amd64": "sha256:2cb4de3d122bfe6a04b1249576b8f4c0e4fba98e4960c17d4bc4c31345a66f7e",
-        "linux/arm64": "sha256:281247da1e51c76258957cd5e894da9700c64695d5df075eb9f7fcbed9c41a97"
+        "linux/amd64": "sha256:eae87b7e84b6b2f88f6c8e86fcaff978c978d14fd9ad892d516d72fef54863ec",
+        "linux/arm64": "sha256:736b6d69ec1e09dc9657891ad195567a3dd6b752924cec8af91e972272714f1f"
       },
       "tags": [
         "4.7.8",
-        "4.7.8-build.50484316295.1",
+        "4.7.8-build.50599429850.2",
         "latest"
       ]
     },
-    "input_id": "053f4c63e63cb29141df4a9ea64fe0f5b28a44ad85af9d71d842e0a609cd21eb",
+    "input_id": "a6d3e7485194e8892856c8c0689757a53ac9524da50a0741ecb1fb1297aef15f",
     "inputs": {
       "base_image": {
-        "digest": "sha256:bf37585b504a8491c0478ee7178cd7b6d10a690cc57208b99df8cd50c6ab7a0c",
-        "reference": "ghcr.io/linuxserver/baseimage-selkies:debiantrixie@sha256:bf37585b504a8491c0478ee7178cd7b6d10a690cc57208b99df8cd50c6ab7a0c",
+        "digest": "sha256:6a79ef677c8d6e16fd6513bff6eb7d6069075171c4cf5bac22b76b7b907746b3",
+        "reference": "ghcr.io/linuxserver/baseimage-selkies:debiantrixie@sha256:6a79ef677c8d6e16fd6513bff6eb7d6069075171c4cf5bac22b76b7b907746b3",
         "registry": "ghcr.io",
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
       },
-      "packaging_inputs_sha256": "7719e88af87b84561c2811924a57d80fd071d96a98d3fb3a3a4911e4d2f9a33d",
+      "packaging_inputs_sha256": "73fbe42c94ef5f614609eb0249dd77f55e3805fd4f08005f18471053db8c1df3",
       "platforms": [
         {
           "appimage_arch": "x86_64",
@@ -379,9 +379,9 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-19T12:27:10+00:00",
+    "published_at": "2026-12-20T09:05:45+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/50484316295"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/50599429850"
   },
   "schema": 1
 }
