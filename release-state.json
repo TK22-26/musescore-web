@@ -319,19 +319,19 @@
       ]
     },
     "image": {
-      "digest": "sha256:0f335f267804e359786924eca48db59591d22b207f2b48523d72ae17469b158b",
+      "digest": "sha256:33efffcc5b4cc48b6ef693e7b2a453cebad9e6d71f68fc4ea35847075780eeb4",
       "name": "ghcr.io/tk22-26/musescore-web",
       "platforms": {
-        "linux/amd64": "sha256:eae87b7e84b6b2f88f6c8e86fcaff978c978d14fd9ad892d516d72fef54863ec",
-        "linux/arm64": "sha256:736b6d69ec1e09dc9657891ad195567a3dd6b752924cec8af91e972272714f1f"
+        "linux/amd64": "sha256:ad40237275a846f24204bb76f16f8cc4b6e9726338659de9c982f82c844de84c",
+        "linux/arm64": "sha256:ff0ad4e9275225c9f4d5d22eae07556e80a62dc1f54c0e432c9ee08ab175b73c"
       },
       "tags": [
         "4.7.8",
-        "4.7.8-build.50599429850.2",
+        "4.7.8-build.50602432378.1",
         "latest"
       ]
     },
-    "input_id": "a6d3e7485194e8892856c8c0689757a53ac9524da50a0741ecb1fb1297aef15f",
+    "input_id": "a1d356e018f4cd214c0960fd3a331491146aabdc199da98bc17a632ea3d90753",
     "inputs": {
       "base_image": {
         "digest": "sha256:6a79ef677c8d6e16fd6513bff6eb7d6069075171c4cf5bac22b76b7b907746b3",
@@ -340,7 +340,7 @@
         "repository": "linuxserver/baseimage-selkies",
         "tag": "debiantrixie"
       },
-      "packaging_inputs_sha256": "73fbe42c94ef5f614609eb0249dd77f55e3805fd4f08005f18471053db8c1df3",
+      "packaging_inputs_sha256": "bc4440312747e2792cfc4a1c8beb9998c02d5d5d1ec088ed86db6c56c622ad5a",
       "platforms": [
         {
           "appimage_arch": "x86_64",
@@ -379,9 +379,9 @@
         "version": "4.7.8"
       }
     },
-    "published_at": "2026-12-20T09:05:45+00:00",
+    "published_at": "2026-12-20T09:38:34+00:00",
     "source_release": "https://github.com/TK22-26/musescore-web/releases/tag/source-musescore-4.7.8",
-    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/50599429850"
+    "workflow_run": "https://github.com/TK22-26/musescore-web/actions/runs/50602432378"
   },
   "schema": 1
 }
