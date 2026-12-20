@@ -1,7 +1,7 @@
 // MuseScore Web tab guard for the Selkies client page /s/<id>/.
 //
 // Where it runs: the image build inserts <script src="msw-guard.js"></script> into the built Selkies
-// 2.3.0 client's index.html immediately after <meta charset="utf-8">. A classic synchronous script
+// client's index.html immediately after <meta charset="utf-8">. A classic synchronous script
 // there runs before every other script of the page (the page's own scripts after it are module
 // scripts, which are deferred), so the accessors below are in place before selkies-core.js and the
 // dashboard look for the properties they define.
@@ -16,7 +16,7 @@
 //   - another browser or device has locks of its own: it connects and takes the instance over, and
 //     this page says so (#msw-taken-over).
 //
-// How the client is held back, with the hooks Selkies 2.3.0 documents for host pages:
+// How the client is held back, with the hooks Selkies documents for host pages:
 //   - selkies-core.js assigns window.selkiesCoreInitialize, and whoever starts the client calls it:
 //     the dashboard, which polls for the function every 10 ms and gives up after 10 s, or the core
 //     itself on load when window.__SELKIES_DEFER_INITIALIZATION is not set (the stock page sets it;

@@ -31,7 +31,7 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  2 files changed, 35 insertions(+), 16 deletions(-)
 
 diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
-index 7634381d..23870685 100644
+index 9999d2cb..567cc973 100644
 --- a/tests/tools/av_sync_audit.ts
 +++ b/tests/tools/av_sync_audit.ts
 @@ -14,8 +14,10 @@
@@ -98,7 +98,7 @@ index 7634381d..23870685 100644
  check('a reset forgets the delay', w.delayMs === 0 && w.reading.neededMs === null);
  
 diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
-index f3db9292..47182d9f 100644
+index 599cec29..a6f7b748 100644
 --- a/web/selkies-web-core/lib/av-sync.ts
 +++ b/web/selkies-web-core/lib/av-sync.ts
 @@ -153,14 +153,22 @@ export const SYNC_MIN_SAMPLES = 10;

@@ -37,11 +37,11 @@ late.
 | Patch | Side | Change |
 | --- | --- | --- |
 | `0001` | pcmflux | `AudioFrame::is_quiet_mark`: tells the two-byte quiet mark, which carries no samples, from a frame that does |
-| `0002` | server | The `av_sync` setting (`--av-sync`, `SELKIES_AV_SYNC`, off by default). A page that sends `_avsync,1` while it is on gets every audio and video frame behind the instant its content was captured: opcode `0x08`, a big-endian `i64` of `CLOCK_MONOTONIC` nanoseconds, then the original message. Video frames carry pixelflux's capture time. Audio frames carry the capture instant of their first sample, estimated from the earliest delivery bound over a two-second window (`crates/selkies/src/audio/capture_clock.rs`), since the sound server timestamps nothing |
+| `0002` | server | The `av_sync` setting (`--av-sync`, `SELKIES_AV_SYNC`, off by default). A page that sends `_avsync,2` while it is on gets every audio and video frame behind the instant its content was captured: opcode `0x0a`, a big-endian `i64` of `CLOCK_MONOTONIC` nanoseconds, then the original message. Video frames carry pixelflux's capture time. Audio frames carry the capture instant of their first sample, estimated from the earliest delivery bound over a two-second window (`crates/selkies/src/audio/capture_clock.rs`), since the sound server timestamps nothing |
 | `0003` | web client | The least-squares sums the display refresh measurement fits with, shared (`lib/line-fit.ts`) |
 | `0004` | web client | `AvSyncController` (`lib/av-sync.ts`): from the last two seconds of how long after capture the picture is shown and the sound reaches the output, the delay to hold the sound back by (from `0013`, one signed offset that holds the picture back instead where the sound is the later one; from `0016`, aimed at the sound 15 ms behind the picture rather than level). It moves only when the difference leaves a deadband (20 ms here, 10 ms from `0011`), at most to 150 ms; it rises at once and falls only after a full window of lower readings |
 | `0005` | web client | The playback worklet holds the sound back by the delay the page asks for: it grows the delay at a quiet moment (or after 1 s, with a fade), and shrinks it by dropping the oldest sound |
-| `0006` | web client | Sends `_avsync,1` where the server's settings say it syncs, unwraps `0x08` in the socket worker and on the page, and carries each frame's capture instant beside it. If the server never wraps, the page behaves exactly as upstream |
+| `0006` | web client | Sends `_avsync,2` where the server's settings say it syncs, unwraps `0x0a` in the socket worker and on the page, and carries each frame's capture instant beside it. If the server never wraps, the page behaves exactly as upstream |
 | `0007` | web client | Measures the picture's lag (a canvas frame at the next animation frame of the thread that drew it, a `<video>` frame at its expected display time; from `0013`, less the time the frame was held back, and from `0015` less only the hold the sync gave it) and the sound's (its start on the page's clock, less the output latency and the delay held), feeds the controller on the 500 ms metrics tick, and publishes its state on `window.selkiesAvSync` |
 | `0008` | web client | Two stream statistics, the A/V sync delay and the remaining skew, while a synced sample carries them |
 | `0009` | web client | On a synced connection, a frame that arrives without a capture time, or with one that is not positive, is played or shown as before and kept out of the lag measurements (a bad one is logged); the stream statistics count a timed message at its size on the wire |
@@ -53,8 +53,16 @@ late.
 | `0015` | web client | The picture hold sets its timers in whole milliseconds rounded up, so none runs before its due and none is set for a remainder that HTML's nested-timer clamp stretches to 4 ms. Each frame goes on with the hold it was given, and only that comes off its lag: a late timer, its place behind a frame held longer and the refresh it caught stay in, so the skew the sync reads is the one shown. A JPEG frame acked as presented is dated less that hold |
 | `0016` | web client | The controller aims at the sound 15 ms behind its picture (`SYNC_TARGET_MS`), the middle of ATSC IS-191's window, instead of level; the 10 ms deadband about it keeps the sound 5 to 25 ms late. The `av_sync` setting's help text (`docs/settings.md`) says so |
 
-Frames the server has no capture time for, and pages that did not ask, are sent exactly as before. The
-patches follow Selkies' own conventions (`AGENTS.md`), so they can be proposed upstream as they are.
+Selkies 2.3.1 uses `0x08` for lossless still updates and `0x09` for pieces of a large video frame.
+The `_avsync,2` request opts into the `0x0a` wrapper. A page with the older client can still receive
+ordinary media because its `_avsync,1` request leaves wrapping off. Frames without a capture time
+also travel unwrapped.
+
+On a slow connection the server trims redundant audio blocks for each socket before adding the
+timestamp. It can split a timestamped video frame into pieces and send audio between them. Both
+browser readers reassemble the frame before reading its timestamp. The client counts all pieces
+and their headers for the server's acknowledgments, and keeps the sync delay separate from the
+extra audio it buffers while the connection is slow.
 
 ## How they are built
 
@@ -92,4 +100,6 @@ release. Then:
    - `toolchain.digest`: the index digests of `ghcr.io/selkies-project/selkies/bundle-toolchain` tags
      `glibc-x86_64-<key>` and `glibc-aarch64-<key>`.
    - `node`: `NODE_VERSION` in the release's `.github/workflows/ci.yaml`.
-3. Open a pull request. The A/V sync gate shows whether playback still keeps time with the cursor.
+3. Check new WebSocket opcodes and capability requests against the timestamp wrapper. Keep still
+   updates, video fragments and interleaved audio distinct in the server and client tests.
+4. Open a pull request. The A/V sync gate shows whether playback still keeps time with the cursor.

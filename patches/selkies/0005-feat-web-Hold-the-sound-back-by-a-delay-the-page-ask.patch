@@ -31,17 +31,17 @@ after it, and the deeper prime.
 
 Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
 ---
- tests/tools/audio_worklet_audit.ts      | 113 +++++++++++++++-
- web/selkies-web-core/selkies-ws-core.ts | 172 +++++++++++++++++++++---
- 2 files changed, 260 insertions(+), 25 deletions(-)
+ tests/tools/audio_worklet_audit.ts      | 122 ++++++++++++++++-
+ web/selkies-web-core/selkies-ws-core.ts | 175 +++++++++++++++++++++---
+ 2 files changed, 271 insertions(+), 26 deletions(-)
 
 diff --git a/tests/tools/audio_worklet_audit.ts b/tests/tools/audio_worklet_audit.ts
-index 552df7e2..a01ae2b1 100644
+index 02a099ad..e95b3f60 100644
 --- a/tests/tools/audio_worklet_audit.ts
 +++ b/tests/tools/audio_worklet_audit.ts
-@@ -20,11 +20,21 @@
-  * the sound and marked quiet too, is appended to that sound and never taken
-  * for new sound or a late one.
+@@ -25,11 +25,21 @@
+  * and what is queued over it goes at once. A path only narrowed deepens no
+  * further than a wide one.
   *
 + * The A/V sync's delay: asked for, it is laid in at the first quiet seam as
 + * whole packets of silence, which the queue then holds through the reclaim
@@ -61,7 +61,7 @@ index 552df7e2..a01ae2b1 100644
  
  let passed = 0;
  let failed = 0;
-@@ -36,12 +46,15 @@ function check(label: string, ok: boolean, detail = ''): void {
+@@ -41,13 +51,16 @@ function check(label: string, ok: boolean, detail = ''): void {
    console.log(`${ok ? 'PASS' : 'FAIL'}  [audio-worklet] ${label}  ${detail}`);
  }
  
@@ -70,6 +70,7 @@ index 552df7e2..a01ae2b1 100644
  interface PortData {
    audioData?: ArrayBuffer;
    quiet?: boolean;
+   path?: string;
 +  capture?: number;
    type?: string;
    port?: StandInPort;
@@ -78,10 +79,10 @@ index 552df7e2..a01ae2b1 100644
  }
  
  /** The stand-in of a MessagePort, which the worklet answers on. */
-@@ -57,8 +70,10 @@ interface Processor {
-   underrunSamples: number;
+@@ -64,8 +77,10 @@ interface Processor {
    priming: boolean;
    senderQuiet: boolean;
+   path: string;
 -  audioBufferQueue: Float32Array[];
 +  audioBufferQueue: { pcm: Float32Array; capture?: number }[];
    droppedOldest: number;
@@ -90,7 +91,7 @@ index 552df7e2..a01ae2b1 100644
    MAX_BUFFER_PACKETS: number;
    TARGET_MIN: number;
    TARGET_MAX: number;
-@@ -70,12 +85,15 @@ interface Processor {
+@@ -79,12 +94,15 @@ interface Processor {
  type ProcessorClass = new (options: { processorOptions: { channels: number } }) => Processor;
  
  let registered: ProcessorClass | null = null;
@@ -107,7 +108,7 @@ index 552df7e2..a01ae2b1 100644
  });
  vm.runInThisContext(workerSource(readSource(CORE), 'audioWorkletProcessorCode'), { filename: 'audio-worklet.js' });
  if (!registered) throw new Error('the worklet registered no processor');
-@@ -185,7 +203,7 @@ const direct = (data: PortData): void => {
+@@ -194,7 +212,7 @@ const direct = (data: PortData): void => {
    fakePort.onmessage({ data });
  };
  direct({ audioData: new Float32Array(PKT).fill(0.7).buffer });
@@ -115,8 +116,8 @@ index 552df7e2..a01ae2b1 100644
 +out.portFeeds = Math.abs(p.audioBufferQueue[p.audioBufferQueue.length - 1].pcm[0] - 0.7) < 1e-6;
  direct({ quiet: true });
  out.portMarksQuiet = p.senderQuiet;
- 
-@@ -235,8 +253,93 @@ let seamStats: string;
+ direct({ path: 'starved' });
+@@ -286,8 +304,102 @@ let seamStats: string;
    seamStats = `dropped=${q.droppedOldest - droppedBefore} maxStep=${maxStep.toFixed(4)}`;
  }
  
@@ -203,6 +204,15 @@ index 552df7e2..a01ae2b1 100644
 +    if (q.priming) heldUntil = k + 1;
 +  }
 +  out.syncPrimesDeeper = heldUntil === primedAt - 1 && q.laid === 4;
++
++  // Changes to the jitter buffer leave the sync delay in place.
++  post(q, { path: 'starved' });
++  for (let k = 0; k < q.MAX_STARVED_PACKETS; k++) packet();
++  out.syncStarvedDepth = q.audioBufferQueue.length === q.MAX_STARVED_PACKETS + 4;
++  post(q, { path: 'narrowed' });
++  out.syncNarrowedDepth = q.audioBufferQueue.length === q.MAX_BUFFER_PACKETS + 4;
++  post(q, { path: 'wide' });
++  out.syncRecoveredDepth = q.audioBufferQueue.length === q.target + 4;
 +}
 +
  for (const [name, ok] of Object.entries(out)) {
@@ -212,10 +222,10 @@ index 552df7e2..a01ae2b1 100644
  console.log(`[audio-worklet] ${passed} passed, ${failed} failed`);
  process.exit(failed ? 1 : 0);
 diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
-index cde367b1..ef91a65e 100644
+index 5bf9031a..87fb574b 100644
 --- a/web/selkies-web-core/selkies-ws-core.ts
 +++ b/web/selkies-web-core/selkies-ws-core.ts
-@@ -7490,7 +7490,52 @@ class WorkerWebSocket {
+@@ -7891,7 +7891,52 @@ class WorkerWebSocket {
                  this._levelAcc = 0;
                  this._levelCount = 0;
  
@@ -269,24 +279,26 @@ index cde367b1..ef91a65e 100644
                      const pcmData = new Float32Array(buffer);
                      this._learnFrame(pcmData.length / this.channels);
                      if (ending) {
-@@ -7511,13 +7556,13 @@ class WorkerWebSocket {
+@@ -7912,14 +7957,15 @@ class WorkerWebSocket {
                          else if (this.drainSlackMin < this.shiftSlackMin) this.shiftSlackMin = this.drainSlackMin;
                      }
                      this.drainSlackMin = Infinity;
--                    if (this.audioBufferQueue.length >= this.MAX_BUFFER_PACKETS) this._dropHead();
+-                    if (this.audioBufferQueue.length >= (this.path === 'starved' ? this.MAX_STARVED_PACKETS : this.MAX_BUFFER_PACKETS)) this._dropHead();
 -                    this.audioBufferQueue.push(pcmData);
-+                    if (this.audioBufferQueue.length >= this.MAX_BUFFER_PACKETS + Math.max(this.laid, this._syncPackets())) this._dropHead();
++                    const limit = this.path === 'starved' ? this.MAX_STARVED_PACKETS : this.MAX_BUFFER_PACKETS;
++                    if (this.audioBufferQueue.length >= limit + Math.max(this.laid, this._syncPackets())) this._dropHead();
 +                    this.audioBufferQueue.push({ pcm: pcmData, capture });
                  };
                  const receive = (data) => {
                      if (!data) return;
+                     if (data.path !== undefined) this._path(data.path);
                      if (data.audioData) {
 -                        this.enqueue(data.audioData, !!data.quiet);
 +                        this.enqueue(data.audioData, !!data.quiet, data.capture);
                      } else if (data.quiet) {
                          this.senderQuiet = true;
                          this.underrunPending = false;
-@@ -7531,18 +7576,26 @@ class WorkerWebSocket {
+@@ -7933,18 +7979,26 @@ class WorkerWebSocket {
                          // The decoder worker's own line in: decoded packets then
                          // reach this processor whatever the page's thread is doing.
                          event.data.port.onmessage = (m) => receive(m.data);
@@ -315,7 +327,7 @@ index cde367b1..ef91a65e 100644
                          });
                      }
                  };
-@@ -7560,16 +7613,17 @@ class WorkerWebSocket {
+@@ -7962,16 +8016,17 @@ class WorkerWebSocket {
  
                  if (this.priming) {
                      const held = this.audioBufferQueue.length;
@@ -335,7 +347,7 @@ index cde367b1..ef91a65e 100644
                      this.fadeOut = this.FADE;
                      this._silence(output, 0);
                      // Full-buffer concealment.
-@@ -7582,11 +7636,26 @@ class WorkerWebSocket {
+@@ -7984,11 +8039,26 @@ class WorkerWebSocket {
  
                  for (let sampleIndex = 0; sampleIndex < samplesPerBuffer; sampleIndex++) {
                      if (!data || offset >= data.length) {
@@ -364,7 +376,7 @@ index cde367b1..ef91a65e 100644
                          } else {
                              this.currentAudioData = null;
                              this.currentDataOffset = 0;
-@@ -7618,7 +7687,7 @@ class WorkerWebSocket {
+@@ -8020,7 +8090,7 @@ class WorkerWebSocket {
                  // Reclaims latency: depth held above target is a standing
                  // delay, dropped one packet per window; long clean runs
                  // shrink the target.
@@ -373,7 +385,7 @@ index cde367b1..ef91a65e 100644
                      if (++this.overCount >= 250) {
                          this._dropHead();
                          this.overCount = 0;
-@@ -7636,24 +7705,83 @@ class WorkerWebSocket {
+@@ -8040,24 +8110,83 @@ class WorkerWebSocket {
                      }
                      this.shiftSlackMin = Infinity;
                  }
@@ -463,7 +475,7 @@ index cde367b1..ef91a65e 100644
              }
  
              /**
-@@ -7667,12 +7795,13 @@ class WorkerWebSocket {
+@@ -8071,12 +8200,13 @@ class WorkerWebSocket {
                  const next = this.audioBufferQueue[0];
                  if (!gone || !next) return;
                  const ch = this.channels;
@@ -479,7 +491,7 @@ index cde367b1..ef91a65e 100644
                      }
                  }
              }
-@@ -7686,6 +7815,7 @@ class WorkerWebSocket {
+@@ -8090,6 +8220,7 @@ class WorkerWebSocket {
              _reprime(samples) {
                  this.priming = true;
                  this.overCount = 0;
@@ -487,7 +499,7 @@ index cde367b1..ef91a65e 100644
                  if (this.senderQuiet) return;
                  this.underrunPending = true;
                  this.pendingUnderrunSamples += samples;
-@@ -7699,11 +7829,13 @@ class WorkerWebSocket {
+@@ -8103,11 +8234,13 @@ class WorkerWebSocket {
               * floor of two packets, deepens and decays in steps of 5 ms, and
               * stops once 50 ms of slack is reached, with the drop-oldest
               * ceiling 20 ms above that, each rounded up to whole packets --
@@ -502,3 +514,12 @@ index cde367b1..ef91a65e 100644
                  this.frameSamples = frames;
                  const ms = frames * 1000 / sampleRate;
                  const packets = (d) => Math.max(1, Math.ceil(d / ms - 1e-9));
+@@ -8153,7 +8286,7 @@ class WorkerWebSocket {
+                 const target = path === 'wide' ? Math.max(this.targetBeforeNarrowed, this.TARGET_MIN) : this.TARGET_MAX;
+                 this.target = Math.min(this.target, target, this.TARGET_MAX);
+                 const keep = path === 'wide' ? this.target : this.MAX_BUFFER_PACKETS;
+-                while (this.audioBufferQueue.length > keep) this._dropHead();
++                while (this.audioBufferQueue.length > keep + Math.max(this.laid, this._syncPackets())) this._dropHead();
+                 this.overCount = 0;
+                 this.cleanCount = 0;
+                 this.shiftSlackMin = Infinity;

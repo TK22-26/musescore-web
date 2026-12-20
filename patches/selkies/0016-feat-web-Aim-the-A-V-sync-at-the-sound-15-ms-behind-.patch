@@ -60,10 +60,10 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  5 files changed, 178 insertions(+), 101 deletions(-)
 
 diff --git a/crates/selkies/src/settings/table.rs b/crates/selkies/src/settings/table.rs
-index 2353b968..81ebb484 100644
+index 06e61084..cb883065 100644
 --- a/crates/selkies/src/settings/table.rs
 +++ b/crates/selkies/src/settings/table.rs
-@@ -527,7 +527,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
+@@ -555,7 +555,7 @@ pub static DEFINITIONS: &[SettingDef] = &[
          name: "av_sync",
          kind: Kind::Bool,
          default: "False",
@@ -73,10 +73,10 @@ index 2353b968..81ebb484 100644
          allowed: &[],
          value_range: None,
 diff --git a/docs/settings.md b/docs/settings.md
-index edc62cef..9baee188 100644
+index 94689e95..f0f5abb6 100644
 --- a/docs/settings.md
 +++ b/docs/settings.md
-@@ -68,7 +68,7 @@ Server-to-client audio and the microphone uplink.
+@@ -69,7 +69,7 @@ Server-to-client audio and the microphone uplink.
  | `--audio-frame-duration-ms`<br>`SELKIES_AUDIO_FRAME_DURATION_MS` | `10`<br>enum: one of `2.5`, `5`, `10`, `20`, `40`, `60` | Opus frame duration in milliseconds for server-to-client audio. Lower values cut audio latency (each frame must fill before it can be sent, and the client buffers a fixed number of frames) at a small bitrate-efficiency and packet-rate cost. On WebRTC the SDP ptime/minptime follow this value. |
  | `--audio-redundancy`<br>`SELKIES_AUDIO_REDUNDANCY` | `true`<br>bool | Enable Opus RED (RFC 2198) audio redundancy to cut dropouts/concealment under packet loss. On by default; carries prior frames as redundancy on WebRTC (browsers de-RED natively, plain-opus fallback for peers that decline) and, on WebSocket, is gated on every client supporting it. |
  | `--audio-redundancy-distance`<br>`SELKIES_AUDIO_REDUNDANCY_DISTANCE` | `2`<br>int, 0 to 4 | Number of prior Opus frames carried as RED redundancy when audio_redundancy is enabled (0-4; higher survives longer loss bursts at proportionally more bandwidth). |
@@ -86,7 +86,7 @@ index edc62cef..9baee188 100644
  | `--microphone-enabled`<br>`SELKIES_MICROPHONE_ENABLED` | `false`<br>bool | Enable client-to-server microphone forwarding. |
  
 diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
-index 65b1c1de..800ec52a 100644
+index 00f5c71a..71c85bf8 100644
 --- a/tests/tools/av_sync_audit.ts
 +++ b/tests/tools/av_sync_audit.ts
 @@ -13,14 +13,17 @@
@@ -281,7 +281,7 @@ index 65b1c1de..800ec52a 100644
  console.log(`[av-sync] ${passed} passed, ${failed} failed`);
  process.exit(failed ? 1 : 0);
 diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
-index 87ff749a..7a695ba2 100644
+index aa32c58f..49526cb1 100644
 --- a/web/selkies-web-core/lib/av-sync.ts
 +++ b/web/selkies-web-core/lib/av-sync.ts
 @@ -5,9 +5,9 @@
@@ -509,10 +509,10 @@ index 87ff749a..7a695ba2 100644
        delayMs: this.delayMs, holdMs: this.holdMs, neededMs: needed, skewMs: needed - this._offset, videoLagMs: videoLag,
        audioLagMs: audioLag, videoSamples: this._video.length, audioSamples: this._audio.length, capped,
 diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
-index d75d4cfa..71e20b3b 100644
+index 27ef9b88..7af2376c 100644
 --- a/web/selkies-web-core/selkies-ws-core.ts
 +++ b/web/selkies-web-core/selkies-ws-core.ts
-@@ -166,7 +166,7 @@ import { createStripeClock } from './lib/stripe-clock.ts';
+@@ -182,7 +182,7 @@ import { createStripeClock } from './lib/stripe-clock.ts';
  import { createChunkStamp } from './lib/chunk-stamp.ts';
  import { createFrameFit } from './lib/fit-frame.ts';
  import { createPresentMeter, watchVideo } from './lib/present-meter.ts';
@@ -521,7 +521,7 @@ index d75d4cfa..71e20b3b 100644
  import { createPictureHold } from './lib/picture-hold.ts';
  import type { PictureHold } from './lib/picture-hold.ts';
  import { FRAMERATE_DISPLAY, requestedFramerate, watchDisplayRefresh } from './lib/display-refresh.ts';
-@@ -1551,7 +1551,7 @@ function noteTimedMedia(): void {
+@@ -1852,7 +1852,7 @@ function noteTimedMedia(): void {
    tellPictureHold();
    followVideo();
    publishAvSync();
@@ -530,7 +530,7 @@ index d75d4cfa..71e20b3b 100644
  }
  
  /** Ends the sync with its connection: the worklet sheds the delay it holds, the picture is held no more, and nothing more is measured. */
-@@ -1664,10 +1664,16 @@ function updateAvSync(): void {
+@@ -1965,10 +1965,16 @@ function updateAvSync(): void {
    if (reading.capped !== avSync.capped) {
      const was = avSync.capped;
      avSync.capped = reading.capped;

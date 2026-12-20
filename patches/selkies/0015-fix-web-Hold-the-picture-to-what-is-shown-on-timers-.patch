@@ -68,7 +68,7 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  7 files changed, 234 insertions(+), 143 deletions(-)
 
 diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
-index dd891259..65b1c1de 100644
+index 2f2ec05a..00f5c71a 100644
 --- a/tests/tools/av_sync_audit.ts
 +++ b/tests/tools/av_sync_audit.ts
 @@ -28,13 +28,18 @@
@@ -317,10 +317,10 @@ index dd891259..65b1c1de 100644
  console.log(`[av-sync] ${passed} passed, ${failed} failed`);
  process.exit(failed ? 1 : 0);
 diff --git a/tests/tools/socket_worker_audio_audit.ts b/tests/tools/socket_worker_audio_audit.ts
-index b4297877..68c49d5c 100644
+index 8b8cd438..2a0786d5 100644
 --- a/tests/tools/socket_worker_audio_audit.ts
 +++ b/tests/tools/socket_worker_audio_audit.ts
-@@ -21,10 +21,10 @@
+@@ -23,10 +23,10 @@
   * timed message whole, as the server counts it. What goes down the video
   * worker's port waits for the A/V sync's hold on the picture first: a timed
   * frame by the hold, a bare one only for its place behind it, each going on
@@ -335,7 +335,7 @@ index b4297877..68c49d5c 100644
   *
   * Prints one PASS/FAIL line per check and exits non-zero if any failed.
   * @module
-@@ -141,8 +141,8 @@ check('a malformed timed message is logged and goes nowhere',
+@@ -184,8 +184,8 @@ check('a malformed timed message is logged and goes nowhere',
    errors.length === 1 && toPage.length + toDecoder.length + toVideo.length === before, errors);
  
  // The hold on the picture: what the worker diverts waits by the hold the page
@@ -346,7 +346,7 @@ index b4297877..68c49d5c 100644
  let clockMs = 1000;
  const timeouts: { at: number; run: () => void }[] = [];
  const intervals: (() => void)[] = [];
-@@ -183,7 +183,7 @@ check('a held frame is acked as it arrives, the ack dated from its arrival', toV
+@@ -226,7 +226,7 @@ check('a held frame is acked as it arrives, the ack dated from its arrival', toV
  advance(1019);
  const early = toVideo.length;
  advance(1030);
@@ -355,7 +355,7 @@ index b4297877..68c49d5c 100644
    early === 0 && toVideo.length === 1 && toVideo[0].held === 20 && toVideo[0].capture === 9
    && JSON.stringify(bytesOf(toVideo[0], 'buffer')) === JSON.stringify(frameOf(9)), toVideo);
  toVideo.length = 0;
-@@ -194,15 +194,15 @@ socket.onmessage({ data: new Uint8Array(frameOf(11)).buffer });
+@@ -237,15 +237,15 @@ socket.onmessage({ data: new Uint8Array(frameOf(11)).buffer });
  advance(1119);
  const waited = toVideo.length;
  advance(1130);
@@ -375,7 +375,7 @@ index b4297877..68c49d5c 100644
    presentedAck);
  toVideo.length = 0;
  clockMs = 1250;
-@@ -211,8 +211,8 @@ clockMs = 1256;
+@@ -254,8 +254,8 @@ clockMs = 1256;
  post(scope, { type: 'videoState', divert: false, ack: true, ackSource: 'present' });
  const drained = toVideo.map((m) => [bytesOf(m, 'buffer')?.[3], m.held]).join();
  advance(1290);
@@ -409,7 +409,7 @@ index 60912a2a..4bc7a9b3 100644
  timedSink.onmessage!({ data: { frame: frame(77), at: 1, capture: 5, held: 7 } });
  const captured = timedSink.posts.find((p) => p.msg && p.msg.type === 'captured');
 diff --git a/web/selkies-web-core/lib/av-sync.ts b/web/selkies-web-core/lib/av-sync.ts
-index 51161df0..87ff749a 100644
+index a95f27fc..aa32c58f 100644
 --- a/web/selkies-web-core/lib/av-sync.ts
 +++ b/web/selkies-web-core/lib/av-sync.ts
 @@ -37,8 +37,8 @@
@@ -624,10 +624,10 @@ index 7ec6f081..917e9199 100644
  }
  
 diff --git a/web/selkies-web-core/selkies-ws-core.ts b/web/selkies-web-core/selkies-ws-core.ts
-index 6021a1b8..d75d4cfa 100644
+index 4ff04b5e..27ef9b88 100644
 --- a/web/selkies-web-core/selkies-ws-core.ts
 +++ b/web/selkies-web-core/selkies-ws-core.ts
-@@ -1429,8 +1429,8 @@ let shownSampledAt = 0, notShown = 0;
+@@ -1730,8 +1730,8 @@ let shownSampledAt = 0, notShown = 0;
  /**
   * What is known of a frame from its arrival: when it arrived (epoch ms) and
   * when the server captured it (ms on its clock), each NaN where unknown, and
@@ -638,7 +638,7 @@ index 6021a1b8..d75d4cfa 100644
   */
  interface FrameStamp {
    arrival: number;
-@@ -1452,7 +1452,7 @@ const STAMPS_KEPT = 256;
+@@ -1753,7 +1753,7 @@ const STAMPS_KEPT = 256;
   * @param timestamp In microseconds.
   * @param arrival Epoch ms, NaN or 0 where unknown.
   * @param capture ms on the server's clock, NaN where unknown.
@@ -647,7 +647,7 @@ index 6021a1b8..d75d4cfa 100644
   */
  function noteStamp(timestamp: number, arrival: number, capture: number, held: number): void {
    if (!(arrival > 0) && !(capture >= 0)) return;
-@@ -1475,7 +1475,7 @@ function takeStamp(timestamp: number): FrameStamp {
+@@ -1776,7 +1776,7 @@ function takeStamp(timestamp: number): FrameStamp {
   * What is known of the frame the page's `<video>` reports, found by the media
   * time a track generator keeps from the frame's timestamp.
   * @param frame
@@ -656,7 +656,7 @@ index 6021a1b8..d75d4cfa 100644
   */
  const reportedFrame = (frame: VideoFrameCallbackMetadata): ReportedFrame => {
    const stamp = takeStamp(Math.round(frame.mediaTime * 1e6));
-@@ -1575,7 +1575,7 @@ function tellWorkletSync(): void {
+@@ -1876,7 +1876,7 @@ function tellWorkletSync(): void {
  }
  
  /**
@@ -665,7 +665,7 @@ index 6021a1b8..d75d4cfa 100644
   * its capture (ms on the server's clock, NaN for an untimed one) and its
   * arrival (epoch ms, NaN while the stats are shut).
   */
-@@ -1642,7 +1642,7 @@ function noteAudioStarts(starts: [number, number, number][]): void {
+@@ -1943,7 +1943,7 @@ function noteAudioStarts(starts: [number, number, number][]): void {
  /**
   * Gives the controller a frame's own lag, from whichever sink showed it.
   * @param at Epoch ms it left the page for the screen.
@@ -674,7 +674,7 @@ index 6021a1b8..d75d4cfa 100644
   */
  function noteVideoLag(at: number, lag: number): void {
    if (avSync.on) avSync.controller.noteVideo(at, lag);
-@@ -2418,10 +2418,10 @@ let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
+@@ -2654,10 +2654,10 @@ let statsOpen = false, statsBytes = 0, statsDecodeMs = 0, statsFrames = 0;
  // What reaches the screen from here (lib/present-meter.ts): a canvas draw lands
  // at this thread's next animation frame, and the arrival the socket's thread
  // dated a frame with is kept by its decode timestamp until then, with the
@@ -689,7 +689,7 @@ index 6021a1b8..d75d4cfa 100644
  // WebKit's Linux ports commit a worker canvas by a task queued behind the draw
  // and run a busy worker's animation frames only once its queue drains, which
  // would fold draws it committed one by one into one; there a draw lands at the
-@@ -2433,12 +2433,12 @@ const shown = createPresentMeter(typeof requestAnimationFrame !== 'function' ? n
+@@ -2669,12 +2669,12 @@ const shown = createPresentMeter(typeof requestAnimationFrame !== 'function' ? n
    : (land) => requestAnimationFrame(land),
    (at, lag) => self.postMessage({ type: 'videoLag', at, lag }));
  // Per decode timestamp: { arrival, capture, held }, arrival and capture NaN
@@ -706,7 +706,7 @@ index 6021a1b8..d75d4cfa 100644
  let compositeArrival = -Infinity, compositeCapture = -Infinity, compositeHeld = 0, stripePendingHeld = 0;
  const stampOf = (timestamp) => {
    const stamp = stamps.get(timestamp);
-@@ -2495,13 +2495,13 @@ const sendNeedKey = (reason) => {
+@@ -2731,7 +2731,7 @@ const sendNeedKey = (reason) => {
  };
  const ack = () => self.postMessage({ ack: true });
  // The decoded frame waiting for the canvas, when it arrived and was captured,
@@ -715,6 +715,8 @@ index 6021a1b8..d75d4cfa 100644
  // long that draw took.
  let waiting = null, waitingAt = NaN, waitingCapture = NaN, waitingHeld = 0, drawQueued = false, drawnAt = -Infinity, drawCost = 0;
  
+@@ -2744,7 +2744,7 @@ function tellFrame() {
+ 
  // Present one decoded VideoFrame on the active sink, which consumes it; at is
  // when it arrived and capture when the server captured it, NaN where unknown,
 -// and held how long the A/V sync's hold held it. While this thread keeps up
@@ -722,7 +724,7 @@ index 6021a1b8..d75d4cfa 100644
  // with the canvas, that is, has been free of drawing for as long as its last
  // draw took, a frame is drawn at once, since a timer would only add its own
  // delay. Otherwise the canvas takes only the newest frame, drawn by a
-@@ -2703,8 +2703,9 @@ function stripePresent() {
+@@ -2968,8 +2968,9 @@ function stripePresent() {
    compositeCapture = -Infinity;
    const held = compositeHeld;
    compositeHeld = 0;
@@ -734,7 +736,7 @@ index 6021a1b8..d75d4cfa 100644
    if (stripePendingId !== null && wirePort) {
      try { wirePort.postMessage({ presentedId: stripePendingId, held: stripePendingHeld }); } catch (err) {}
    }
-@@ -2758,8 +2759,8 @@ function stripeMaybePresent() {
+@@ -3024,8 +3025,8 @@ function stripeMaybePresent() {
  }
  
  // Draws one decoded stripe at its row offset; always consumes the image. at is
@@ -745,7 +747,7 @@ index 6021a1b8..d75d4cfa 100644
  function stripeCompose(image, y, h, frameId, at, capture, held) {
    const w = image.displayWidth !== undefined ? image.displayWidth : image.width;
    if (!stripeEnsureBack(w, y + h)) { try { image.close(); } catch (err) {} return; }
-@@ -2814,9 +2815,9 @@ function onJpegStripe(buffer, at, capture, held) {
+@@ -3080,9 +3081,9 @@ function onJpegStripe(buffer, at, capture, held) {
  }
  
  // A wire message is the bytes, or while the page has its stats open, the
@@ -757,7 +759,7 @@ index 6021a1b8..d75d4cfa 100644
  // message's whole.
  function onWire(message) {
    const buffer = message instanceof ArrayBuffer ? message : message && message.buffer;
-@@ -3597,7 +3598,7 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
+@@ -3861,7 +3862,7 @@ function logWorkerDecoderConfig(codec: string, w: number, h: number): void {
   * @param reference The id of the frame it predicts from.
   * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
   * @param capture When the server captured it, in ms on its clock; NaN for an untimed frame.
@@ -766,7 +768,7 @@ index 6021a1b8..d75d4cfa 100644
   * @returns True when handled there, false to fall back to main-thread decode.
   */
  function feedWorkerDecoder(isKey: boolean, dataBuf: ArrayBuffer, w: number, h: number, codec: string, frameId: number, reference: number, arrival: number, capture: number, held: number): boolean {
-@@ -4975,10 +4976,10 @@ function stripeCompositeDraw(stripe: StripeImage, yPos: number): void {
+@@ -5307,10 +5308,10 @@ function stripeCompositeDraw(stripe: StripeImage, yPos: number): void {
   * what `window.fps` reports for it. While the stats are open the composite is
   * dated by the arrival of its newest stripe (`compositeArrival`), and where
   * the server times its stripes it carries the newest one's capture
@@ -781,7 +783,7 @@ index 6021a1b8..d75d4cfa 100644
   */
  function stripeCompositePresent(): void {
    frameCount++;
-@@ -5002,9 +5003,9 @@ function stripeCompositePresent(): void {
+@@ -5335,9 +5336,9 @@ function stripeCompositePresent(): void {
  let compositeArrival = -Infinity;
  /** The capture of the newest stripe in the composite being built, in ms on the server's clock. */
  let compositeCapture = -Infinity;
@@ -793,7 +795,7 @@ index 6021a1b8..d75d4cfa 100644
  let stripePendingHeld = 0;
  /** Newest JPEG-stripe frame id drawn per row offset, so older out-of-order stripes are skipped. */
  let lastDrawnJpegStripeFrameId: Record<string, number> = {};
-@@ -6986,7 +6987,7 @@ function initWebsockets(): void {
+@@ -7331,7 +7332,7 @@ function initWebsockets(): void {
     * @param frameId
     * @param arrival When it arrived, in epoch ms; NaN while the stats are shut.
     * @param capture When the server captured it, in ms on its clock; NaN for an untimed stripe.
@@ -802,7 +804,7 @@ index 6021a1b8..d75d4cfa 100644
     */
    async function decodeAndQueueJpegStripe(startY: number, jpegData: ArrayBuffer, frameId: number, arrival: number, capture: number, held: number): Promise<void> {
      jpegStripeDecodesPending++;
-@@ -7247,12 +7248,15 @@ const unwrapTimedMedia = ${unwrapTimedMedia.toString()};
+@@ -7601,12 +7602,15 @@ const unwrapTimedMedia = ${unwrapTimedMedia.toString()};
  let timedSeen = false;
  // What it diverts to the video worker waits first for the A/V sync's hold on
  // the picture (lib/picture-hold.ts), which the page sets ('hold'), and goes on
@@ -822,7 +824,7 @@ index 6021a1b8..d75d4cfa 100644
  const createPictureHold = ${createPictureHold.toString()};
  const pictureHold = createPictureHold((item, held) => {
    if (item.at || item.timed || held > 0) item.port.postMessage({ buffer: item.buffer, at: item.at, capture: item.capture, held, bytes: item.bytes }, [item.buffer]);
-@@ -8809,7 +8813,7 @@ class WorkerWebSocket {
+@@ -9285,7 +9289,7 @@ class WorkerWebSocket {
     * JPEG decoder, a full frame to the worker's, the main or the per-stripe
     * decoder the mode selects. Its header was checked as it arrived.
     * @param video The message, its capture (NaN for an untimed one) and its arrival (NaN while the stats are shut).

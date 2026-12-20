@@ -44,7 +44,7 @@ Claude-Session: https://claude.ai/code/session_014T1LAoFr5JR2mmtqPcC5cs
  create mode 100644 web/selkies-web-core/lib/picture-hold.ts
 
 diff --git a/tests/tools/av_sync_audit.ts b/tests/tools/av_sync_audit.ts
-index 23870685..56d79ad2 100644
+index 567cc973..8dab5997 100644
 --- a/tests/tools/av_sync_audit.ts
 +++ b/tests/tools/av_sync_audit.ts
 @@ -25,7 +25,11 @@
